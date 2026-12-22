@@ -1,0 +1,272 @@
+// Runs inside Node, started by engine.rs with the project root as the working directory.
+// Translates the Vitest Node API into the milon protocol (crates/protocol).
+import { relative, resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import { Writable } from 'node:stream'
+import { stripVTControlCharacters } from 'node:util'
+
+const PROTOCOL_VERSION = 1
+const OLDEST_VITEST = 3
+
+// Vitest workers inherit these flags, and `--input-type` and `--eval` break them.
+process.execArgv = []
+
+// The Vitest CLI sets these, but its Node API does not. Without them Vite picks
+// NODE_ENV=development, and code under test takes other branches than in `vitest run`.
+process.env.TEST = 'true'
+process.env.VITEST = 'true'
+process.env.NODE_ENV ??= 'test'
+
+const watch = process.argv.includes('watch')
+
+const writeStdout = process.stdout.write.bind(process.stdout)
+// The leading newline ends any partial line that other code left on stdout.
+const emit = event => writeStdout(`\n\x1e${JSON.stringify(event)}\n`)
+
+const root = process.cwd()
+const toPath = file => relative(root, file).replaceAll('\\', '/')
+// Test names and messages are printed on a terminal, so they must not control it.
+const clean = value => stripVTControlCharacters(String(value ?? ''))
+
+const fileId = (project, moduleId) => ({
+  path: toPath(moduleId),
+  ...(project.name && { project: project.name }),
+})
+
+function toError(error) {
+  let message = clean(error?.message ?? error)
+  for (let cause = error?.cause; cause; cause = cause.cause) {
+    message += `\nCaused by: ${clean(cause.message ?? cause)}`
+  }
+  return {
+    name: clean(error?.name ?? 'Error'),
+    message,
+    diff: error?.diff ? clean(error.diff) : null,
+    stack: (error?.stacks ?? []).map(({ file, line, column }) => ({ path: toPath(file), line, column })),
+  }
+}
+
+function testPath(test) {
+  const names = [clean(test.name)]
+  for (let node = test.parent; node.type === 'suite'; node = node.parent) names.unshift(clean(node.name))
+  return names
+}
+
+// A file that was cancelled before it ran is still `queued` or `pending`.
+const toStatus = state => (state === 'passed' || state === 'failed' ? state : 'skipped')
+
+let startedAt = 0
+let running = false
+let complete = false
+let cancelling = false
+const unfinished = new Set()
+
+const reporter = {
+  onTestRunStart(specifications) {
+    startedAt = performance.now()
+    unfinished.clear()
+    running = true
+    cancelling = false
+    emit({
+      type: 'run_started',
+      files: specifications.map(spec => fileId(spec.project, spec.moduleId)),
+      complete,
+    })
+    // Runs that Vitest starts by itself cover only what changed.
+    complete = false
+  },
+  onTestModuleQueued(module) {
+    unfinished.add(module.id)
+    emit({ type: 'file_started', file: fileId(module.project, module.moduleId) })
+  },
+  onTestCaseResult(test) {
+    const { state, errors } = test.result()
+    const diagnostic = test.diagnostic()
+    emit({
+      type: 'test_finished',
+      file: fileId(test.project, test.module.moduleId),
+      test: {
+        id: test.id,
+        path: testPath(test),
+        status: toStatus(state),
+        duration_ms: diagnostic?.duration ?? 0,
+        flaky: diagnostic?.flaky ?? false,
+        errors: (errors ?? []).map(toError),
+      },
+    })
+  },
+  onTestModuleEnd(module) {
+    unfinished.delete(module.id)
+    const cutShort = module.state() === 'queued' || module.state() === 'pending'
+    // Vitest marks the tests it did not reach as skipped, like the ones skipped on purpose.
+    const missesTests = module.state() !== 'failed' && [...module.children.allTests('skipped')].length > 0
+    if (cancelling && (cutShort || missesTests)) {
+      emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
+      return
+    }
+    const timing = module.diagnostic()
+    emit({
+      type: 'file_finished',
+      file: fileId(module.project, module.moduleId),
+      status: toStatus(module.state()),
+      errors: module.errors().map(toError),
+      timings: {
+        environment: timing.environmentSetupDuration,
+        setup: timing.setupDuration,
+        import: timing.collectDuration,
+        tests: timing.duration,
+      },
+    })
+  },
+  onUserConsoleLog(log) {
+    const task = log.taskId && vitest.state.idMap.get(log.taskId)
+    const module = task && vitest.state.getReportedEntity(task)
+    const owner = module?.type === 'module' ? module : module?.module
+    emit({
+      type: 'log',
+      stream: log.type,
+      text: clean(log.content).trimEnd(),
+      file: owner ? fileId(owner.project, owner.moduleId) : null,
+    })
+  },
+  onTestRemoved(file) {
+    if (file) emit({ type: 'file_removed', path: toPath(file) })
+  },
+  onTestRunEnd(modules, errors, reason) {
+    running = false
+    // Vitest 3 skips onTestModuleEnd when a file fails to import.
+    for (const module of modules) {
+      if (unfinished.has(module.id)) reporter.onTestModuleEnd(module)
+    }
+    // Vitest reports `passed` here and turns unhandled errors into a failure later, in its CLI.
+    const failed = errors.length > 0 && !vitest.config.dangerouslyIgnoreUnhandledErrors
+    emit({
+      type: 'run_finished',
+      outcome: failed && reason === 'passed' ? 'failed' : reason,
+      duration_ms: performance.now() - startedAt,
+      errors: errors.map(error => ({
+        path: error?.VITEST_TEST_PATH ? toPath(error.VITEST_TEST_PATH) : null,
+        error: toError(error),
+      })),
+    })
+  },
+}
+
+function fatal(message) {
+  emit({ type: 'fatal', message: clean(message) })
+  exit(1)
+}
+
+// Exit from the callback: on Windows, pipes are asynchronous and would lose the last events.
+const exit = code => writeStdout('', () => process.exit(code))
+
+function logStream(stream) {
+  const output = new Writable({
+    write(chunk, _encoding, done) {
+      const text = clean(chunk).trim()
+      if (text) emit({ type: 'log', stream, text, file: null })
+      done()
+    },
+  })
+  // Vitest 4 pipes each worker into this stream, and a pipe ends its target when the
+  // worker exits. That would drop everything logged afterwards.
+  output.end = () => output
+  return output
+}
+
+async function loadVitest() {
+  try {
+    return await import('vitest/node')
+  } catch (error) {
+    if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error
+    throw new Error(
+      `Vitest is not installed in ${root}. Run milon inside a package that uses Vitest, or install it with: npm install -D vitest`,
+    )
+  }
+}
+
+let vitest
+
+function disableCoverage() {
+  if (!vitest.config.coverage.enabled) return
+  // Vitest prepares coverage only in its own `start`, which milon does not call.
+  for (const { config } of [vitest, ...vitest.projects]) config.coverage.enabled = false
+  emit({ type: 'warning', message: 'milon does not support coverage yet. Thresholds are not checked.' })
+}
+
+const cancel = () => {
+  cancelling = true
+  return vitest.cancelCurrentRun('keyboard-input')
+}
+
+let lastRun
+
+async function run(command) {
+  const { files, filters, name_pattern } = command
+  // A small rerun must not decide what a config change runs later.
+  lastRun = { ...command, files: [] }
+  if (running) await cancel()
+  if (name_pattern) vitest.setGlobalTestNamePattern(new RegExp(name_pattern))
+  else vitest.resetGlobalTestNamePattern()
+
+  // This also fills the cache that `getModuleSpecifications` reads.
+  const found = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
+  const specifications =
+    files.length > 0
+      ? files.flatMap(({ path, project = '' }) =>
+          vitest.getModuleSpecifications(resolve(root, path)).filter(spec => (spec.project.name || '') === project),
+        )
+      : found
+  if (specifications.length === 0) {
+    // Vitest reports nothing for an empty run, and milon would wait forever.
+    emit({ type: 'run_started', files: [], complete: true })
+    emit({ type: 'run_finished', outcome: 'passed', duration_ms: 0, errors: [] })
+    return
+  }
+  complete = files.length === 0
+  await vitest.runTestSpecifications(specifications, files.length + filters.length === 0)
+}
+
+async function shutdown() {
+  await vitest.close()
+  // Vitest reports a failed teardown only through the exit code.
+  exit(process.exitCode ?? 0)
+}
+
+try {
+  const { createVitest, version } = await loadVitest()
+  if (Number.parseInt(version) < OLDEST_VITEST) {
+    throw new Error(`milon needs Vitest ${OLDEST_VITEST} or newer, found ${version}`)
+  }
+  // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
+  vitest = await createVitest(
+    'test',
+    { root, watch, reporters: [reporter] },
+    {},
+    { stdout: logStream('stdout'), stderr: logStream('stderr') },
+  )
+  disableCoverage()
+  emit({ type: 'ready', protocol: PROTOCOL_VERSION, engine: 'vitest', engine_version: version })
+
+  // A change in the config file replaces the Vite server and forgets the tests.
+  vitest.onAfterSetServer(() => {
+    disableCoverage()
+    if (lastRun) return run(lastRun)
+  })
+
+  const input = createInterface({ input: process.stdin })
+  input.on('line', line => {
+    const command = JSON.parse(line)
+    const actions = {
+      run: () => run(command),
+      update_snapshots: () => vitest.updateSnapshot(),
+      cancel,
+      shutdown,
+    }
+    actions[command.type]().catch(error => fatal(error.message))
+  })
+  // milon died without a shutdown. Do not outlive it.
+  input.on('close', () => process.exit(1))
+} catch (error) {
+  fatal(error.message)
+}
