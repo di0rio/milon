@@ -1,0 +1,648 @@
+//! Turns the state into lines. The only module that knows what goes where.
+
+use std::{collections::HashMap, fs, path::Path, time::Duration};
+
+use milon_core::{
+    state::{FilePhase, FileState, Phase},
+    text::{duration, file_name, plural},
+};
+use milon_protocol::{FileId, Location, Status, TestError, TestReport, UnhandledError};
+use ratatui::{
+    Frame,
+    layout::Position,
+    style::Style,
+    text::{Line, Span},
+};
+
+use crate::{
+    app::{App, Key, Screen, summary, test_name},
+    theme::{Theme, mark, space},
+};
+
+/// What the state cannot know, because it has no clock and no disk.
+pub struct Context<'a> {
+    pub theme: &'a Theme,
+    pub root: &'a Path,
+    /// Since the current run started.
+    pub elapsed: Duration,
+    pub running_for: &'a HashMap<FileId, Duration>,
+}
+
+impl Context<'_> {
+    fn spinner(&self) -> &'static str {
+        let frame = self.elapsed.as_millis() / 120;
+        mark::RUNNING[frame as usize % mark::RUNNING.len()]
+    }
+
+    fn status(&self, status: Status) -> (&'static str, Style) {
+        match status {
+            Status::Passed => (mark::PASSED, self.theme.passed),
+            Status::Failed => (mark::FAILED, self.theme.failed),
+            Status::Skipped => (mark::SKIPPED, self.theme.muted),
+        }
+    }
+}
+
+/// Rows of the live area that are not results: header, gap, rule, input, hint.
+const CHROME: usize = 5;
+
+pub fn list(frame: &mut Frame, app: &App, context: &Context) {
+    let t = context.theme;
+    let area = frame.area();
+    let width = usize::from(area.width.min(space::MAX_WIDTH));
+    let room = usize::from(area.height).saturating_sub(CHROME).max(1);
+
+    let mut lines = vec![header(app, context), Line::default()];
+    let mut position = String::new();
+    if let Some(commands) = app.commands() {
+        let selected = app.selected_command();
+        for (i, (name, about, _)) in window(&commands, selected, room) {
+            lines.push(Line::from(vec![
+                gutter(t, i == selected),
+                Span::styled(format!("/{name:<8}"), t.text),
+                Span::styled(fit(about, width.saturating_sub(12)), t.muted),
+            ]));
+        }
+        if commands.is_empty() {
+            lines.push(message(t, "No such command. Press Esc to clear.", width));
+        }
+    } else {
+        let rows = app.rows();
+        let selected = app.selected_index(&rows);
+        for (i, key) in window(&rows, selected, room) {
+            lines.push(row(app, context, key, i == selected, width));
+        }
+        if rows.is_empty() {
+            if let Some(text) = empty_text(app) {
+                lines.push(message(t, text, width));
+            }
+        } else if rows.len() > room {
+            position = format!("{} of {}", selected + 1, rows.len());
+        }
+    }
+
+    lines.push(Line::styled("─".repeat(width), t.line));
+    let input_row = lines.len() as u16;
+    lines.push(input(app, t, width));
+    lines.push(spread(
+        Span::styled(format!("  {}", hint(app, width)), t.muted),
+        Span::styled(position, t.muted),
+        width,
+    ));
+
+    for (y, line) in (area.y..area.bottom()).zip(&lines) {
+        frame.buffer_mut().set_line(area.x, y, line, area.width);
+    }
+    let typed = Span::raw(visible_query(app, width)).width() as u16;
+    if area.y + input_row < area.bottom() {
+        frame.set_cursor_position(Position::new(
+            area.x + 2 * space::GUTTER + typed,
+            area.y + input_row,
+        ));
+    }
+}
+
+fn header<'a>(app: &App, context: &Context) -> Line<'a> {
+    let t = context.theme;
+    let run = &app.run;
+    let counts = run.test_counts();
+    let gap = || Span::raw("  ");
+    let lead = |mark: &'static str, style, text: String| {
+        vec![
+            Span::styled(mark, style),
+            Span::raw(" "),
+            Span::styled(text, t.heading),
+        ]
+    };
+    match run.phase {
+        Phase::Idle => Line::from(lead(context.spinner(), t.text, "Starting Vitest".into())),
+        Phase::Running => {
+            let progress = format!("{} of {}", run.run_done, plural(run.run_total, "file"));
+            let mut spans = lead(context.spinner(), t.text, progress);
+            let failed = app.failure_count();
+            if failed > 0 {
+                spans.extend([gap(), Span::styled(format!("{failed} failed"), t.failed)]);
+            }
+            if counts.passed > 0 {
+                spans.extend([
+                    gap(),
+                    Span::styled(format!("{} passed", counts.passed), t.passed),
+                ]);
+            }
+            let elapsed = duration(context.elapsed.as_millis() as f64);
+            spans.extend([gap(), Span::styled(elapsed, t.muted)]);
+            Line::from(spans)
+        }
+        Phase::Finished { .. } if run.files.is_empty() => {
+            Line::from(lead(mark::SKIPPED, t.muted, "No test files".into()))
+        }
+        Phase::Finished { .. } => {
+            let (status, _) = app.outcome();
+            let (glyph, style) = context.status(status);
+            let text = match status {
+                Status::Failed => format!("{} failed", app.failure_count()),
+                Status::Passed => "All passed".into(),
+                Status::Skipped => match run.unfinished().count() {
+                    0 => "Stopped".into(),
+                    count => format!("{} not run", plural(count, "file")),
+                },
+            };
+            let rest = summary(milon_core::state::Counts {
+                failed: 0,
+                ..counts
+            });
+            let mut spans = lead(glyph, style, text);
+            spans.extend([gap(), Span::styled(rest, t.muted)]);
+            spans.extend([gap(), Span::styled("watching for changes", t.muted)]);
+            Line::from(spans)
+        }
+    }
+}
+
+fn row<'a>(app: &App, context: &Context, key: &Key, selected: bool, width: usize) -> Line<'a> {
+    let t = context.theme;
+    let file = &app.run.files[&key.file];
+    if let Some(test) = app.test(key) {
+        let (glyph, style) = test_mark(context, test);
+        let name = test_name(test);
+        let room = width.saturating_sub(6);
+        let shown = fit(&name, room);
+        let left = room.saturating_sub(Span::raw(shown.as_str()).width() + 2);
+        let why = test.errors.first().map_or("", first_line);
+        return Line::from(vec![
+            gutter(t, selected),
+            Span::raw("  "),
+            Span::styled(glyph, style),
+            Span::raw(" "),
+            Span::styled(shown, t.text),
+            Span::raw("  "),
+            Span::styled(
+                if left > 8 {
+                    fit(why, left)
+                } else {
+                    String::new()
+                },
+                t.muted,
+            ),
+        ]);
+    }
+
+    let (glyph, style) = match file.phase {
+        FilePhase::Queued => (mark::QUEUED, t.muted),
+        FilePhase::Running => (context.spinner(), t.text),
+        FilePhase::Finished(Status::Passed) if file.tests.iter().any(|test| test.flaky) => {
+            (mark::FLAKY, t.text)
+        }
+        FilePhase::Finished(status) => context.status(status),
+    };
+    let time = match file.phase {
+        FilePhase::Queued => String::new(),
+        FilePhase::Running => context
+            .running_for
+            .get(&key.file)
+            .map_or(String::new(), |time| duration(time.as_millis() as f64)),
+        FilePhase::Finished(_) => duration(file.duration_ms()),
+    };
+    let tests = match file.tests.len() {
+        0 => String::new(),
+        count => plural(count, "test"),
+    };
+    let facts = if width < usize::from(space::COMPACT_WIDTH) {
+        String::new()
+    } else {
+        format!("  {tests:>9}  {time:>7}")
+    };
+    let room = width.saturating_sub(4 + facts.len());
+    let name = file_name(&key.file);
+    let path = fit_path(&name, room);
+    // A file that broke outside its tests has no row below it to say why.
+    let left = room.saturating_sub(Span::raw(path.as_str()).width() + 2);
+    let why = match file.errors.first() {
+        Some(error) if left > 8 => format!("  {}", fit(first_line(error), left)),
+        _ => String::new(),
+    };
+    spread(
+        Line::from(vec![
+            gutter(t, selected),
+            Span::styled(glyph, style),
+            Span::raw(" "),
+            Span::styled(path, t.text),
+            Span::styled(why, t.muted),
+        ]),
+        Span::styled(facts, t.muted),
+        width,
+    )
+}
+
+fn test_mark(context: &Context, test: &TestReport) -> (&'static str, Style) {
+    if test.flaky {
+        (mark::FLAKY, context.theme.text)
+    } else {
+        context.status(test.status)
+    }
+}
+
+fn empty_text(app: &App) -> Option<&'static str> {
+    match app.run.phase {
+        Phase::Idle => None,
+        _ if !app.query.is_empty() => Some("No test matches. Press Esc to clear."),
+        Phase::Finished { .. } => Some(
+            "No test files here. Check the name you typed, or `include` in your Vitest config.",
+        ),
+        Phase::Running => None,
+    }
+}
+
+fn input<'a>(app: &App, t: &Theme, width: usize) -> Line<'a> {
+    let text = if app.query.is_empty() {
+        Span::styled("type to filter, / for commands", t.muted)
+    } else {
+        Span::styled(visible_query(app, width), t.text)
+    };
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled(mark::PROMPT, t.text),
+        Span::raw(" "),
+        text,
+    ])
+}
+
+/// The end of a long query matters more than its start.
+fn visible_query(app: &App, width: usize) -> String {
+    fit_path(&app.query, width.saturating_sub(5))
+}
+
+fn hint(app: &App, width: usize) -> &'static str {
+    if app.commands().is_some() {
+        "enter run   esc clear"
+    } else if width < usize::from(space::COMPACT_WIDTH) {
+        "enter open  tab rerun"
+    } else {
+        "enter open   tab rerun   ↑↓ move   ctrl-c quit"
+    }
+}
+
+/// A full screen view. Returns the highest useful scroll position.
+pub fn reading(frame: &mut Frame, app: &App, context: &Context) -> usize {
+    let t = context.theme;
+    let area = frame.area();
+    let width = usize::from(area.width.min(space::MAX_WIDTH));
+    let height = usize::from(area.height).saturating_sub(2);
+
+    let content = match &app.screen {
+        Screen::List => vec![],
+        Screen::Detail(key) => detail(app, context, key),
+        Screen::Slowest => slowest(app, t, width),
+        Screen::Output => output(app, t),
+    };
+    let lines: Vec<_> = content.iter().flat_map(|line| wrap(line, width)).collect();
+    let last = lines.len().saturating_sub(height);
+    let start = app.scroll.min(last);
+
+    for (y, line) in (area.y..).zip(lines.iter().skip(start).take(height)) {
+        frame.buffer_mut().set_line(area.x, y, line, area.width);
+    }
+    if area.height >= 2 {
+        let keys = match app.screen {
+            Screen::Detail(_) if app.failures().len() > 1 => {
+                "esc back   tab rerun   ←→ other failures"
+            }
+            Screen::Detail(_) => "esc back   tab rerun",
+            _ => "esc back",
+        };
+        let more = (start * 100)
+            .checked_div(last)
+            .map_or(String::new(), |percent| format!("↑↓ {percent}%"));
+        let rule = Line::styled("─".repeat(width), t.line);
+        let hint = spread(
+            Span::styled(keys, t.muted),
+            Span::styled(more, t.muted),
+            width,
+        );
+        let buffer = frame.buffer_mut();
+        buffer.set_line(area.x, area.bottom() - 2, &rule, area.width);
+        buffer.set_line(area.x, area.bottom() - 1, &hint, area.width);
+    }
+    last
+}
+
+fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
+    let t = context.theme;
+    let Some(file) = app.run.files.get(&key.file) else {
+        return vec![Line::raw("This file is gone.")];
+    };
+    let mut lines = vec![Line::styled(file_name(&key.file), t.heading)];
+    match file.phase {
+        FilePhase::Queued => lines.push(Line::styled("Waiting to run.", t.muted)),
+        FilePhase::Running => lines.push(Line::styled("Running.", t.muted)),
+        FilePhase::Finished(_) => lines.push(Line::styled(time_split(file), t.muted)),
+    }
+
+    let one = app.test(key);
+    let failing: Vec<_> = match one {
+        Some(test) => vec![test],
+        None => file.failed_tests().collect(),
+    };
+    for error in file.errors.iter().filter(|_| one.is_none()) {
+        lines.push(Line::default());
+        lines.extend(explain(context, error));
+    }
+    for test in failing {
+        let (glyph, style) = test_mark(context, test);
+        lines.extend([
+            Line::default(),
+            Line::from(vec![
+                Span::styled(glyph, style),
+                Span::raw(" "),
+                Span::styled(test_name(test), t.heading),
+                Span::styled(format!("  {}", duration(test.duration_ms)), t.muted),
+            ]),
+        ]);
+        for error in &test.errors {
+            lines.extend(explain(context, error));
+        }
+    }
+
+    if one.is_none() {
+        let others: Vec<_> = file
+            .tests
+            .iter()
+            .filter(|test| test.status != Status::Failed)
+            .collect();
+        if !others.is_empty() {
+            lines.push(Line::default());
+        }
+        for test in others {
+            let (glyph, style) = test_mark(context, test);
+            lines.push(Line::from(vec![
+                Span::styled(glyph, style),
+                Span::raw(" "),
+                Span::styled(test_name(test), t.text),
+                Span::styled(format!("  {}", duration(test.duration_ms)), t.muted),
+            ]));
+        }
+    }
+    if !file.logs.is_empty() {
+        lines.extend([
+            Line::default(),
+            Line::styled("Printed by this file", t.heading),
+        ]);
+        lines.extend(
+            file.logs
+                .iter()
+                .map(|log| Line::styled(log.clone(), t.muted)),
+        );
+    }
+    lines
+}
+
+fn explain<'a>(context: &Context, error: &TestError) -> Vec<Line<'a>> {
+    let t = context.theme;
+    let mut lines: Vec<_> = format!("{}: {}", error.name, error.message)
+        .lines()
+        .map(|line| Line::styled(line.to_owned(), t.text))
+        .collect();
+    // The place comes before the diff, which can be longer than a small panel.
+    if let Some(at) = error.stack.first() {
+        lines.push(Line::default());
+        lines.push(place(at, t.text));
+        lines.extend(source(context, at));
+    }
+    if let Some(diff) = &error.diff {
+        lines.push(Line::default());
+        lines.extend(diff.lines().map(|line| {
+            // Vitest marks what the test expected with `-` and what it got with `+`.
+            let style = match line.as_bytes().first() {
+                Some(b'-') => t.passed,
+                Some(b'+') => t.failed,
+                _ => t.muted,
+            };
+            Line::styled(format!("  {line}"), style)
+        }));
+    }
+    if error.stack.len() > 1 {
+        lines.push(Line::default());
+    }
+    lines.extend(error.stack.iter().skip(1).map(|at| place(at, t.muted)));
+    lines
+}
+
+/// Editors turn `path:line:column` into a link.
+fn place<'a>(at: &Location, style: Style) -> Line<'a> {
+    Line::styled(format!("{}:{}:{}", at.path, at.line, at.column), style)
+}
+
+/// The failing line with two lines around it.
+fn source<'a>(context: &Context, at: &Location) -> Vec<Line<'a>> {
+    let t = context.theme;
+    let Ok(text) = fs::read_to_string(context.root.join(&at.path)) else {
+        return vec![];
+    };
+    let target = at.line as usize;
+    text.lines()
+        .enumerate()
+        .map(|(i, line)| (i + 1, line.replace('\t', "  ")))
+        .skip(target.saturating_sub(3))
+        .take_while(|(number, _)| *number <= target + 2)
+        .map(|(number, line)| {
+            let (bar, style) = if number == target {
+                (mark::SELECTED, t.text)
+            } else {
+                (" ", t.muted)
+            };
+            Line::from(vec![
+                Span::styled(bar, t.failed),
+                Span::styled(format!("{number:>4}  "), t.muted),
+                Span::styled(line, style),
+            ])
+        })
+        .collect()
+}
+
+fn time_split(file: &FileState) -> String {
+    let t = &file.timings;
+    let parts: Vec<_> = [
+        ("environment", t.environment),
+        ("setup", t.setup),
+        ("import", t.import),
+        ("tests", t.tests),
+    ]
+    .into_iter()
+    .filter(|(_, ms)| *ms >= 1.0)
+    .map(|(name, ms)| format!("{name} {}", duration(ms)))
+    .collect();
+    parts.join("   ")
+}
+
+fn slowest<'a>(app: &App, t: &Theme, width: usize) -> Vec<Line<'a>> {
+    let mut files: Vec<_> = app
+        .run
+        .files
+        .iter()
+        .filter(|(_, file)| matches!(file.phase, FilePhase::Finished(_)))
+        .collect();
+    if files.is_empty() {
+        return vec![Line::raw("Nothing finished yet.")];
+    }
+    files.sort_by(|a, b| b.1.duration_ms().total_cmp(&a.1.duration_ms()));
+
+    let total = |pick: fn(&FileState) -> f64| files.iter().map(|(_, file)| pick(file)).sum::<f64>();
+    let phases = [
+        (
+            "environment",
+            total(|f| f.timings.environment),
+            "starting jsdom, happy-dom or similar",
+        ),
+        (
+            "setup",
+            total(|f| f.timings.setup),
+            "running your setup files",
+        ),
+        (
+            "import",
+            total(|f| f.timings.import),
+            "loading each test file and what it imports",
+        ),
+        ("tests", total(|f| f.timings.tests), "running the tests"),
+    ];
+    let all = phases.iter().map(|(_, ms, _)| ms).sum::<f64>().max(1.0);
+
+    let mut lines = vec![
+        Line::styled("Where the time goes", t.heading),
+        Line::styled(
+            "Added up over all files. They run in parallel, so you wait less.",
+            t.muted,
+        ),
+        Line::default(),
+    ];
+    for (name, ms, about) in phases {
+        let share = ms * 100.0 / all;
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!("{share:>4.0}%  {name:<12}{:>7}", duration(ms)),
+                t.text,
+            ),
+            Span::styled(format!("  {about}"), t.muted),
+        ]));
+    }
+    lines.extend([Line::default(), Line::styled("Slowest files", t.heading)]);
+    for (id, file) in files.iter().take(15) {
+        let time = duration(file.duration_ms());
+        let path = fit_path(&file_name(id), width.saturating_sub(9));
+        lines.push(Line::from(format!("{time:>7}  {path}")));
+        lines.push(Line::styled(
+            format!("         {}", time_split(file)),
+            t.muted,
+        ));
+    }
+    lines
+}
+
+fn output<'a>(app: &App, t: &Theme) -> Vec<Line<'a>> {
+    let mut lines = vec![
+        Line::styled("Printed outside any test file", t.heading),
+        Line::default(),
+    ];
+    for UnhandledError { path, error } in &app.run.errors {
+        if let Some(path) = path {
+            lines.push(Line::styled(format!("While {path} was running"), t.muted));
+        }
+        lines.push(Line::styled(
+            format!("{}: {}", error.name, error.message),
+            t.failed,
+        ));
+        lines.extend(error.stack.iter().map(|at| place(at, t.text)));
+        lines.push(Line::default());
+    }
+    if app.run.logs.is_empty() && app.run.errors.is_empty() {
+        lines.push(Line::styled("Nothing.", t.muted));
+    }
+    lines.extend(app.run.logs.iter().map(|log| Line::raw(log.clone())));
+    lines
+}
+
+fn gutter<'a>(t: &Theme, selected: bool) -> Span<'a> {
+    let text = if selected {
+        format!("{} ", mark::SELECTED)
+    } else {
+        "  ".into()
+    };
+    Span::styled(text, t.text)
+}
+
+fn message<'a>(t: &Theme, text: &str, width: usize) -> Line<'a> {
+    Line::styled(format!("  {}", fit(text, width.saturating_sub(2))), t.muted)
+}
+
+fn first_line(error: &TestError) -> &str {
+    error.message.lines().next().unwrap_or_default()
+}
+
+/// The part of `items` that keeps `selected` visible, with original indexes.
+fn window<T>(items: &[T], selected: usize, room: usize) -> impl Iterator<Item = (usize, &T)> {
+    let start = (selected + 1).saturating_sub(room);
+    items.iter().enumerate().skip(start).take(room)
+}
+
+/// `left` and `right` at the two ends of a line.
+fn spread<'a>(left: impl Into<Line<'a>>, right: Span<'a>, width: usize) -> Line<'a> {
+    let mut line = left.into();
+    let gap = width.saturating_sub(line.width() + right.width());
+    line.push_span(Span::raw(" ".repeat(gap)));
+    line.push_span(right);
+    line
+}
+
+/// Cuts the end.
+fn fit(text: &str, width: usize) -> String {
+    if Span::raw(text).width() <= width {
+        return text.to_owned();
+    }
+    let mut cut = String::new();
+    for c in text.chars() {
+        if Span::raw(format!("{cut}{c}…")).width() > width {
+            break;
+        }
+        cut.push(c);
+    }
+    cut + "…"
+}
+
+/// Cuts the start, because the file name is at the end of a path.
+fn fit_path(path: &str, width: usize) -> String {
+    if Span::raw(path).width() <= width {
+        return path.to_owned();
+    }
+    let mut start = path.len();
+    for (i, _) in path.char_indices().rev() {
+        if Span::raw(format!("…{}", &path[i..])).width() > width {
+            break;
+        }
+        start = i;
+    }
+    format!("…{}", &path[start..])
+}
+
+/// Ratatui can wrap, but does not say into how many lines, and scrolling needs that.
+fn wrap<'a>(line: &Line<'a>, width: usize) -> Vec<Line<'a>> {
+    let mut lines = vec![Line::default().style(line.style)];
+    let mut used = 0;
+    for span in &line.spans {
+        for grapheme in span.styled_graphemes(Style::new()) {
+            let piece = Span::styled(grapheme.symbol.to_owned(), grapheme.style);
+            if used + piece.width() > width.max(1) {
+                lines.push(Line::default().style(line.style));
+                used = 0;
+            }
+            used += piece.width();
+            let last = lines.last_mut().expect("starts with one line");
+            match last.spans.last_mut() {
+                Some(end) if end.style == piece.style => {
+                    end.content.to_mut().push_str(&piece.content)
+                }
+                _ => last.push_span(piece),
+            }
+        }
+    }
+    lines
+}

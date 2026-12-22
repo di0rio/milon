@@ -1,0 +1,14 @@
+[package]
+name = "milon-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+milon-core.workspace = true
+milon-protocol.workspace = true
+# Without `scrolling-regions`: with one row above the live area it scrolls a region of one
+# row, which terminals ignore, and then the whole screen scrolls instead.
+ratatui = "0.30.2"
+terminal-colorsaurus = "1.0.3"
+tokio.workspace = true
