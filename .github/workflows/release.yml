@@ -55,3 +55,38 @@ jobs:
         with:
           name: npm-package
           path: npm/dist
+      # A tarball keeps the executable bits that artifacts lose.
+      - run: npm pack ./npm/dist/milon && mv milon-*.tgz milon.tgz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-tarball
+          path: milon.tgz
+
+  # Installs the finished package the way a user does, on every system it supports.
+  try:
+    needs: pack
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-tarball
+          path: tarball
+      - run: |
+          mkdir project && cd project
+          echo '{"type":"module","private":true}' > package.json
+          cp ../fixtures/coverage/pass.test.ts .
+          npm install --no-fund --no-audit vitest ../tarball/milon.tgz
+          npx milon --version
+          npx milon run
