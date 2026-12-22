@@ -40,6 +40,9 @@ const IDLE_WORKERS: usize = 4;
 /// Editors write a file in several steps.
 const SETTLE: Duration = Duration::from_millis(40);
 
+/// About what a worker needs before its first test.
+const WORKER_START_MS: f64 = 300.0;
+
 /// Above this, a worker is replaced, because some package keeps memory between files.
 const MAX_WORKER_BYTES: u64 = 1_500_000_000;
 
@@ -313,7 +316,7 @@ impl Session {
 
         // Node starts while Rust compiles.
         if !plan.is_empty() && self.workers.is_empty() {
-            for _ in 0..self.limit(plan.len()) {
+            for _ in 0..self.limit(plan.iter().map(|it| &it.file)) {
                 self.add_worker(plan[0].kind.clone())?;
             }
         }
@@ -387,16 +390,31 @@ impl Session {
         Ok(())
     }
 
-    fn limit(&self, files: usize) -> usize {
+    /// How many workers finish these files first. Each one takes time to start, so more of
+    /// them can be slower.
+    fn limit<'a>(&self, files: impl IntoIterator<Item = &'a FileId>) -> usize {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        let mut limit = cores.saturating_sub(1);
+        let times: Vec<_> = files
+            .into_iter()
+            .map(|file| self.durations.get(&file.path).copied())
+            .collect();
+        let known: Option<Vec<f64>> = times.iter().copied().collect();
+        let useful = match known {
+            // Nothing can end before the slowest file.
+            Some(known) => {
+                let slowest = known.iter().copied().fold(WORKER_START_MS, f64::max);
+                (known.iter().sum::<f64>() / slowest).ceil() as usize
+            }
+            None => cores / 2,
+        };
+        let mut limit = useful.min(cores.saturating_sub(1)).min(times.len());
         for project in &self.config.projects {
             if !project.file_parallelism {
                 limit = 1;
             }
             limit = limit.min(project.max_workers.unwrap_or(limit));
         }
-        limit.min(files).max(1)
+        limit.max(1)
     }
 
     fn add_worker(&mut self, kind: Kind) -> Result<(), String> {
@@ -469,7 +487,13 @@ impl Session {
             return Ok(());
         }
         // Some file can still wait for a kind of worker that nobody has.
-        let limit = self.limit(run.queue.len() + busy);
+        let limit = self.limit(
+            run.queue.iter().map(|it| &it.file).chain(
+                self.workers
+                    .iter()
+                    .filter_map(|it| Some(&it.job.as_ref()?.file)),
+            ),
+        );
         let waiting = run
             .queue
             .iter()

@@ -327,7 +327,10 @@ impl Graph {
             || specifier.starts_with("@vitest/")
         {
             return match self.resolver.resolve(path, specifier)? {
-                Target::Source(id) | Target::Package(id) => Some(id),
+                // Vitest looks for this prefix, and on Windows does not find itself without it.
+                Target::Source(id) | Target::Package(id) => {
+                    Some(format!("/@fs/{}", id.trim_start_matches('/')))
+                }
                 Target::Builtin => None,
             };
         }

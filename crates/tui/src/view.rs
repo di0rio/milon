@@ -152,7 +152,9 @@ fn header<'a>(app: &App, context: &Context) -> Line<'a> {
                 ..counts
             });
             let mut spans = lead(glyph, style, text);
-            spans.extend([gap(), Span::styled(rest, t.muted)]);
+            if counts.passed + counts.skipped + counts.flaky > 0 || status != Status::Failed {
+                spans.extend([gap(), Span::styled(rest, t.muted)]);
+            }
             spans.extend([gap(), Span::styled("watching for changes", t.muted)]);
             Line::from(spans)
         }
