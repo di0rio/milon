@@ -17,7 +17,7 @@ const version = /\[workspace\.package\]\s+version = "([^"]+)"/.exec(readFileSync
 const shared = {
   version,
   license: main.license,
-  repository: { type: 'git', url: 'git+https://github.com/opensoftwarehouse/milon.git' },
+  repository: { type: 'git', url: 'git+https://github.com/di0rio/milon.git' },
 }
 
 const write = (folder, value) => writeFileSync(join(folder, 'package.json'), `${JSON.stringify(value, null, 2)}\n`)
@@ -48,7 +48,7 @@ const folder = join(dist, 'milon')
 cpSync(join(here, 'milon'), folder, { recursive: true })
 copyFileSync(join(root, 'LICENSE'), join(folder, 'LICENSE'))
 // npm does not serve files from the repository, so images need full links.
-const raw = 'https://raw.githubusercontent.com/opensoftwarehouse/milon/main/design/'
+const raw = 'https://raw.githubusercontent.com/di0rio/milon/main/design/'
 const readme = readFileSync(join(root, 'README.md'), 'utf8')
 writeFileSync(join(folder, 'README.md'), readme.replaceAll(/(["(])design\//g, `$1${raw}`))
 write(folder, {
