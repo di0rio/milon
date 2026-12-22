@@ -3,10 +3,11 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
 
 use rayon::prelude::*;
+use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 
@@ -27,6 +28,8 @@ pub struct Module {
     pub resolved: BTreeMap<String, String>,
     /// Why the file cannot run, shown when a test imports it.
     pub error: Option<String>,
+    /// The line and column of `error`.
+    pub error_at: Option<(u32, u32)>,
     #[serde(skip)]
     pub sources: Vec<String>,
     #[serde(skip)]
@@ -44,8 +47,8 @@ pub struct Graph {
     modules: FxHashMap<String, Arc<Module>>,
 }
 
-const ASSETS: [&str; 40] = [
-    "apng", "bmp", "png", "jpg", "jpeg", "jfif", "pjpeg", "pjp", "gif", "svg", "ico", "webp",
+const ASSETS: [&str; 39] = [
+    "apng", "bmp", "png", "jpg", "jpeg", "jfif", "pjpeg", "pjp", "gif", "ico", "webp",
     "avif", "cur", "jxl", "mp4", "webm", "ogg", "mp3", "wav", "flac", "aac", "opus", "mov", "m4a",
     "vtt", "woff", "woff2", "eot", "ttf", "otf", "webmanifest", "pdf", "txt", "glb", "gltf",
     "hdr", "obj", "heic", "heif",
@@ -166,8 +169,8 @@ impl Graph {
                 Ok(text) => return Ok(value(quote(&text))),
                 Err(failed) => return Ok(failed),
             },
-            "url" => return Ok(value(quote(&self.url(file)))),
-            "" => match extension.as_str() {
+            "url" if extension != "svg" => return Ok(value(quote(&self.url(file)))),
+            "" | "url" => match extension.as_str() {
                 "css" | "scss" | "sass" | "less" | "styl" | "stylus" | "pcss" | "postcss" | "sss" => {
                     if self.project.css {
                         return Err("compiled stylesheets (test.css)".into());
@@ -179,6 +182,10 @@ impl Graph {
                         "\"\"".into()
                     }));
                 }
+                "svg" => match std::fs::read_to_string(path) {
+                    Ok(text) if text.len() < self.project.assets_inline_limit => return Ok(value(inline_svg(&text))),
+                    _ => return Ok(value(quote(&self.url(file)))),
+                },
                 kind if ASSETS.contains(&kind) => return Ok(value(quote(&self.url(file)))),
                 "json" => match read() {
                     Ok(text) => {
@@ -214,7 +221,10 @@ impl Graph {
                 module.code = source.code;
                 module.map = source.map;
             }
-            Err(transform::Error::Syntax(message)) => module.error = Some(message),
+            Err(transform::Error::Syntax { message, line, column }) => {
+                module.error = Some(message);
+                module.error_at = Some((line, column));
+            }
             Err(transform::Error::Unsupported(what)) => {
                 return Err(format!("{what}, in {file}"));
             }
@@ -251,6 +261,22 @@ impl Graph {
             None => format!("/@fs{file}"),
         }
     }
+}
+
+/// Vite puts small images of this kind in the code, also while developing.
+fn inline_svg(text: &str) -> String {
+    static NESTED_QUOTES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""[^"']*'[^"]*"|'[^'"]*"[^']*'"#).unwrap());
+    static BETWEEN_TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r">\s+<").unwrap());
+    static SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
+    if text.contains("<text") || text.contains("<foreignObject") || NESTED_QUOTES.is_match(text) {
+        return format!("'data:image/svg+xml;base64,' + Buffer.from({}).toString('base64')", quote(text));
+    }
+    let text = BETWEEN_TAGS.replace_all(text.trim(), "><");
+    let text = [('"', "'"), ('%', "%25"), ('#', "%23"), ('<', "%3c"), ('>', "%3e")]
+        .iter()
+        .fold(text.into_owned(), |text, (from, to)| text.replace(*from, to));
+    quote(&format!("data:image/svg+xml,{}", SPACE.replace_all(&text, "%20")))
 }
 
 fn quote(text: &str) -> String {

@@ -1,0 +1,16 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`fails when it differs 1`] = `
+{
+  "changed": false,
+}
+`;
+
+exports[`matches a file 1`] = `
+{
+  "a": 1,
+  "b": [
+    "x",
+  ],
+}
+`;

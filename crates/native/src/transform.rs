@@ -10,6 +10,7 @@ use oxc::{
     ast::{ast::*, builder::AstBuilder},
     ast_visit::{Visit, VisitMut, walk, walk_mut},
     codegen::{Codegen, CodegenOptions},
+    diagnostics::OxcDiagnostic,
     parser::Parser,
     semantic::{ScopeFlags, SemanticBuilder},
     span::{GetSpan, SPAN, SourceType, Span},
@@ -51,7 +52,7 @@ pub enum Package {
 #[derive(Debug, PartialEq)]
 pub enum Error {
     /// The user's mistake, shown as the error of the file.
-    Syntax(String),
+    Syntax { message: String, line: u32, column: u32 },
     /// Valid code that this engine cannot run yet.
     Unsupported(String),
 }
@@ -78,7 +79,7 @@ pub fn source(
     let parsed = Parser::new(&allocator, text, kind).parse();
     let mut program = parsed.program;
     if let Some(error) = parsed.diagnostics.into_iter().next() {
-        return Err(Error::Syntax(error.with_source_code(text.to_owned()).to_string()));
+        return Err(syntax(&error, text));
     }
 
     let mut check = Unsupported(None);
@@ -97,7 +98,7 @@ pub fn source(
     let transformed =
         Transformer::new(&allocator, path, &options).build_with_scoping(scoping, &mut program);
     if let Some(error) = transformed.diagnostics.into_iter().next() {
-        return Err(Error::Syntax(error.to_string()));
+        return Err(syntax(&error, text));
     }
 
     let ast = AstBuilder::from_program(&allocator, &program);
@@ -122,6 +123,17 @@ pub fn source(
         map: output.map.map(|map| map.to_json_string()).unwrap_or_default(),
         mocks: mocks.0,
     })
+}
+
+fn syntax(error: &OxcDiagnostic, text: &str) -> Error {
+    let offset = error.labels.first().map_or(0, |label| label.offset() as usize);
+    let before = text.get(..offset).unwrap_or("");
+    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    Error::Syntax {
+        message: error.message.to_string(),
+        line: before.matches('\n').count() as u32 + 1,
+        column: before[line_start..].encode_utf16().count() as u32 + 1,
+    }
 }
 
 fn options(jsx: &JsxSettings, typescript: Option<&CompilerOptions>) -> TransformOptions {

@@ -46,6 +46,8 @@ pub struct Project {
     /// Stylesheets are compiled instead of ignored.
     pub css: bool,
     pub tsconfig_paths: bool,
+    /// Images smaller than this become part of the code.
+    pub assets_inline_limit: usize,
     pub ignore_unhandled: bool,
     /// Vitest's own config for its workers. Only Node can read it.
     pub config: String,

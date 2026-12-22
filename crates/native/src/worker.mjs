@@ -231,7 +231,10 @@ function addModules(modules) {
 function fetched(id) {
   const module = sources.get(id)
   if (module) {
-    if (module.error) throw Object.assign(new SyntaxError(module.error), { stack: '' })
+    if (module.error) {
+      const [line, column] = module.error_at ?? [1, 1]
+      throw at(Object.assign(new Error(module.error), { name: 'SyntaxError' }), id, line, column)
+    }
     const { code, map } = module
     const inline = map && setup.major < 5
     return {
@@ -244,6 +247,21 @@ function fetched(id) {
     }
   }
   if (packages[id]) return { externalize: id, type: 'module' }
+}
+
+/** Where in the project each load error comes from. Vite copies these errors without their stack. */
+const places = new Map()
+function at(error, path, line, column) {
+  places.set(error.message, { path: toPath(path.split('?')[0]), line, column })
+  return error
+}
+
+function notFound(id, importer) {
+  const error = Object.assign(new Error(`Cannot find ${/^[./]/.test(id) ? 'module' : 'package'} '${id}'${importer ? ` imported from ${importer}` : ''}`), { code: 'ERR_MODULE_NOT_FOUND' })
+  if (!importer || !existsSync(importer)) return error
+  const lines = readFileSync(importer, 'utf8').split('\n')
+  const line = lines.findIndex(text => /['"]/.test(text) && text.includes(id))
+  return line < 0 ? error : at(error, importer, line + 1, lines[line].indexOf(id))
 }
 
 const target = id => (isBuiltin(id) ? { file: id, id, url: id.startsWith('node:') ? id : `node:${id}` } : { file: id.split('?')[0], id, url: id })
@@ -262,7 +280,7 @@ const server = {
     const now = to && fetched(to)
     if (now) return now
     if (to) return { externalize: isBuiltin(to) ? to : pathToFileURL(to).href, type: isBuiltin(to) ? 'builtin' : 'module' }
-    throw Object.assign(new Error(`Cannot find module '${id}'${importer ? ` imported from '${importer}'` : ''}`), { code: 'ERR_MODULE_NOT_FOUND' })
+    throw notFound(id, importer)
   },
   async resolve(id, importer) {
     if (sources.has(id) || packages[id]) return target(id)
@@ -304,9 +322,11 @@ const server = {
 const toPath = path => relative(root, path).split(sep).join('/')
 
 function toStack(error) {
+  const place = places.get(error?.message)
+  if (place) return [place]
   const frames = []
   for (const line of clean(error?.stack).split('\n')) {
-    const found = /^\s*at (?:.*\()?((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^()]*?):(\d+):(\d+)\)?$/.exec(line)
+    const found = /^\s*at (?:async )?(?:.*\()?((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^()]*?):(\d+):(\d+)\)?$/.exec(line)
     if (!found) continue
     const path = found[1].startsWith('file:') ? fileURLToPath(found[1]) : found[1]
     // Neither packages nor the engine can be fixed by the reader.
@@ -549,6 +569,9 @@ async function run(message) {
   } catch (error) {
     failure = error
   }
+  // Node reports a rejection that nobody handled only between two turns of its loop, and a
+  // quick file can run in a single one.
+  await new Promise(done => setImmediate(done))
   reportFile(failure)
   try {
     restoreGlobals()

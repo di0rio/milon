@@ -39,6 +39,7 @@ function blockers({ config }) {
       HOOKS.some(hook => hooks[hook]) && (COMPILERS.test(name) || !COVERED.some(pattern => pattern.test(name))),
   )
   if (plugin) return `the Vite plugin "${plugin.name}"`
+  if (test.bail > 0) return 'bail'
   if (test.browser?.enabled) return 'browser mode'
   if (test.typecheck?.enabled) return 'type tests'
   if (test.coverage?.enabled) return 'coverage'
@@ -102,6 +103,7 @@ try {
         css: (test.css?.include?.length ?? 0) > 0 || test.css === true,
         tsconfig_paths: !!config.resolve.tsconfigPaths || config.plugins.some(({ name }) => /^(vite-)?tsconfig-paths/.test(name)),
         pass_with_no_tests: !!test.passWithNoTests,
+        assets_inline_limit: typeof config.build.assetsInlineLimit === 'number' ? config.build.assetsInlineLimit : 4096,
         ignore_unhandled: !!test.dangerouslyIgnoreUnhandledErrors,
         // Holds regular expressions and undefined values, so JSON would lose parts of it.
         config: serialize(project.serializedConfig).toString('base64'),
