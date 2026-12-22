@@ -115,7 +115,7 @@ fn header<'a>(app: &App, context: &Context) -> Line<'a> {
         ]
     };
     match run.phase {
-        Phase::Idle => Line::from(lead(context.spinner(), t.text, "Starting Vitest".into())),
+        Phase::Idle => Line::from(lead(context.spinner(), t.text, "Starting".into())),
         Phase::Running => {
             let progress = format!("{} of {}", run.run_done, plural(run.run_total, "file"));
             let mut spans = lead(context.spinner(), t.text, progress);

@@ -64,9 +64,9 @@ struct Options {
 #[derive(Clone, Copy, Default, clap::ValueEnum)]
 enum EngineName {
     /// milon's own engine, with Vitest for the projects it does not cover yet
+    #[default]
     Native,
     /// The Vitest installed in the project
-    #[default]
     Vitest,
 }
 

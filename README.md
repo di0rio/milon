@@ -5,9 +5,9 @@
   <img src="design/logo/svg/horizontal-black.svg" alt="milon" width="280">
 </picture>
 
-**A test runner interface for JavaScript and TypeScript that lives in your editor's terminal.**
+**A fast test runner for Vitest projects that lives in your editor's terminal.**
 
-Rust and Ratatui · runs the Vitest you already have · nothing to configure · reruns when you save · plain text in CI
+Rust engine · 2x to 3x faster than `vitest run` on most projects we measured · same tests, same config · reruns when you save · plain text in CI
 
 [npm](https://www.npmjs.com/package/milon-cli) · [Quick start](#quick-start) · [A quick tour](#a-quick-tour) · [How it works](#how-it-works) · [In CI](#in-ci)
 
@@ -23,11 +23,11 @@ Rust and Ratatui · runs the Vitest you already have · nothing to configure · 
 
 milon shows your tests in the terminal panel of Cursor, VS Code or Zed. It takes a few lines at the bottom, puts what broke at the top of the list, and opens the diff when you press Enter.
 
-It uses the Vitest installed in your project, so your config, plugins and mocks keep working. It needs Vitest 3 or newer and Node.js 20 or newer.
+Its engine is written in Rust and runs your tests with the `vi`, `expect` and snapshots of the Vitest in your project, so your tests and config stay as they are. It needs Vitest 3 or newer and Node.js 20 or newer.
 
 Personal, open-source project (MIT, see [LICENSE](LICENSE)). milon is not affiliated with the Vitest team.
 
-> **Early work.** Coverage is not supported yet: milon turns it off and says so.
+> **Early work.** Coverage is not supported yet: milon turns it off and says so. [Some projects](#what-still-runs-in-vitest) still run in Vitest's own engine.
 
 ## Quick start
 
@@ -131,15 +131,35 @@ In CI and in pipes, milon runs once and prints plain text. `milon run` does the 
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset=".github/assets/milon-how-it-works-light.svg">
-  <img src=".github/assets/milon-how-it-works-dark.svg" alt="milon is one Rust binary with the interface. It starts the Vitest in your project as its own Node.js process, sends it run, stop and update, and reads back what started, passed and failed, one JSON per line." width="100%">
+  <img src=".github/assets/milon-how-it-works-dark.svg" alt="milon is one Rust binary that finds, compiles and schedules the tests and shows the results. It sends files to warm Node.js processes, which run them with the vi, expect and snapshots of the project's Vitest and send back what passed and failed." width="100%">
 </picture>
 
-Vitest runs in a separate process and talks to milon over a line protocol. A test that hangs or crashes takes that process down, not the interface, and another engine can replace Vitest later without touching the screen.
+Rust finds the test files, compiles TypeScript and JSX, follows the imports, keeps the result in a cache, decides what runs where and watches for changes. Node.js only runs the compiled code, in processes that stay warm. Every test file still gets its own modules, globals and page, so nothing passes from one to the next.
 
-Tests run at Vitest's own speed. Compared with `vitest run` on 10 real packages, milon gave the same result in all 176 files and 2,267 tests.
+A test that hangs or crashes takes its process down, not the interface.
+
+### How fast
+
+| Project | milon | `vitest run` |
+|---|---|---|
+| 36 files, Node, mocks | **1.15 s** | 3.53 s |
+| 11 files, jsdom + React | **1.01 s** | 2.66 s |
+| 35 files, Node | **0.66 s** | 1.54 s |
+| 28 files, jsdom + React | **2.68 s** | 5.70 s |
+| 6 files, Node | **0.16 s** | 0.49 s |
+| 49 files, jsdom + React, one takes 4.7 s alone | **5.73 s** | 6.95 s |
+
+Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 threads. The first run in a project is slower. The results were the same in all 2,267 tests of 10 real packages.
+
+### What still runs in Vitest
+
+milon switches to Vitest's own engine and says why when a project uses `globalSetup`, coverage, `import.meta.glob`, browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte), or Vitest 3. `--engine vitest` forces it.
+
+### The code
 
 | Path | What |
 |---|---|
+| `crates/native` | The engine. `worker.mjs` is the part that runs inside Node.js. |
 | `crates/protocol` | Messages between milon and a test engine. No I/O. |
 | `crates/core` | Run state built from events, the engine process, and the Vitest adapter. |
 | `crates/tui` | The interface. `app.rs` is the state, `view.rs` draws it, `theme.rs` has every colour. |
