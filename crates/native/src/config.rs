@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub version: String,
+    /// The answer depends only on what the fingerprint covers.
+    pub cacheable: bool,
     /// The folder of the installed `vitest` package.
     pub vitest: PathBuf,
     pub node: String,

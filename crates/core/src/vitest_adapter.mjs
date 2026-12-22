@@ -60,11 +60,13 @@ let running = false
 let complete = false
 let cancelling = false
 const unfinished = new Set()
+const reported = new Set()
 
 const reporter = {
   onTestRunStart(specifications) {
     startedAt = performance.now()
     unfinished.clear()
+    reported.clear()
     running = true
     cancelling = false
     emit({
@@ -80,6 +82,7 @@ const reporter = {
     emit({ type: 'file_started', file: fileId(module.project, module.moduleId) })
   },
   onTestCaseResult(test) {
+    reported.add(test.id)
     const { state, errors } = test.result()
     const diagnostic = test.diagnostic()
     emit({
@@ -103,6 +106,10 @@ const reporter = {
     if (cancelling && (cutShort || missesTests)) {
       emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
       return
+    }
+    // A test can fail without running, such as `.only` in CI.
+    for (const test of module.children.allTests('failed')) {
+      if (!reported.has(test.id)) reporter.onTestCaseResult(test)
     }
     const timing = module.diagnostic()
     emit({

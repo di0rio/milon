@@ -7,7 +7,7 @@ describe('hooks', () => {
     return () => void order.push('cleanup')
   })
   afterAll(() => void order.push('after'))
-  it('sees setup context', context => expect(context.fromSetup).toBe(true))
+  it('ran the setup hooks', () => expect(globalThis.fromSetup).toBe(true))
   it('finishes', () => {
     onTestFinished(() => void order.push('finished'))
     expect(order).toEqual(['before'])

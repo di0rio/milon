@@ -4,7 +4,7 @@
 // real ones. This file answers what that code would ask Vitest's server, loads packages,
 // and gives every test file a clean process without starting a new one.
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { createRequire, isBuiltin, Module } from 'node:module'
+import { createRequire, isBuiltin, Module, syncBuiltinESMExports } from 'node:module'
 import { dirname, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -228,6 +228,15 @@ function addModules(modules) {
   }
 }
 
+function forget(ids) {
+  const evaluated = globalThis.__vitest_worker__?.evaluatedModules
+  for (const id of ids) {
+    sources.delete(id)
+    const old = evaluated?.getModuleById(id)
+    if (old) evaluated.invalidateModule(old)
+  }
+}
+
 function fetched(id) {
   const module = sources.get(id)
   if (module) {
@@ -393,6 +402,44 @@ function reportFile(failure) {
 let keptGlobals
 let keptListeners
 let timers = new Set()
+let keptIntrinsics
+let dirty = false
+
+// A test can change what the language and Node give to everyone.
+const INTRINSICS = [
+  ...Object.getOwnPropertyNames(vm.runInNewContext('globalThis')).map(name => globalThis[name]),
+  process,
+  ...['fs', 'fs/promises', 'path', 'os', 'child_process', 'http', 'https', 'net', 'dns', 'crypto', 'timers', 'util', 'url', 'events', 'stream'].map(name => process.getBuiltinModule(name)),
+  Object.getPrototypeOf([][Symbol.iterator]()),
+  Object.getPrototypeOf(async () => {}),
+  Object.getPrototypeOf(Uint8Array),
+].flatMap(value => (typeof value === 'function' ? [value, value.prototype] : [value])).filter(value => value !== null && (typeof value === 'object' || typeof value === 'function') && value !== globalThis)
+
+function descriptors(object) {
+  const all = Object.getOwnPropertyDescriptors(object)
+  // Node changes these by itself. Listeners have their own way back.
+  if (object === process) for (const key of ['_events', '_eventsCount', '_maxListeners', '_exiting', 'exitCode', 'title']) delete all[key]
+  return all
+}
+const same = (a, b) => a && b && Object.is(a.value, b.value) && a.get === b.get && a.set === b.set
+
+/** Puts an object back. Returns whether something was different. */
+function restore(object, kept) {
+  let changed = false
+  const now = descriptors(object)
+  for (const key of Reflect.ownKeys(now)) {
+    if (!(Object.hasOwn(kept, key))) {
+      changed = true
+      if (!Reflect.deleteProperty(object, key)) dirty = true
+    }
+  }
+  for (const key of Reflect.ownKeys(kept)) {
+    if (same(now[key], kept[key])) continue
+    changed = true
+    if (!Reflect.defineProperty(object, key, kept[key])) dirty = true
+  }
+  return changed
+}
 
 const listeners = () => new Map(process.eventNames().map(name => [name, process.rawListeners(name)]))
 
@@ -409,6 +456,7 @@ function keepGlobals() {
     globalThis[name] = tracked
   }
   keptGlobals = new Map(Reflect.ownKeys(globalThis).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  keptIntrinsics = INTRINSICS.map(object => [object, descriptors(object), Object.isExtensible(object)])
   if (globalThis.setTimeout === setTimeout) track('setTimeout', setTimeout)
   if (globalThis.setInterval === setInterval) track('setInterval', setInterval)
   // React schedules its work with this one.
@@ -420,6 +468,12 @@ function restoreGlobals() {
   vitestIndex.vi.useRealTimers()
   vitestIndex.vi.unstubAllGlobals()
   vitestIndex.vi.unstubAllEnvs()
+  let changed = false
+  for (const [object, kept, extensible] of keptIntrinsics) {
+    changed = restore(object, kept) || changed
+    if (extensible !== Object.isExtensible(object)) dirty = true
+  }
+  if (changed) syncBuiltinESMExports()
   for (const key of Reflect.ownKeys(globalThis)) {
     if (!keptGlobals.has(key)) Reflect.deleteProperty(globalThis, key)
   }
@@ -572,6 +626,8 @@ async function run(message) {
   // Node reports a rejection that nobody handled only between two turns of its loop, and a
   // quick file can run in a single one.
   await new Promise(done => setImmediate(done))
+  // Timers that are due can still fail the file.
+  await new Promise(done => setTimeout(done, 1))
   reportFile(failure)
   try {
     restoreGlobals()
@@ -580,12 +636,13 @@ async function run(message) {
     server.onUnhandledError(error)
   }
   restoreProcess(environmentVariables)
-  send({ type: 'done', memory: process.memoryUsage.rss() })
+  send({ type: 'done', memory: process.memoryUsage.rss(), dirty })
 }
 
 const actions = {
   init,
   run,
+  forget: ({ ids }) => forget(ids),
   answer({ question, ...answer }) {
     questions.get(question)(answer)
     questions.delete(question)

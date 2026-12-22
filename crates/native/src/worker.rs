@@ -38,6 +38,10 @@ pub enum Order<'a> {
         modules: Vec<&'a Module>,
         target: Option<String>,
     },
+    /// These files changed on disk.
+    Forget {
+        ids: &'a [String],
+    },
     Cancel,
     SavePackages,
 }
@@ -59,6 +63,8 @@ pub enum Reply {
     },
     Done {
         memory: u64,
+        /// Something the file changed could not be put back.
+        dirty: bool,
     },
     Saved,
     /// The worker itself failed, not a test.

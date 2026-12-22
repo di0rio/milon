@@ -1,11 +1,12 @@
 //! Reads the project's config through Node and remembers the answer.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     hash::{BuildHasher, Hasher},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::LazyLock,
 };
 
 use regex::Regex;
@@ -50,8 +51,46 @@ pub fn cache_folder(root: &Path) -> PathBuf {
     base.join("milon").join(format!("{:016x}", hasher.finish()))
 }
 
+/// What a config file looks at besides other files that it imports.
+#[derive(Debug, PartialEq)]
+enum Reads {
+    Variables(Vec<String>),
+    /// It takes variables without a fixed name.
+    AnyVariable,
+    /// Files, dates and the like, so only running it tells the answer.
+    Anything,
+}
+
+impl Reads {
+    fn of(text: &str) -> Self {
+        static ANYTHING: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"['"](?:node:)?(?:fs|fs/promises|child_process|os|http|https)['"]|\bglob(?:Sync)?\b|fast-glob|tinyglobby|fetch\(|Date\b|Math\.random|readFile"#).unwrap()
+        });
+        static ENV: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"\benv\b(?:\??\.([A-Za-z_]\w*)|\[['"](\w+)['"]\]|(\s*:))?"#).unwrap()
+        });
+        if ANYTHING.is_match(text) {
+            return Self::Anything;
+        }
+        let mut names = Vec::new();
+        for found in ENV.captures_iter(text) {
+            match found.get(1).or_else(|| found.get(2)) {
+                Some(name) => names.push(name.as_str().to_owned()),
+                // `env: {}` is an option of Vitest.
+                None if found.get(3).is_some() => {}
+                None => return Self::AnyVariable,
+            }
+        }
+        if text.contains("loadEnv") {
+            Self::AnyVariable
+        } else {
+            Self::Variables(names)
+        }
+    }
+}
+
 /// Everything that can change what the config says.
-fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
+fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
     const NAMES: [&str; 9] = [
         "vitest.config.ts",
         "vitest.config.mts",
@@ -84,7 +123,9 @@ fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
             );
         }
     };
-    NAMES.iter().for_each(|name| add(root.join(name)));
+    for folder in projects.iter().map(PathBuf::as_path).chain([root]) {
+        NAMES.iter().for_each(|name| add(folder.join(name)));
+    }
     files.iter().cloned().for_each(&mut add);
     for folder in root.ancestors() {
         LOCKS.iter().for_each(|name| add(folder.join(name)));
@@ -97,34 +138,45 @@ fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
         }
     }
 
-    // The config reads some variables by name. Comparing all of them would never match.
-    let used = Regex::new(r#"env(?:\.|\[['"])([A-Za-z_][A-Za-z0-9_]*)"#).unwrap();
-    let mut names = vec![
-        "CI".to_owned(),
-        "NODE_ENV".into(),
-        "GITHUB_ACTIONS".into(),
-        "NODE_OPTIONS".into(),
-        "NO_COLOR".into(),
-        "FORCE_COLOR".into(),
-    ];
+    let mut names = BTreeSet::from(
+        [
+            "CI",
+            "NODE_ENV",
+            "GITHUB_ACTIONS",
+            "NODE_OPTIONS",
+            "NO_COLOR",
+            "FORCE_COLOR",
+        ]
+        .map(str::to_owned),
+    );
     names.extend(
-        std::env::vars()
-            .map(|(name, _)| name)
+        std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
             .filter(|name| name.starts_with("VITE")),
     );
     for file in files {
-        if let Ok(text) = fs::read_to_string(file) {
-            names.extend(used.captures_iter(&text).map(|found| found[1].to_owned()));
+        match Reads::of(&fs::read_to_string(file).unwrap_or_default()) {
+            Reads::Variables(found) => names.extend(found),
+            Reads::AnyVariable => names.extend(
+                std::env::vars_os()
+                    .filter_map(|(name, _)| name.into_string().ok())
+                    .filter(|name| !matches!(name.as_str(), "_" | "SHLVL" | "OLDPWD")),
+            ),
+            Reads::Anything => {}
         }
     }
     for name in names {
-        let value = std::env::var(&name).unwrap_or_default();
-        parts.insert(format!("${name}"), value);
+        let value = std::env::var_os(&name).unwrap_or_default();
+        parts.insert(format!("${name}"), value.to_string_lossy().into_owned());
     }
     let mut hasher = FxBuildHasher.build_hasher();
     hasher.write(format!("{} {parts:?}", env!("CARGO_PKG_VERSION")).as_bytes());
     hasher.write(include_bytes!("probe.mjs"));
     format!("{:016x}", hasher.finish())
+}
+
+fn roots(config: &Config) -> Vec<PathBuf> {
+    config.projects.iter().map(|it| it.root.clone()).collect()
 }
 
 /// `Err` says why the project needs Vitest itself.
@@ -133,7 +185,7 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, String> {
     if let Some(cached) = fs::read(&path)
         .ok()
         .and_then(|text| serde_json::from_slice::<Cached>(&text).ok())
-        && cached.fingerprint == fingerprint(root, &cached.files)
+        && cached.fingerprint == fingerprint(root, &cached.files, &roots(&cached.config))
     {
         return Ok(cached.config);
     }
@@ -157,8 +209,16 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, String> {
         Ok(Answer::Unsupported { unsupported }) => Err(unsupported),
         Ok(Answer::Config(config)) => {
             let files = config.files.clone();
+            let certain = files.iter().all(|file| {
+                Reads::of(&fs::read_to_string(file).unwrap_or_default()) != Reads::Anything
+            });
+            if !config.cacheable || !certain {
+                let _ = fs::remove_file(&path);
+                let _ = fs::create_dir_all(cache);
+                return Ok(*config);
+            }
             let cached = Cached {
-                fingerprint: fingerprint(root, &files),
+                fingerprint: fingerprint(root, &files, &roots(&config)),
                 files,
                 config: *config,
             };
@@ -173,5 +233,26 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, String> {
             Ok(cached.config)
         }
         Err(error) => Err(format!("a config that milon could not read ({error})")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_what_a_config_reads() {
+        let names = |text| Reads::of(text);
+        assert_eq!(
+            names("export default { test: { env: { A: process.env.B, c: process.env['D'] } } }"),
+            Reads::Variables(vec!["B".into(), "D".into()])
+        );
+        assert_eq!(names("const { FLAG } = process.env"), Reads::AnyVariable);
+        assert_eq!(names("process.env[name]"), Reads::AnyVariable);
+        assert_eq!(
+            names("import { readdirSync } from 'node:fs'"),
+            Reads::Anything
+        );
+        assert_eq!(names("test: { globals: true }"), Reads::Variables(vec![]));
     }
 }

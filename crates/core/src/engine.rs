@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use milon_protocol::{Command, Event, PROTOCOL_VERSION, Stream, decode_event};
+use milon_protocol::{Command, Event, Outcome, PROTOCOL_VERSION, Stream, decode_event};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin},
@@ -39,6 +39,8 @@ pub enum Kind {
 
 pub struct Engine {
     inner: Inner,
+    /// Comes before what the engine says.
+    pending: Option<Event>,
 }
 
 enum Inner {
@@ -68,11 +70,17 @@ impl Engine {
                 done: false,
             },
         };
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            pending: None,
+        })
     }
 
     /// `None` means the engine is gone.
     pub async fn next_event(&mut self) -> Option<Event> {
+        if let Some(event) = self.pending.take() {
+            return Some(event);
+        }
         let (reason, was_ready) = match &mut self.inner {
             Inner::Process(process) => return process.next_event().await,
             Inner::Native { done: true, .. } => return None,
@@ -116,8 +124,19 @@ impl Engine {
         let mut process = Process::vitest(root, *watch)?;
         // milon already saw one `Ready` and will not give its orders again.
         process.hide_ready = was_ready;
-        for command in sent.iter().rev().take(1) {
-            process.send(command).await?;
+        let last_run = sent
+            .iter()
+            .rposition(|command| matches!(command, Command::Run { .. }));
+        if let Some(at) = last_run {
+            if sent[at..].contains(&Command::Cancel) {
+                self.pending = Some(Event::RunFinished {
+                    outcome: Outcome::Interrupted,
+                    duration_ms: 0.0,
+                    errors: vec![],
+                });
+            } else {
+                process.send(&sent[at]).await?;
+            }
         }
         self.inner = Inner::Process(Box::new(process));
         Ok(())

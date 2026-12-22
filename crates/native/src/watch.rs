@@ -37,10 +37,14 @@ impl Watcher {
                 });
             self.inner = watcher.ok().map(|watcher| (watcher, changes));
         }
+        self.add(matcher.folders(root));
+    }
+
+    pub fn add(&mut self, folders: impl IntoIterator<Item = PathBuf>) {
         let Some((watcher, _)) = &mut self.inner else {
             return;
         };
-        for folder in matcher.folders(root) {
+        for folder in folders {
             if self.folders.insert(folder.clone()) {
                 let _ = watcher.watch(&folder, RecursiveMode::NonRecursive);
             }

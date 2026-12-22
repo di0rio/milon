@@ -164,28 +164,51 @@ impl Graph {
         ids
     }
 
-    /// Forgets a changed file. Returns whether some module depends on it.
-    pub fn forget(&mut self, file: &str) -> bool {
-        let before = self.modules.len();
+    /// Whether the file is part of the project's code, as far as anyone knows.
+    pub fn knows(&self, file: &str) -> bool {
         self.modules
-            .retain(|id, _| id.split('?').next() != Some(file));
-        self.modules.len() != before
+            .keys()
+            .any(|id| id.split('?').next() == Some(file))
     }
 
-    /// Forgets the files with an import that was not found.
-    pub fn forget_incomplete(&mut self) -> Vec<String> {
-        let ids: Vec<_> = self
-            .modules
+    /// Files with an import that was not found.
+    pub fn incomplete(&self) -> impl Iterator<Item = &str> {
+        self.modules
             .values()
             .filter(|module| module.incomplete)
-            .map(|module| module.id.clone())
+            .map(|module| module.id.as_str())
+    }
+
+    /// Folders with code, which can be outside the project.
+    pub fn folders(&self) -> FxHashSet<PathBuf> {
+        self.modules
+            .keys()
+            .filter_map(|id| Some(Path::new(id.split('?').next()?).parent()?.to_owned()))
+            .collect()
+    }
+
+    /// Returns the forgotten ids.
+    pub fn forget(&mut self, files: &FxHashSet<String>) -> Vec<String> {
+        let ids: Vec<_> = self
+            .modules
+            .keys()
+            .filter(|id| {
+                id.split('?')
+                    .next()
+                    .is_some_and(|file| files.contains(file))
+            })
+            .cloned()
             .collect();
         for id in &ids {
             self.modules.remove(id);
         }
-        // The resolver remembers that the file was not there.
-        self.resolver.clear();
         ids
+    }
+
+    /// Files came or went, so every import can now lead somewhere else.
+    pub fn forget_all(&mut self) -> Vec<String> {
+        self.resolver.clear();
+        self.modules.drain().map(|(id, _)| id).collect()
     }
 
     pub fn resolve(&self, importer: &str, specifier: &str) -> Option<Target> {
@@ -298,12 +321,15 @@ impl Graph {
     }
 
     fn link(&self, module: &mut Module, path: &Path, specifier: &str) -> Option<String> {
-        // Vitest finds its own packages.
+        // The test runtime must exist only once, so it does not go with the other packages.
         if specifier == "vitest"
             || specifier.starts_with("vitest/")
             || specifier.starts_with("@vitest/")
         {
-            return None;
+            return match self.resolver.resolve(path, specifier)? {
+                Target::Source(id) | Target::Package(id) => Some(id),
+                Target::Builtin => None,
+            };
         }
         match self.resolver.resolve(path, specifier) {
             Some(Target::Source(id)) => {

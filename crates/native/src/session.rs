@@ -12,6 +12,7 @@ use milon_protocol::{
     Command, Event, FileId, Outcome, PROTOCOL_VERSION, Status, TestError, Timings, UnhandledError,
 };
 use regex::Regex;
+use rustc_hash::FxHashSet;
 use tokio::sync::mpsc;
 
 use crate::{
@@ -85,6 +86,10 @@ pub struct Session {
     /// Every test file seen, to know what a change affects.
     known: BTreeMap<FileId, Planned>,
     failed: BTreeSet<FileId>,
+    /// What each file imported by a name that only exists at run time.
+    dynamic: BTreeMap<FileId, BTreeSet<String>>,
+    /// Files that changed but that no test loads.
+    unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
     watcher: Option<Watcher>,
     saving: bool,
@@ -157,6 +162,8 @@ impl Session {
             },
             known: BTreeMap::new(),
             failed: BTreeSet::new(),
+            dynamic: BTreeMap::new(),
+            unused: FxHashSet::default(),
             durations,
             saving: false,
         })
@@ -213,7 +220,7 @@ impl Session {
         let mut plan = Vec::new();
         for (index, project) in self.config.projects.iter().enumerate() {
             let paths = if files.is_empty() {
-                self.matchers[index].find(&project.dir)
+                self.matchers[index].find(&project.dir, &project.dir)
             } else {
                 files
                     .iter()
@@ -268,6 +275,19 @@ impl Session {
             .map(|path| slashes(path))
     }
 
+    /// Everything a test file is known to load.
+    fn entries(&self, planned: &Planned) -> impl Iterator<Item = String> + '_ {
+        self.setup_files(planned.kind.0)
+            .chain([planned.path.clone()])
+            .chain(
+                self.dynamic
+                    .get(&planned.file)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            )
+    }
+
     fn start(
         &mut self,
         mut plan: Vec<Planned>,
@@ -297,16 +317,21 @@ impl Session {
                 self.add_worker(plan[0].kind.clone())?;
             }
         }
-        for (index, dom) in plan
+        // While watching, all files stay known, because a change can reach any of them.
+        let everything: Vec<_> = if self.watcher.is_some() {
+            self.known.values().cloned().collect()
+        } else {
+            plan.clone()
+        };
+        let kinds: BTreeSet<_> = everything
             .iter()
             .map(|it| (it.kind.0, has_dom(&it.kind.1)))
-            .collect::<BTreeSet<_>>()
-        {
-            let entries: Vec<_> = plan
+            .collect();
+        for (index, dom) in kinds {
+            let entries: Vec<_> = everything
                 .iter()
                 .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (index, dom))
-                .map(|it| it.path.clone())
-                .chain(self.setup_files(index))
+                .flat_map(|it| self.entries(it))
                 .collect();
             let project = &self.config.projects[index];
             let graph = match self.graphs.entry((index, dom)) {
@@ -322,6 +347,9 @@ impl Session {
         if let Some(watcher) = &mut self.watcher {
             for (index, project) in self.config.projects.iter().enumerate() {
                 watcher.follow(&project.root, &self.matchers[index]);
+            }
+            for graph in self.graphs.values() {
+                watcher.add(graph.folders());
             }
         }
 
@@ -413,11 +441,8 @@ impl Session {
                 continue;
             };
             let graph = &self.graphs[&(planned.kind.0, has_dom(&planned.kind.1))];
-            let entries = self.config.projects[planned.kind.0]
-                .setup_files
-                .iter()
-                .map(|path| slashes(path))
-                .chain([planned.path.clone()]);
+            let entries: Vec<_> = self.entries(&planned).collect();
+            let worker = &mut self.workers[index];
             let modules = worker.missing(
                 graph
                     .reachable(entries)
@@ -578,9 +603,9 @@ impl Session {
                 importer,
                 question,
             } => return self.load(index, &id, importer.as_deref(), question),
-            Reply::Done { memory } => {
+            Reply::Done { memory, dirty } => {
                 worker.job = None;
-                if memory > MAX_WORKER_BYTES {
+                if dirty || memory > MAX_WORKER_BYTES {
                     self.workers.swap_remove(index);
                 }
                 return self.assign();
@@ -680,6 +705,12 @@ impl Session {
         let mut modules: Vec<Arc<Module>> = Vec::new();
         let target = match graph.resolve(importer, id) {
             Some(Target::Source(id)) => {
+                if let Some(job) = &worker.job {
+                    self.dynamic
+                        .entry(job.file.clone())
+                        .or_default()
+                        .insert(id.clone());
+                }
                 // Too late to change engines, so the test shows what is missing.
                 if let Err(what) = graph.load([id.clone()]) {
                     modules.push(Arc::new(Module {
@@ -729,42 +760,70 @@ impl Session {
             return self.start(plan, self.selection.filters.is_empty(), false);
         }
 
-        let mut run = BTreeSet::new();
+        // A new folder can bring files with it, and only the folder is reported.
+        let mut paths = paths;
+        for folder in paths
+            .iter()
+            .filter(|path| path.is_dir())
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            for (index, project) in self.config.projects.iter().enumerate() {
+                if let Some(watcher) = &mut self.watcher {
+                    watcher.follow(&project.root, &self.matchers[index]);
+                }
+                paths.extend(self.matchers[index].find(&project.dir, &folder));
+            }
+        }
+
+        let files: FxHashSet<String> = paths.iter().map(|path| slashes(path)).collect();
+        let knows = |file: &String| self.graphs.values().any(|graph| graph.knows(file));
+        // Each new file counts once. Otherwise a test that writes files would run forever.
+        let mut came_or_went = false;
         for path in &paths {
-            let id = slashes(path);
-            for (&(project, dom), graph) in &self.graphs {
-                let from_setup = self.setup_files(project).collect::<Vec<_>>();
-                for planned in self
-                    .known
-                    .values()
-                    .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (project, dom))
-                {
-                    let entries = from_setup.iter().cloned().chain([planned.path.clone()]);
-                    if graph
-                        .reachable(entries)
-                        .iter()
-                        .any(|it| it.split('?').next() == Some(&id))
-                    {
-                        run.insert(planned.file.clone());
-                    }
+            let file = slashes(path);
+            came_or_went |= if !path.exists() {
+                knows(&file) | self.unused.remove(&file)
+            } else {
+                !knows(&file) && self.unused.insert(file)
+            };
+        }
+        let mut run = BTreeSet::new();
+        for (&(project, dom), graph) in &self.graphs {
+            let mut changed: FxHashSet<&str> = files.iter().map(String::as_str).collect();
+            if came_or_went {
+                changed.extend(graph.incomplete());
+            }
+            for planned in self
+                .known
+                .values()
+                .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (project, dom))
+            {
+                if graph.reachable(self.entries(planned)).iter().any(|id| {
+                    changed.contains(id)
+                        || id
+                            .split('?')
+                            .next()
+                            .is_some_and(|file| changed.contains(file))
+                }) {
+                    run.insert(planned.file.clone());
                 }
             }
         }
-        let mut incomplete = BTreeSet::new();
+        let mut forgotten = Vec::new();
         for graph in self.graphs.values_mut() {
-            for path in &paths {
-                graph.forget(&slashes(path));
-            }
-            if paths.iter().any(|path| path.is_file()) {
-                incomplete.extend(graph.forget_incomplete());
-            }
+            forgotten.extend(if came_or_went {
+                graph.forget_all()
+            } else {
+                graph.forget(&files)
+            });
         }
-        run.extend(
-            self.known
-                .values()
-                .filter(|it| incomplete.contains(&it.path))
-                .map(|it| it.file.clone()),
-        );
+        for worker in &mut self.workers {
+            for id in &forgotten {
+                worker.sent.remove(id);
+            }
+            worker.send(&Order::Forget { ids: &forgotten });
+        }
 
         for path in &paths {
             let shown = relative(&self.root, path);
@@ -777,6 +836,7 @@ impl Session {
                     if self.known.remove(&file).is_some() {
                         run.remove(&file);
                         self.failed.remove(&file);
+                        self.dynamic.remove(&file);
                         self.emit(Event::FileRemoved {
                             path: shown.clone(),
                         });

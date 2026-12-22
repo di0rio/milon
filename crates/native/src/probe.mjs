@@ -110,7 +110,10 @@ try {
       })
           }
     const vitestRoot = realpathSync(dirname(createRequire(`${root}/x.js`).resolve('vitest/package.json')))
-    write({ version, vitest: vitestRoot, node: process.version, files: [...files], projects, unsupported: unsupported ?? null })
+    const listed = vitest.vite.config.test?.projects ?? []
+    // A new folder can match a pattern, and only Vitest knows which ones do.
+    const cacheable = !listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
+    write({ version, cacheable, vitest: vitestRoot, node: process.version, files: [...files], projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
   write({ unsupported: `a config that Vitest could not load here (${error.message})` })

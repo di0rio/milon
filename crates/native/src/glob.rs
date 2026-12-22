@@ -105,10 +105,11 @@ impl Matcher {
         self.exclude.is_match(path) || self.exclude.is_match(&format!("{path}/x"))
     }
 
-    pub fn find(self: &std::sync::Arc<Self>, dir: &Path) -> Vec<PathBuf> {
+    /// Looks below `from`, a folder inside `dir`. Patterns start at `dir`.
+    pub fn find(self: &std::sync::Arc<Self>, dir: &Path, from: &Path) -> Vec<PathBuf> {
         let (sender, found) = std::sync::mpsc::channel();
         let (matcher, base) = (self.clone(), dir.to_owned());
-        let walk = WalkBuilder::new(dir)
+        let walk = WalkBuilder::new(from)
             .standard_filters(false)
             .filter_entry(move |entry| {
                 entry.depth() == 0

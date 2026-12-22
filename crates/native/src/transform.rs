@@ -123,7 +123,7 @@ pub fn source(
         .semantic
         .into_scoping();
     ModuleRunnerTransform::new().transform(&allocator, &mut program, scoping);
-    if text.contains(".mock(") || text.contains(".unmock(") || text.contains(".hoisted(") {
+    if text.contains("mock") || text.contains("hoisted") {
         hoist_mocks(&mut program, &allocator, &ast)?;
     }
 
@@ -311,6 +311,10 @@ fn vi_call<'b, 'a>(
 
 const HOISTED: [&str; 3] = ["mock", "unmock", "hoisted"];
 
+fn is_vitest(source: &str) -> bool {
+    source == "vitest" || source.ends_with("/vitest/dist/index.js")
+}
+
 /// Mocks must be known before the imports run, so they move above them.
 fn hoist_mocks<'a>(
     program: &mut Program<'a>,
@@ -332,7 +336,8 @@ fn hoist_mocks<'a>(
             let Some(Argument::StringLiteral(source)) = call.arguments.first() else {
                 return None;
             };
-            (callee.name == "__vite_ssr_import__").then(|| source.value.as_str() == Some("vitest"))
+            (callee.name == "__vite_ssr_import__")
+                .then(|| source.value.as_str().is_some_and(is_vitest))
         }
         _ => None,
     };
@@ -374,14 +379,16 @@ fn hoist_mocks<'a>(
         program.body.extend(group);
     }
 
-    // Vitest also moves calls from inside functions, which almost nobody writes.
-    let mut nested = NestedMock {
-        depth: 0,
-        found: false,
-    };
-    nested.visit_program(program);
-    if nested.found {
-        return Err(Error::Unsupported("vi.mock() inside a function".into()));
+    // Vitest has rules of its own for calls inside a function or a block.
+    let mut nested = NestedMock(false);
+    for statement in &program.body {
+        match statement {
+            Statement::ExpressionStatement(it) => nested.visit_expression(&it.expression),
+            statement => nested.visit_statement(statement),
+        }
+    }
+    if nested.0 {
+        return Err(Error::Unsupported("vi.mock() inside other code".into()));
     }
     Ok(())
 }
@@ -410,20 +417,11 @@ impl<'a> VisitMut<'a> for MockPath<'_, 'a> {
     }
 }
 
-struct NestedMock {
-    depth: u32,
-    found: bool,
-}
+struct NestedMock(bool);
 
 impl<'a> Visit<'a> for NestedMock {
-    fn visit_function_body(&mut self, it: &FunctionBody<'a>) {
-        self.depth += 1;
-        walk::walk_function_body(self, it);
-        self.depth -= 1;
-    }
-
     fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
-        self.found |= self.depth > 0 && vi_call(&it.expression, &["mock", "unmock"]).is_some();
+        self.0 |= vi_call(&it.expression, &["mock", "unmock"]).is_some();
         walk::walk_expression_statement(self, it);
     }
 }
