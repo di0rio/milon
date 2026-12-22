@@ -22,10 +22,12 @@ cpSync(join(here, 'milon'), folder, { recursive: true })
 writeFileSync(join(folder, 'package.json'), `${JSON.stringify(main, null, 2)}\n`)
 copyFileSync(join(root, 'LICENSE'), join(folder, 'LICENSE'))
 
-// npm does not serve files from the repository, so images need full links.
-const raw = 'https://raw.githubusercontent.com/di0rio/milon/main/design/'
+// npm does not serve files from the repository, so images and pages need full links.
+const repo = 'di0rio/milon'
 const readme = readFileSync(join(root, 'README.md'), 'utf8')
-writeFileSync(join(folder, 'README.md'), readme.replaceAll(/(["(])design\//g, `$1${raw}`))
+  .replaceAll(/(["(])((?:design|\.github)\/)/g, `$1https://raw.githubusercontent.com/${repo}/main/$2`)
+  .replaceAll(/\]\((README\.pt-BR\.md|LICENSE)\)/g, `](https://github.com/${repo}/blob/main/$1)`)
+writeFileSync(join(folder, 'README.md'), readme)
 
 for (const target of only ? [only] : targets) {
   const binary = target.startsWith('win32') ? 'milon.exe' : 'milon'

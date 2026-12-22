@@ -1,35 +1,80 @@
+<div align="center">
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="design/logo/svg/horizontal-on-dark.svg">
   <img src="design/logo/svg/horizontal-black.svg" alt="milon" width="280">
 </picture>
 
-A test runner interface for JavaScript and TypeScript that lives in your editor's terminal.
+**A test runner interface for JavaScript and TypeScript that lives in your editor's terminal.**
 
-![milon showing one failing test](design/screenshot.png)
+Rust and Ratatui · runs the Vitest you already have · nothing to configure · reruns when you save · plain text in CI
 
-milon uses the Vitest already installed in your project, so your config, plugins and mocks keep working. It needs Vitest 3 or newer and Node.js.
+[npm](https://www.npmjs.com/package/milon-cli) · [Quick start](#quick-start) · [A quick tour](#a-quick-tour) · [How it works](#how-it-works) · [In CI](#in-ci)
+
+**English** · [Português (Brasil)](README.pt-BR.md)
+
+<br>
+
+<img src=".github/assets/milon-demo.webp" alt="A recording of milon: 17 tests pass, a change to the cart breaks one, Enter opens the failure with its source line and diff, and after the fix everything passes again" width="100%">
+
+</div>
+
+<br>
+
+milon shows your tests in the terminal panel of Cursor, VS Code or Zed. It takes a few lines at the bottom, puts what broke at the top of the list, and opens the diff when you press Enter.
+
+It uses the Vitest installed in your project, so your config, plugins and mocks keep working. It needs Vitest 3 or newer and Node.js 20 or newer.
+
+Personal, open-source project (MIT, see [LICENSE](LICENSE)). milon is not affiliated with the Vitest team.
 
 > **Early work.** Coverage is not supported yet: milon turns it off and says so.
 
-## Install
+## Quick start
 
-Try it in a project that uses Vitest, with nothing to install:
+In a project that uses Vitest, with nothing to install:
 
 | | |
-| --- | --- |
+|---|---|
 | npm | `npx milon-cli` |
 | pnpm | `pnpm dlx milon-cli` |
 | Bun | `bunx milon-cli` |
 
+The package is `milon-cli` and the command is `milon`.
+
+## A quick tour
+
+<table>
+<tr>
+<td width="50%"><img src=".github/assets/milon-failure.webp" alt="A failed test with its error, the source line and the diff between 90 and 99.9"></td>
+<td width="50%"><img src=".github/assets/milon-filter.webp" alt="The list filtered by the letters c, o, u"></td>
+</tr>
+<tr>
+<td><b>The failure, on one screen.</b> Enter shows the error, the line that failed and the diff. Esc goes back to the same row.</td>
+<td><b>Type to filter.</b> By file or by test name. Tab runs the selected file again.</td>
+</tr>
+<tr>
+<td width="50%"><img src=".github/assets/milon-slow.webp" alt="The time split into environment, setup, import and tests, then the slowest files"></td>
+<td width="50%"><img src=".github/assets/milon-commands.webp" alt="The list of commands that opens when you type a slash"></td>
+</tr>
+<tr>
+<td><b>Where the time goes.</b> <code>/slow</code> splits it into environment, setup, import and tests, and lists the slowest files.</td>
+<td><b>Commands on <code>/</code>.</b> Run everything, only what failed, update snapshots or stop the run.</td>
+</tr>
+</table>
+
+<sub>Real captures of milon 0.1.0 on a small example project, drawn from its terminal output.</sub>
+
+## Install
+
 Add it to the project:
 
 | | |
-| --- | --- |
+|---|---|
 | npm | `npm install -D milon-cli` |
 | pnpm | `pnpm add -D milon-cli` |
 | Bun | `bun add -d milon-cli` |
 
-The package is `milon-cli` and the command is `milon`. Use it as your test script. It opens in your terminal and runs once in CI:
+Use it as your test script. It opens in your terminal and runs once in CI:
 
 ```json
 {
@@ -42,7 +87,7 @@ The package is `milon-cli` and the command is `milon`. Use it as your test scrip
 Or install it for every project:
 
 | | |
-| --- | --- |
+|---|---|
 | npm | `npm install -g milon-cli` |
 | pnpm | `pnpm add -g milon-cli` |
 | Bun | `bun add -g milon-cli` |
@@ -60,7 +105,7 @@ milon -t 'adds two'   # only tests whose name matches
 If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milon button`, `pnpm milon button`, `bunx milon button`.
 
 | Key | What it does |
-| --- | --- |
+|---|---|
 | type | filter by file or test name |
 | `↑` `↓` | move |
 | `Enter` | read the failure: diff, source and place |
@@ -69,33 +114,52 @@ If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milo
 | `Esc` | clear or go back |
 | `Ctrl-C` | quit |
 
-`/slow` shows where the time goes: environment, setup, import or the tests themselves.
-
 A test that never ends does not lock milon. `/stop` replaces the engine after 3 seconds and names the file.
 
 ## In CI
 
 In CI and in pipes, milon runs once and prints plain text. `milon run` does the same anywhere, and `--json` prints one event per line.
 
-Exit codes: `0` passed, `1` tests failed, `2` could not run, `130` interrupted.
+| Exit code | Meaning |
+|---|---|
+| `0` | passed |
+| `1` | tests failed |
+| `2` | could not run |
+| `130` | interrupted |
 
 ## How it works
 
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/milon-how-it-works-light.svg">
+  <img src=".github/assets/milon-how-it-works-dark.svg" alt="milon is one Rust binary with the interface. It starts the Vitest in your project as its own Node.js process, sends it run, stop and update, and reads back what started, passed and failed, one JSON per line." width="100%">
+</picture>
+
+Vitest runs in a separate process and talks to milon over a line protocol. A test that hangs or crashes takes that process down, not the interface, and another engine can replace Vitest later without touching the screen.
+
+Tests run at Vitest's own speed. Compared with `vitest run` on 10 real packages, milon gave the same result in all 176 files and 2,267 tests.
+
 | Path | What |
-| --- | --- |
+|---|---|
 | `crates/protocol` | Messages between milon and a test engine. No I/O. |
 | `crates/core` | Run state built from events, the engine process, and the Vitest adapter. |
 | `crates/tui` | The interface. `app.rs` is the state, `view.rs` draws it, `theme.rs` has every colour. |
 | `crates/cli` | The `milon` command and the plain text output. |
 
-The engine is a separate process that speaks a line protocol, so another engine can replace Vitest later without touching the interface.
+## The name
 
-## Development
+Milo of Croton was a wrestler in ancient Greece. He is said to have carried a calf every day until it was a bull. The logo is that bull standing in a discus, and its horns, legs and head form an M.
+
+## Run from source
 
 ```sh
 npm ci --prefix fixtures
-cargo test
-cargo clippy --all-targets -- -D warnings
+cargo run -- --root path/to/your/project
+```
+
+Before committing (CI runs the same):
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
 ## License
