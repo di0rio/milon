@@ -192,6 +192,11 @@ impl Session<'_> {
     }
 
     fn draw(&mut self) -> io::Result<()> {
+        // An editor can shrink its panel to nothing, and Ratatui loops forever when it
+        // inserts history there. The next resize draws again.
+        if !has_room() {
+            return Ok(());
+        }
         if self.app.screen == Screen::List {
             self.close_reader()?;
             // Ratatui cannot change the height of an inline viewport, so a new one takes
