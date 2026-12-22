@@ -11,16 +11,53 @@ milon uses the Vitest already installed in your project, so your config, plugins
 
 > **Early work.** Coverage is not supported yet: milon turns it off and says so.
 
+## Install
+
+Try it in a project that uses Vitest, with nothing to install:
+
+| | |
+| --- | --- |
+| npm | `npx milon` |
+| pnpm | `pnpm dlx milon` |
+| Bun | `bunx milon` |
+
+Add it to the project:
+
+| | |
+| --- | --- |
+| npm | `npm install -D milon` |
+| pnpm | `pnpm add -D milon` |
+| Bun | `bun add -d milon` |
+
+Then use it as your test script. It opens in your terminal and runs once in CI:
+
+```json
+{
+  "scripts": {
+    "test": "milon"
+  }
+}
+```
+
+Or install it for every project:
+
+| | |
+| --- | --- |
+| npm | `npm install -g milon` |
+| pnpm | `pnpm add -g milon` |
+| Bun | `bun add -g milon` |
+
+It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64). The right binary is already in the package, so you do not need Rust. Node.js must be installed, also when you use Bun, because Vitest runs in it.
+
 ## Use it
 
 ```sh
-npx milon             # try it, nothing to install
-npm install -g milon  # or keep it
-
 milon                 # opens, and runs the affected tests when you save
 milon button          # only files whose path contains "button"
 milon -t 'adds two'   # only tests whose name matches
 ```
+
+If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milon button`, `pnpm milon button`, `bunx milon button`.
 
 | Key | What it does |
 | --- | --- |
