@@ -1,0 +1,55 @@
+# Builds the npm packages for every system. Publishing stays a manual step.
+name: Release packages
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  targets:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.read.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: read
+        run: echo "matrix=$(jq -c '{include: (to_entries | map({target: .key} + .value))}' npm/targets.json)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: targets
+    strategy:
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup target add ${{ matrix.rust }}
+      - run: cargo build --release --locked --target ${{ matrix.rust }} -p milon
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            target/${{ matrix.rust }}/release/milon
+            target/${{ matrix.rust }}/release/milon.exe
+          if-no-files-found: error
+
+  pack:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          path: binaries
+      - run: node npm/pack.mjs binaries
+      - uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages
+          path: npm/dist
