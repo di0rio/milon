@@ -1,8 +1,13 @@
 //! Runs an engine process and speaks the protocol with it.
 
-use std::{io, path::Path, process::Stdio, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
-use milon_protocol::{Command, Event, PROTOCOL_VERSION, Stream, decode_event};
+use milon_protocol::{Command, Event, Outcome, PROTOCOL_VERSION, Stream, decode_event};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin},
@@ -24,7 +29,153 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 /// that left the group can hold them open forever.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);
 
+/// Which code runs the tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// milon's own engine. Falls back to Vitest when the project needs something it lacks.
+    Native,
+    Vitest,
+}
+
 pub struct Engine {
+    inner: Inner,
+    /// Comes before what the engine says.
+    pending: Option<Event>,
+}
+
+enum Inner {
+    Process(Box<Process>),
+    Native {
+        handle: milon_native::Handle,
+        /// What to start instead.
+        root: PathBuf,
+        watch: bool,
+        /// Orders so far, for the engine that takes over.
+        sent: Vec<Command>,
+        ready: bool,
+        done: bool,
+    },
+}
+
+impl Engine {
+    pub fn start(kind: Kind, root: &Path, watch: bool) -> io::Result<Self> {
+        let inner = match kind {
+            Kind::Vitest => Inner::Process(Box::new(Process::vitest(root, watch)?)),
+            Kind::Native => Inner::Native {
+                handle: milon_native::start(root, watch),
+                root: root.to_owned(),
+                watch,
+                sent: Vec::new(),
+                ready: false,
+                done: false,
+            },
+        };
+        Ok(Self {
+            inner,
+            pending: None,
+        })
+    }
+
+    /// `None` means the engine is gone.
+    pub async fn next_event(&mut self) -> Option<Event> {
+        if let Some(event) = self.pending.take() {
+            return Some(event);
+        }
+        let (reason, was_ready) = match &mut self.inner {
+            Inner::Process(process) => return process.next_event().await,
+            Inner::Native { done: true, .. } => return None,
+            Inner::Native {
+                handle,
+                ready,
+                done,
+                ..
+            } => match handle.outputs.recv().await {
+                Some(milon_native::Output::Event(event)) => {
+                    *ready |= matches!(event, Event::Ready { .. });
+                    return Some(event);
+                }
+                Some(milon_native::Output::Unsupported(reason)) => (reason, *ready),
+                None => {
+                    *done = true;
+                    return None;
+                }
+            },
+        };
+        match self.fall_back(was_ready).await {
+            Ok(()) => Some(Event::Warning {
+                message: format!(
+                    "This project runs with Vitest's own engine, because of {reason}."
+                ),
+            }),
+            Err(error) => Some(Event::Fatal {
+                message: format!("could not start Node.js: {error}"),
+            }),
+        }
+    }
+
+    /// Starts Vitest and repeats the orders that the native engine could not do.
+    async fn fall_back(&mut self, was_ready: bool) -> io::Result<()> {
+        let Inner::Native {
+            root, watch, sent, ..
+        } = &mut self.inner
+        else {
+            return Ok(());
+        };
+        let mut process = Process::vitest(root, *watch)?;
+        // milon already saw one `Ready` and will not give its orders again.
+        process.hide_ready = was_ready;
+        let last_run = sent
+            .iter()
+            .rposition(|command| matches!(command, Command::Run { .. }));
+        if let Some(at) = last_run {
+            if sent[at..].contains(&Command::Cancel) {
+                self.pending = Some(Event::RunFinished {
+                    outcome: Outcome::Interrupted,
+                    duration_ms: 0.0,
+                    errors: vec![],
+                });
+            } else {
+                process.send(&sent[at]).await?;
+            }
+        }
+        self.inner = Inner::Process(Box::new(process));
+        Ok(())
+    }
+
+    /// Meaningful after [`Self::next_event`] returned `None`.
+    pub fn exited_cleanly(&self) -> bool {
+        match &self.inner {
+            Inner::Process(process) => process.clean_exit == Some(true),
+            Inner::Native { .. } => true,
+        }
+    }
+
+    pub async fn send(&mut self, command: &Command) -> io::Result<()> {
+        match &mut self.inner {
+            Inner::Process(process) => process.send(command).await,
+            Inner::Native { handle, sent, .. } => {
+                sent.push(command.clone());
+                handle
+                    .commands
+                    .send(command.clone())
+                    .map_err(io::Error::other)
+            }
+        }
+    }
+
+    /// Asks the engine to exit. Keep reading events until `None`: a teardown can still
+    /// print, and an engine that does not stop in time is killed there.
+    pub async fn request_shutdown(&mut self) {
+        match &mut self.inner {
+            Inner::Process(process) => process.request_shutdown().await,
+            // The engine may already be gone, and gone is what we want.
+            Inner::Native { handle, .. } => drop(handle.commands.send(Command::Shutdown)),
+        }
+    }
+}
+
+/// An engine in a process of its own, such as Vitest.
+struct Process {
     child: Child,
     stdin: ChildStdin,
     events: mpsc::Receiver<Event>,
@@ -35,14 +186,16 @@ pub struct Engine {
     /// When to stop waiting for a dead engine. Absolute, because callers drop and restart
     /// `next_event` many times per second.
     drain_until: Option<Instant>,
+    /// milon already knows an engine is ready, see [`Engine::fall_back`].
+    hide_ready: bool,
     #[cfg(unix)]
     group: Option<nix::unistd::Pid>,
 }
 
-impl Engine {
+impl Process {
     /// Starts the Vitest installed in `root`. With `watch`, it also runs the affected
     /// tests when a file changes.
-    pub fn vitest(root: &Path, watch: bool) -> io::Result<Self> {
+    fn vitest(root: &Path, watch: bool) -> io::Result<Self> {
         let mut command = tokio::process::Command::new("node");
         command
             .args(["--input-type=module", "--eval", VITEST_ADAPTER])
@@ -83,11 +236,21 @@ impl Engine {
             deadline: None,
             clean_exit: None,
             drain_until: None,
+            hide_ready: false,
         })
     }
 
+    async fn next_event(&mut self) -> Option<Event> {
+        let mut event = self.read_event().await;
+        if self.hide_ready && matches!(event, Some(Event::Ready { .. })) {
+            self.hide_ready = false;
+            event = self.read_event().await;
+        }
+        event
+    }
+
     /// `None` means the engine is gone.
-    pub async fn next_event(&mut self) -> Option<Event> {
+    async fn read_event(&mut self) -> Option<Event> {
         if self.clean_exit.is_none() {
             let deadline = self.deadline;
             let status = tokio::select! {
@@ -113,21 +276,14 @@ impl Engine {
         timeout_at(until, self.events.recv()).await.ok().flatten()
     }
 
-    /// Meaningful after [`Self::next_event`] returned `None`.
-    pub fn exited_cleanly(&self) -> bool {
-        self.clean_exit == Some(true)
-    }
-
-    pub async fn send(&mut self, command: &Command) -> io::Result<()> {
+    async fn send(&mut self, command: &Command) -> io::Result<()> {
         let mut line = serde_json::to_vec(command)?;
         line.push(b'\n');
         self.stdin.write_all(&line).await?;
         self.stdin.flush().await
     }
 
-    /// Asks the engine to exit. Keep reading events until `None`: a teardown can still
-    /// print, and an engine that does not stop in time is killed there.
-    pub async fn request_shutdown(&mut self) {
+    async fn request_shutdown(&mut self) {
         self.deadline = Some(Instant::now() + SHUTDOWN_GRACE);
         // The engine may already be gone, and gone is what we want.
         let _ = self.send(&Command::Shutdown).await;
@@ -143,7 +299,7 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
+impl Drop for Process {
     fn drop(&mut self) {
         self.kill();
     }
@@ -219,10 +375,10 @@ fn parse(line: &str, stream: Stream) -> Option<Event> {
 mod tests {
     use super::*;
 
-    fn shell(script: &str) -> Engine {
+    fn shell(script: &str) -> Process {
         let mut command = tokio::process::Command::new("sh");
         command.args(["-c", script]);
-        Engine::spawn(command).unwrap()
+        Process::spawn(command).unwrap()
     }
 
     #[tokio::test]

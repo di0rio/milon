@@ -1,36 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="430" viewBox="0 0 1200 430" font-family="Segoe UI, Helvetica, Arial, sans-serif">
 <rect width="1200" height="430" rx="12" fill="#0A0A0A"/>
 <text x="50" y="48" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">one binary, in Rust</text>
-<text x="640" y="48" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">its own process, in Node.js</text>
+<text x="640" y="48" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">warm processes, in Node.js</text>
 <rect x="50" y="68" width="330" height="280" rx="12" fill="#141414" stroke="#333333"/>
 <rect x="640" y="68" width="510" height="280" rx="12" fill="#141414" stroke="#333333"/>
 <path transform="translate(78 94) scale(.2)" fill="#C6F432" d="M54 222.4A120 120 0 1 1 202 222.4V132A56 56 0 0 0 196 46A50 50 0 0 1 146 96H110A50 50 0 0 1 60 46A56 56 0 0 0 54 132ZM92 242.5V154L111 204H145L164 154V242.5A120 120 0 0 1 92 242.5Z"/>
 <text x="78" y="190" font-size="28" fill="#FAFAFA" font-weight="600" text-anchor="start">milon</text>
-<text x="78" y="226" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">the interface</text>
-<text x="78" y="256" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">which tests pass and fail</text>
-<text x="78" y="286" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">plain text and JSON for CI</text>
-<text x="510" y="150" font-size="15" fill="#9A9A9A" font-weight="400" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">run, stop, update</text>
+<text x="78" y="226" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">finds and compiles the tests</text>
+<text x="78" y="256" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">decides what runs where</text>
+<text x="78" y="286" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">interface, text and JSON</text>
+<text x="510" y="150" font-size="15" fill="#9A9A9A" font-weight="400" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">compiled files</text>
 <path d="M400 168H620M612 162L620 168L612 174" fill="none" stroke="#9A9A9A" stroke-width="1.5"/>
 <text x="510" y="248" font-size="15" fill="#9A9A9A" font-weight="400" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">started, passed, failed</text>
 <path d="M620 266H400M408 260L400 266L408 272" fill="none" stroke="#9A9A9A" stroke-width="1.5"/>
 <text x="510" y="212" font-size="15" fill="#FAFAFA" font-weight="400" text-anchor="middle">one JSON per line</text>
-<text x="668" y="116" font-size="22" fill="#FAFAFA" font-weight="600" text-anchor="start">The Vitest in your project</text>
-<text x="668" y="146" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">version 3, 4 or 5</text>
-<text x="668" y="192" font-size="16" fill="#FAFAFA" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">vitest.config.ts</text>
-<text x="1122" y="192" font-size="16" fill="#9A9A9A" font-weight="400" text-anchor="end">your config</text>
+<text x="668" y="116" font-size="22" fill="#FAFAFA" font-weight="600" text-anchor="start">Only runs the code</text>
+<text x="668" y="146" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">with the Vitest in your project</text>
+<text x="668" y="192" font-size="16" fill="#FAFAFA" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">vi, expect, snapshots</text>
+<text x="1122" y="192" font-size="16" fill="#9A9A9A" font-weight="400" text-anchor="end">the real ones</text>
 <path d="M668 205H1122" stroke="#333333"/>
-<text x="668" y="228" font-size="16" fill="#FAFAFA" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">plugins, aliases</text>
-<text x="1122" y="228" font-size="16" fill="#9A9A9A" font-weight="400" text-anchor="end">as they are</text>
+<text x="668" y="228" font-size="16" fill="#FAFAFA" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">your config</text>
+<text x="1122" y="228" font-size="16" fill="#9A9A9A" font-weight="400" text-anchor="end">as it is</text>
 <path d="M668 241H1122" stroke="#333333"/>
-<text x="668" y="264" font-size="16" fill="#FAFAFA" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">vi.mock, snapshots</text>
-<text x="1122" y="264" font-size="16" fill="#9A9A9A" font-weight="400" text-anchor="end">as they are</text>
+<text x="668" y="264" font-size="16" fill="#FAFAFA" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">packages</text>
+<text x="1122" y="264" font-size="16" fill="#9A9A9A" font-weight="400" text-anchor="end">compiled once</text>
 <path d="M668 277H1122" stroke="#333333"/>
-<text x="668" y="300" font-size="16" fill="#FAFAFA" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">src/**/*.test.ts</text>
-<text x="1122" y="300" font-size="16" fill="#9A9A9A" font-weight="400" text-anchor="end">your tests</text>
+<text x="668" y="300" font-size="16" fill="#FAFAFA" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">each test file</text>
+<text x="1122" y="300" font-size="16" fill="#9A9A9A" font-weight="400" text-anchor="end">a clean state</text>
 <text x="50" y="394" font-size="17" fill="#C6F432" font-weight="700" text-anchor="start">✓</text>
-<text x="74" y="394" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">your config keeps working</text>
+<text x="74" y="394" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">your tests stay the same</text>
 <text x="330" y="394" font-size="17" fill="#C6F432" font-weight="700" text-anchor="start">✓</text>
 <text x="354" y="394" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">a stuck test does not lock the interface</text>
 <text x="720" y="394" font-size="17" fill="#C6F432" font-weight="700" text-anchor="start">✓</text>
-<text x="744" y="394" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">another engine can take its place</text>
+<text x="744" y="394" font-size="17" fill="#9A9A9A" font-weight="400" text-anchor="start">Vitest covers what is missing</text>
 </svg>

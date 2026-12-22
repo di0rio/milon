@@ -2,5 +2,8 @@
   "name": "milon-fixtures",
   "private": true,
   "type": "module",
-  "devDependencies": { "vitest": "5.1.2" }
+  "devDependencies": {
+    "jsdom": "^31.3.0",
+    "vitest": "5.1.2"
+  }
 }

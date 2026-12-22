@@ -5,9 +5,9 @@
   <img src="design/logo/svg/horizontal-black.svg" alt="milon" width="280">
 </picture>
 
-**Uma interface de testes pra JavaScript e TypeScript que mora no terminal do seu editor.**
+**Um executor de testes rápido pra projetos com Vitest, que mora no terminal do seu editor.**
 
-Rust e Ratatui · roda o Vitest que você já tem · nada pra configurar · roda de novo quando você salva · texto puro no CI
+Motor em Rust · 2x a 3x mais rápido que o `vitest run` na maioria dos projetos medidos · os mesmos testes e a mesma config · roda de novo quando você salva · texto puro no CI
 
 [npm](https://www.npmjs.com/package/milon-cli) · [Começo rápido](#começo-rápido) · [Um tour rápido](#um-tour-rápido) · [Como funciona](#como-funciona) · [No CI](#no-ci)
 
@@ -23,11 +23,11 @@ Rust e Ratatui · roda o Vitest que você já tem · nada pra configurar · roda
 
 O milon mostra os seus testes no painel de terminal do Cursor, do VS Code ou do Zed. Ele ocupa poucas linhas embaixo, coloca o que quebrou no topo da lista e abre o diff quando você aperta Enter.
 
-Ele usa o Vitest instalado no seu projeto, então sua config, seus plugins e seus mocks continuam funcionando. Precisa do Vitest 3 ou mais novo e do Node.js 20 ou mais novo.
+O motor é escrito em Rust e roda seus testes com o `vi`, o `expect` e os snapshots do Vitest do seu projeto, então seus testes e sua config ficam como estão. Precisa do Vitest 3 ou mais novo e do Node.js 20 ou mais novo.
 
 Projeto pessoal e open source (MIT, veja [LICENSE](LICENSE)). O milon não tem ligação com o time do Vitest.
 
-> **Ainda no começo.** Coverage ainda não funciona: o milon desliga e avisa.
+> **Ainda no começo.** Coverage ainda não funciona: o milon desliga e avisa. [Alguns projetos](#o-que-ainda-roda-no-vitest) ainda rodam no motor do próprio Vitest.
 
 ## Começo rápido
 
@@ -131,15 +131,35 @@ No CI e em pipe, o milon roda uma vez e imprime texto puro. O `milon run` faz o 
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset=".github/assets/milon-how-it-works-light.svg">
-  <img src=".github/assets/milon-how-it-works-dark.svg" alt="O milon é um binário em Rust com a interface. Ele abre o Vitest do seu projeto num processo Node.js separado, manda rodar, parar e atualizar, e lê de volta o que começou, passou e falhou, um JSON por linha." width="100%">
+  <img src=".github/assets/milon-how-it-works-dark.svg" alt="O milon é um binário em Rust que acha, compila e agenda os testes e mostra o resultado. Ele manda os arquivos pra processos Node.js quentes, que rodam tudo com o vi, o expect e os snapshots do Vitest do projeto e devolvem o que passou e falhou." width="100%">
 </picture>
 
-O Vitest roda num processo separado e conversa com o milon por um protocolo de linhas. Um teste que trava ou quebra derruba esse processo, não a interface, e outro motor pode entrar no lugar do Vitest depois sem mexer na tela.
+O Rust acha os arquivos de teste, compila TypeScript e JSX, segue os imports, guarda o resultado em cache, decide o que roda onde e vigia as mudanças. O Node.js só executa o código compilado, em processos que ficam quentes. Cada arquivo de teste continua com os seus módulos, globais e página, então nada passa de um pro outro.
 
-Os testes rodam na velocidade do próprio Vitest. Comparado com o `vitest run` em 10 pacotes reais, o milon deu o mesmo resultado nos 176 arquivos e 2.267 testes.
+Um teste que trava ou quebra derruba o processo dele, não a interface.
+
+### Velocidade
+
+| Projeto | milon | `vitest run` |
+|---|---|---|
+| 36 arquivos, Node, mocks | **1,15 s** | 3,53 s |
+| 11 arquivos, jsdom + React | **1,01 s** | 2,66 s |
+| 35 arquivos, Node | **0,66 s** | 1,54 s |
+| 28 arquivos, jsdom + React | **2,68 s** | 5,70 s |
+| 6 arquivos, Node | **0,16 s** | 0,49 s |
+| 49 arquivos, jsdom + React, um leva 4,7 s sozinho | **5,73 s** | 6,95 s |
+
+Medianas de 2 a 5 rodadas alternadas com o cache quente, num computador com 16 threads. A primeira rodada num projeto é mais lenta. O resultado foi o mesmo nos 2.267 testes de 10 pacotes reais.
+
+### O que ainda roda no Vitest
+
+O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa `globalSetup`, coverage, `import.meta.glob`, modo browser, testes de tipo, benchmarks, um ambiente próprio, plugins que compilam código (como Vue ou Svelte) ou Vitest 3. O `--engine vitest` força isso.
+
+### O código
 
 | Caminho | O que é |
 |---|---|
+| `crates/native` | O motor. `worker.mjs` é a parte que roda dentro do Node.js. |
 | `crates/protocol` | As mensagens entre o milon e um motor de testes. Sem I/O. |
 | `crates/core` | O estado da rodada a partir dos eventos, o processo do motor e o adaptador do Vitest. |
 | `crates/tui` | A interface. `app.rs` é o estado, `view.rs` desenha, `theme.rs` tem todas as cores. |

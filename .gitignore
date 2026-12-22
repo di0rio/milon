@@ -1,3 +1,6 @@
 /target
 node_modules
 npm/dist
+
+# Packages that the tests import.
+!fixtures/parity/packages/node_modules

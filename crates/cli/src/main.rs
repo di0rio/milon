@@ -2,14 +2,14 @@ mod report;
 
 use std::{
     io::{IsTerminal, stdin, stdout},
-    path::{Path, PathBuf},
+    path::PathBuf,
     pin::pin,
     process::ExitCode,
 };
 
 use clap::Parser;
 use milon_core::{
-    engine::{Engine, terminated},
+    engine::{Engine, Kind, terminated},
     state::{Phase, RunState},
 };
 use milon_protocol::{Command, Event, Outcome};
@@ -52,9 +52,22 @@ struct Options {
     #[arg(long, default_value = ".", value_name = "DIR")]
     root: PathBuf,
 
+    /// Which code runs the tests
+    #[arg(long, value_enum, default_value_t, value_name = "NAME")]
+    engine: EngineName,
+
     /// Run once and print one JSON event per line
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+enum EngineName {
+    /// milon's own engine, with Vitest for the projects it does not cover yet
+    #[default]
+    Native,
+    /// The Vitest installed in the project
+    Vitest,
 }
 
 const EXIT_TESTS_FAILED: u8 = 1;
@@ -93,24 +106,29 @@ fn is_interactive() -> bool {
         && milon_tui::has_room()
 }
 
-fn start(root: &Path, watch: bool) -> Result<Engine, String> {
+fn start(options: &Options, watch: bool) -> Result<Engine, String> {
+    let root = &options.root;
     if !root.is_dir() {
         return Err(format!("{} is not a folder", root.display()));
     }
-    Engine::vitest(root, watch).map_err(|error| match error.kind() {
+    let kind = match options.engine {
+        EngineName::Native => Kind::Native,
+        EngineName::Vitest => Kind::Vitest,
+    };
+    Engine::start(kind, root, watch).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "Node.js was not found in PATH".to_owned(),
         _ => format!("could not start Node.js: {error}"),
     })
 }
 
 async fn open(options: Options) -> Result<u8, String> {
-    let app = App::new(options.filters, options.test_name);
-    milon_tui::run(|| start(&options.root, true), &options.root, app).await?;
+    let app = App::new(options.filters.clone(), options.test_name.clone());
+    milon_tui::run(|| start(&options, true), &options.root, app).await?;
     Ok(0)
 }
 
 async fn run(args: Options) -> Result<u8, String> {
-    let mut engine = start(&args.root, false)?;
+    let mut engine = start(&args, false)?;
 
     let mut state = RunState::default();
     let mut cancelling = false;
@@ -182,7 +200,7 @@ async fn run(args: Options) -> Result<u8, String> {
         }
     }
 
-    if state.files.is_empty() {
+    if state.files.is_empty() && outcome != Outcome::Interrupted {
         return Err("no test files found".to_owned());
     }
     Ok(match outcome {

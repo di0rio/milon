@@ -115,7 +115,7 @@ fn header<'a>(app: &App, context: &Context) -> Line<'a> {
         ]
     };
     match run.phase {
-        Phase::Idle => Line::from(lead(context.spinner(), t.text, "Starting Vitest".into())),
+        Phase::Idle => Line::from(lead(context.spinner(), t.text, "Starting".into())),
         Phase::Running => {
             let progress = format!("{} of {}", run.run_done, plural(run.run_total, "file"));
             let mut spans = lead(context.spinner(), t.text, progress);
@@ -152,7 +152,9 @@ fn header<'a>(app: &App, context: &Context) -> Line<'a> {
                 ..counts
             });
             let mut spans = lead(glyph, style, text);
-            spans.extend([gap(), Span::styled(rest, t.muted)]);
+            if counts.passed + counts.skipped + counts.flaky > 0 || status != Status::Failed {
+                spans.extend([gap(), Span::styled(rest, t.muted)]);
+            }
             spans.extend([gap(), Span::styled("watching for changes", t.muted)]);
             Line::from(spans)
         }

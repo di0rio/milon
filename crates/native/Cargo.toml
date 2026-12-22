@@ -1,0 +1,22 @@
+[package]
+name = "milon-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+milon-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+ignore = "0.4"
+notify = "9"
+oxc = { version = "0.164", features = ["ast_visit", "codegen", "semantic", "transformer"] }
+oxc_resolver = "11"
+oxc_transformer_plugins = "0.164"
+rayon = "1.12"
+regex = "1"
+rustc-hash = "2.1"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.31", features = ["signal"] }

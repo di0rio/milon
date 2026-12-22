@@ -1,0 +1,903 @@
+//! Decides what runs, where and when.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
+
+use milon_protocol::{
+    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Status, TestError, Timings, UnhandledError,
+};
+use regex::Regex;
+use rustc_hash::FxHashSet;
+use tokio::sync::mpsc;
+
+use crate::{
+    config::{Config, Project},
+    glob::{Matcher, relative, slashes},
+    graph::{Graph, Module},
+    pack, probe,
+    resolve::Target,
+    watch::Watcher,
+    worker::{Job, Order, Reply, Worker},
+};
+
+pub enum Output {
+    Event(Event),
+    /// The project uses something this engine does not have. Nothing ran yet.
+    Unsupported(String),
+}
+
+/// How long a cancelled test can take to end by itself.
+const CANCEL_GRACE: Duration = Duration::from_secs(1);
+
+/// Workers kept between runs. Each one holds jsdom and the packages in memory.
+const IDLE_WORKERS: usize = 4;
+
+/// Editors write a file in several steps.
+const SETTLE: Duration = Duration::from_millis(40);
+
+/// About what a worker needs before its first test.
+const WORKER_START_MS: f64 = 300.0;
+
+/// Above this, a worker is replaced, because some package keeps memory between files.
+const MAX_WORKER_BYTES: u64 = 1_500_000_000;
+
+/// Where a file runs: a project and an environment such as `jsdom`.
+type Kind = (usize, String);
+
+#[derive(Clone)]
+struct Planned {
+    file: FileId,
+    path: String,
+    kind: Kind,
+    options: Option<serde_json::Value>,
+}
+
+struct Run {
+    started: Instant,
+    queue: VecDeque<Planned>,
+    failed: bool,
+    errors: Vec<UnhandledError>,
+    update: bool,
+    /// Set when the user cancelled. Whatever still runs then is killed.
+    stop_at: Option<Instant>,
+}
+
+struct Selection {
+    filters: Vec<String>,
+    pattern: Option<String>,
+}
+
+pub struct Session {
+    root: PathBuf,
+    cache: PathBuf,
+    config: Config,
+    matchers: Vec<Arc<Matcher>>,
+    graphs: BTreeMap<(usize, bool), Graph>,
+    packages: PathBuf,
+    workers: Vec<Worker>,
+    next_worker: usize,
+    sender: mpsc::UnboundedSender<(usize, Reply)>,
+    replies: mpsc::UnboundedReceiver<(usize, Reply)>,
+    outputs: mpsc::UnboundedSender<Output>,
+    run: Option<Run>,
+    selection: Selection,
+    /// Every test file seen, to know what a change affects.
+    known: BTreeMap<FileId, Planned>,
+    failed: BTreeSet<FileId>,
+    /// What each file imported by a name that only exists at run time.
+    dynamic: BTreeMap<FileId, BTreeSet<String>>,
+    /// Files that changed but that no test loads.
+    unused: FxHashSet<String>,
+    durations: BTreeMap<String, f64>,
+    watcher: Option<Watcher>,
+    saving: bool,
+}
+
+fn has_dom(environment: &str) -> bool {
+    matches!(environment, "jsdom" | "happy-dom")
+}
+
+/// The file's own `@vitest-environment` comment wins over the config.
+fn environment_of(text: &str, project: &Project) -> (String, Option<serde_json::Value>) {
+    static NAME: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"@(?:vitest|jest)-environment\s+([\w./-]+)").unwrap());
+    static OPTIONS: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"@(?:vitest|jest)-environment-options\s+(.+)").unwrap());
+    let name = NAME
+        .captures(text)
+        .map_or_else(|| project.environment.clone(), |found| found[1].to_owned());
+    let options = OPTIONS.captures(text).and_then(|found| {
+        let options = serde_json::from_str::<serde_json::Value>(
+            found[1].trim().trim_end_matches("*/").trim(),
+        )
+        .ok()?;
+        let key = if name == "happy-dom" {
+            "happyDOM"
+        } else {
+            &name
+        };
+        Some(serde_json::json!({ key: options }))
+    });
+    (name, options)
+}
+
+impl Session {
+    pub async fn new(
+        root: PathBuf,
+        watch: bool,
+        outputs: mpsc::UnboundedSender<Output>,
+    ) -> Result<Self, String> {
+        let cache = probe::cache_folder(&root);
+        let config = probe::read(&root, &cache).await?;
+        let matchers = config
+            .projects
+            .iter()
+            .map(|project| Matcher::new(&project.include, &project.exclude).map(Arc::new))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|glob| format!("the file pattern {glob}"))?;
+        let durations = fs::read(cache.join("durations.json"))
+            .ok()
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .unwrap_or_default();
+        let (sender, replies) = mpsc::unbounded_channel();
+        Ok(Self {
+            watcher: watch.then(Watcher::default),
+            root,
+            cache,
+            config,
+            matchers,
+            graphs: BTreeMap::new(),
+            packages: PathBuf::new(),
+            workers: Vec::new(),
+            next_worker: 1,
+            sender,
+            replies,
+            outputs,
+            run: None,
+            selection: Selection {
+                filters: vec![],
+                pattern: None,
+            },
+            known: BTreeMap::new(),
+            failed: BTreeSet::new(),
+            dynamic: BTreeMap::new(),
+            unused: FxHashSet::default(),
+            durations,
+            saving: false,
+        })
+    }
+
+    fn emit(&self, event: Event) {
+        let _ = self.outputs.send(Output::Event(event));
+    }
+
+    /// Returns when milon asks to stop or is gone. `Err` means that the project needs Vitest.
+    pub async fn serve(
+        &mut self,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+    ) -> Result<(), String> {
+        self.emit(Event::Ready {
+            protocol: PROTOCOL_VERSION,
+            engine: "milon".into(),
+            engine_version: env!("CARGO_PKG_VERSION").into(),
+        });
+        loop {
+            let stop_at = self.run.as_ref().and_then(|run| run.stop_at);
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(Command::Run { files, filters, name_pattern }) => {
+                        self.selection = Selection { filters, pattern: name_pattern };
+                        self.abandon();
+                        let complete = files.is_empty();
+                        let plan = self.plan(&files)?;
+                        self.start(plan, complete, false)?;
+                    }
+                    Some(Command::UpdateSnapshots) => {
+                        self.abandon();
+                        let plan = self.failed.iter().filter_map(|file| self.known.get(file).cloned()).collect();
+                        self.start(plan, false, true)?;
+                    }
+                    Some(Command::Cancel) => self.cancel(),
+                    Some(Command::Shutdown) | None => {
+                        self.finish_saving().await;
+                        return Ok(());
+                    }
+                },
+                Some((worker, reply)) = self.replies.recv() => self.receive(worker, reply)?,
+                changes = async { self.watcher.as_mut().unwrap().changes(SETTLE).await }, if self.watcher.is_some() => {
+                    self.changed(changes).await?;
+                }
+                () = async { tokio::time::sleep_until(stop_at.unwrap().into()).await }, if stop_at.is_some() => {
+                    self.abandon();
+                }
+            }
+        }
+    }
+
+    fn plan(&mut self, files: &[FileId]) -> Result<Vec<Planned>, String> {
+        let mut plan = Vec::new();
+        for (index, project) in self.config.projects.iter().enumerate() {
+            let paths = if files.is_empty() {
+                self.matchers[index].find(&project.dir, &project.dir)
+            } else {
+                files
+                    .iter()
+                    .filter(|file| file.project == project.name)
+                    .map(|file| self.root.join(&file.path))
+                    .filter(|path| path.is_file())
+                    .collect()
+            };
+            for path in paths {
+                let shown = relative(&self.root, &path);
+                let filters = &self.selection.filters;
+                if files.is_empty()
+                    && !filters.is_empty()
+                    && !filters
+                        .iter()
+                        .any(|filter| shown.contains(filter.trim_start_matches("./")))
+                {
+                    continue;
+                }
+                plan.push(Self::planned(index, project, &path, shown)?);
+            }
+        }
+        Ok(plan)
+    }
+
+    fn planned(
+        index: usize,
+        project: &Project,
+        path: &Path,
+        shown: String,
+    ) -> Result<Planned, String> {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let (environment, options) = environment_of(&text, project);
+        if !has_dom(&environment) && environment != "node" {
+            return Err(format!("the environment \"{environment}\""));
+        }
+        Ok(Planned {
+            file: FileId {
+                path: shown,
+                project: project.name.clone(),
+            },
+            path: slashes(path),
+            kind: (index, environment),
+            options,
+        })
+    }
+
+    fn setup_files(&self, project: usize) -> impl Iterator<Item = String> + '_ {
+        self.config.projects[project]
+            .setup_files
+            .iter()
+            .map(|path| slashes(path))
+    }
+
+    /// Everything a test file is known to load.
+    fn entries(&self, planned: &Planned) -> impl Iterator<Item = String> + '_ {
+        self.setup_files(planned.kind.0)
+            .chain([planned.path.clone()])
+            .chain(
+                self.dynamic
+                    .get(&planned.file)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            )
+    }
+
+    fn start(
+        &mut self,
+        mut plan: Vec<Planned>,
+        complete: bool,
+        update: bool,
+    ) -> Result<(), String> {
+        if complete {
+            self.known.clear();
+        }
+        self.known
+            .extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
+        // The slowest first, so none is left alone at the end. New files count as slow.
+        plan.sort_by(|a, b| {
+            let time = |it: &Planned| {
+                self.durations
+                    .get(&it.file.path)
+                    .copied()
+                    .unwrap_or(f64::MAX)
+            };
+            let failed = |it: &Planned| self.failed.contains(&it.file);
+            failed(b).cmp(&failed(a)).then(time(b).total_cmp(&time(a)))
+        });
+
+        // Node starts while Rust compiles.
+        if !plan.is_empty() && self.workers.is_empty() {
+            for _ in 0..self.limit(plan.iter().map(|it| &it.file)) {
+                self.add_worker(plan[0].kind.clone())?;
+            }
+        }
+        // While watching, all files stay known, because a change can reach any of them.
+        let everything: Vec<_> = if self.watcher.is_some() {
+            self.known.values().cloned().collect()
+        } else {
+            plan.clone()
+        };
+        let kinds: BTreeSet<_> = everything
+            .iter()
+            .map(|it| (it.kind.0, has_dom(&it.kind.1)))
+            .collect();
+        for (index, dom) in kinds {
+            let entries: Vec<_> = everything
+                .iter()
+                .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (index, dom))
+                .flat_map(|it| self.entries(it))
+                .collect();
+            let project = &self.config.projects[index];
+            let graph = match self.graphs.entry((index, dom)) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Graph::new(
+                    Arc::new(project.clone()),
+                    if dom { &project.client } else { &project.ssr },
+                )?),
+            };
+            graph.load(entries)?;
+        }
+        self.prepare_packages()?;
+        if let Some(watcher) = &mut self.watcher {
+            for (index, project) in self.config.projects.iter().enumerate() {
+                watcher.follow(&project.root, &self.matchers[index]);
+            }
+            for graph in self.graphs.values() {
+                watcher.add(graph.folders());
+            }
+        }
+
+        self.emit(Event::RunStarted {
+            files: plan.iter().map(|it| it.file.clone()).collect(),
+            complete,
+        });
+        self.run = Some(Run {
+            started: Instant::now(),
+            queue: plan.into(),
+            failed: false,
+            errors: Vec::new(),
+            update,
+            stop_at: None,
+        });
+        self.assign()
+    }
+
+    fn prepare_packages(&mut self) -> Result<(), String> {
+        let mut entries: Vec<_> = self.graphs.values().flat_map(Graph::packages).collect();
+        entries.sort();
+        entries.dedup();
+        let packages = pack::prepare(&self.cache, &entries)
+            .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
+        if self.packages != packages {
+            // Only workers that did not start yet can still take another script.
+            if !self.packages.as_os_str().is_empty() {
+                self.workers.clear();
+            }
+            self.packages = packages;
+            for worker in &self.workers {
+                self.init(worker);
+            }
+        }
+        Ok(())
+    }
+
+    /// How many workers finish these files first. Each one takes time to start, so more of
+    /// them can be slower.
+    fn limit<'a>(&self, files: impl IntoIterator<Item = &'a FileId>) -> usize {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let times: Vec<_> = files
+            .into_iter()
+            .map(|file| self.durations.get(&file.path).copied())
+            .collect();
+        let known: Option<Vec<f64>> = times.iter().copied().collect();
+        let useful = match known {
+            // Nothing can end before the slowest file.
+            Some(known) => {
+                let slowest = known.iter().copied().fold(WORKER_START_MS, f64::max);
+                (known.iter().sum::<f64>() / slowest).ceil() as usize
+            }
+            None => cores / 2,
+        };
+        let mut limit = useful.min(cores.saturating_sub(1)).min(times.len());
+        for project in &self.config.projects {
+            if !project.file_parallelism {
+                limit = 1;
+            }
+            limit = limit.min(project.max_workers.unwrap_or(limit));
+        }
+        limit.max(1)
+    }
+
+    fn add_worker(&mut self, kind: Kind) -> Result<(), String> {
+        let id = self.next_worker;
+        self.next_worker += 1;
+        let worker = Worker::start(id, kind, &self.config.projects[0].root, &self.sender)
+            .map_err(|error| format!("Node.js did not start ({error})"))?;
+        if !self.packages.as_os_str().is_empty() {
+            self.init(&worker);
+        }
+        self.workers.push(worker);
+        Ok(())
+    }
+
+    fn init(&self, worker: &Worker) {
+        let project = &self.config.projects[worker.kind.0];
+        worker.send(&Order::Init {
+            worker: worker.id,
+            root: slashes(&self.root),
+            vitest: slashes(&self.config.vitest),
+            major: self.config.major(),
+            environment: &worker.kind.1,
+            config: &project.config,
+            packages: &self.packages,
+        });
+    }
+
+    /// Gives files to free workers, and ends the run when nothing is left.
+    fn assign(&mut self) -> Result<(), String> {
+        let Some(mut run) = self.run.take() else {
+            return Ok(());
+        };
+        for index in 0..self.workers.len() {
+            let worker = &mut self.workers[index];
+            if !worker.ready || worker.job.is_some() {
+                continue;
+            }
+            let Some(next) = run.queue.iter().position(|it| it.kind == worker.kind) else {
+                continue;
+            };
+            let Some(planned) = run.queue.remove(next) else {
+                continue;
+            };
+            let graph = &self.graphs[&(planned.kind.0, has_dom(&planned.kind.1))];
+            let entries: Vec<_> = self.entries(&planned).collect();
+            let worker = &mut self.workers[index];
+            let modules = worker.missing(
+                graph
+                    .reachable(entries)
+                    .into_iter()
+                    .filter_map(|id| graph.get(id)),
+            );
+            worker.send(&Order::Run {
+                file: &planned.file,
+                path: &planned.path,
+                modules,
+                environment_options: planned.options,
+                pattern: self.selection.pattern.as_deref(),
+                update: run.update,
+            });
+            worker.job = Some(Job {
+                file: planned.file,
+                started: Instant::now(),
+            });
+        }
+
+        let busy = self.workers.iter().filter(|it| it.job.is_some()).count();
+        if run.queue.is_empty() && busy == 0 {
+            self.finish(run);
+            return Ok(());
+        }
+        // Some file can still wait for a kind of worker that nobody has.
+        let limit = self.limit(
+            run.queue.iter().map(|it| &it.file).chain(
+                self.workers
+                    .iter()
+                    .filter_map(|it| Some(&it.job.as_ref()?.file)),
+            ),
+        );
+        let waiting = run
+            .queue
+            .iter()
+            .map(|it| it.kind.clone())
+            .collect::<BTreeSet<_>>();
+        for kind in waiting {
+            let wanted = run.queue.iter().filter(|it| it.kind == kind).count();
+            let coming = self
+                .workers
+                .iter()
+                .filter(|it| it.kind == kind && !it.ready)
+                .count();
+            for _ in coming..wanted {
+                if self.workers.len() >= limit {
+                    let idle = self
+                        .workers
+                        .iter()
+                        .position(|it| it.ready && it.job.is_none() && it.kind != kind);
+                    let Some(idle) = idle else { break };
+                    self.workers.swap_remove(idle);
+                }
+                self.add_worker(kind.clone())?;
+            }
+        }
+        self.run = Some(run);
+        Ok(())
+    }
+
+    fn finish(&mut self, run: Run) {
+        let ignore = self
+            .config
+            .projects
+            .iter()
+            .any(|project| project.ignore_unhandled);
+        let failed = run.failed || (!run.errors.is_empty() && !ignore);
+        self.emit(Event::RunFinished {
+            outcome: if run.stop_at.is_some() {
+                Outcome::Interrupted
+            } else if failed {
+                Outcome::Failed
+            } else {
+                Outcome::Passed
+            },
+            duration_ms: run.started.elapsed().as_secs_f64() * 1000.0,
+            errors: run.errors,
+        });
+        if let Ok(text) = serde_json::to_vec(&self.durations) {
+            let _ = pack::write(&self.cache.join("durations.json"), &text);
+        }
+        let compiled = self.packages.with_extension("js.v8");
+        if !compiled.is_file()
+            && !self.saving
+            && let Some(worker) = self.workers.iter().find(|it| it.ready)
+        {
+            worker.send(&Order::SavePackages);
+            self.saving = true;
+        }
+        let mut idle = 0;
+        self.workers.retain(|_| {
+            idle += 1;
+            idle <= IDLE_WORKERS
+        });
+    }
+
+    /// The first run leaves the compiled packages for the next ones.
+    async fn finish_saving(&mut self) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while self.saving {
+            match tokio::time::timeout_at(end.into(), self.replies.recv()).await {
+                Ok(Some((_, Reply::Saved | Reply::Exited | Reply::Broken { .. })))
+                | Err(_)
+                | Ok(None) => return,
+                Ok(Some(_)) => {}
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        let Some(run) = &mut self.run else { return };
+        run.stop_at
+            .get_or_insert_with(|| Instant::now() + CANCEL_GRACE);
+        for planned in run.queue.drain(..).collect::<Vec<_>>() {
+            self.emit(Event::FileInterrupted { file: planned.file });
+        }
+        for worker in self.workers.iter().filter(|it| it.job.is_some()) {
+            worker.send(&Order::Cancel);
+        }
+    }
+
+    /// Ends the current run now. A test that never ends cannot stop this.
+    fn abandon(&mut self) {
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
+        run.stop_at.get_or_insert_with(Instant::now);
+        for planned in run.queue.drain(..) {
+            self.emit(Event::FileInterrupted { file: planned.file });
+        }
+        let (busy, idle): (Vec<_>, Vec<_>) =
+            self.workers.drain(..).partition(|it| it.job.is_some());
+        self.workers = idle;
+        for worker in busy {
+            if let Some(job) = &worker.job {
+                self.emit(Event::FileInterrupted {
+                    file: job.file.clone(),
+                });
+            }
+        }
+        self.finish(run);
+    }
+
+    fn receive(&mut self, id: usize, reply: Reply) -> Result<(), String> {
+        // Late words from a worker that was dropped.
+        let Some(index) = self.workers.iter().position(|it| it.id == id) else {
+            return Ok(());
+        };
+        let worker = &mut self.workers[index];
+        match reply {
+            Reply::Ready => {
+                worker.ready = true;
+                return self.assign();
+            }
+            Reply::Event { event } => self.report(index, event),
+            Reply::Unhandled { error } => {
+                if let Some(run) = &mut self.run {
+                    run.errors.push(error);
+                }
+            }
+            Reply::Load {
+                id,
+                importer,
+                question,
+            } => return self.load(index, &id, importer.as_deref(), question),
+            Reply::Done { memory, dirty } => {
+                worker.job = None;
+                if dirty || memory > MAX_WORKER_BYTES {
+                    self.workers.swap_remove(index);
+                }
+                return self.assign();
+            }
+            Reply::Saved => self.saving = false,
+            Reply::Output { stream, text } => {
+                let file = worker.job.as_ref().map(|job| job.file.clone());
+                self.emit(Event::Log { stream, text, file });
+            }
+            Reply::Broken { message } => return self.lost(index, &message),
+            Reply::Exited => {
+                return self.lost(
+                    index,
+                    "The Node.js process ended while this file was running.",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn lost(&mut self, index: usize, message: &str) -> Result<(), String> {
+        let worker = self.workers.swap_remove(index);
+        let Some(job) = &worker.job else {
+            if !worker.ready {
+                // Another one would fail in the same way.
+                self.emit(Event::Fatal {
+                    message: format!("a test worker could not start: {message}"),
+                });
+                self.run = None;
+            }
+            return Ok(());
+        };
+        let error = TestError {
+            name: "Error".into(),
+            message: message.into(),
+            diff: None,
+            stack: vec![],
+        };
+        let event = Event::FileFinished {
+            file: job.file.clone(),
+            status: Status::Failed,
+            errors: vec![error],
+            timings: Timings {
+                tests: job.started.elapsed().as_secs_f64() * 1000.0,
+                ..Timings::default()
+            },
+        };
+        self.note(&event);
+        self.emit(event);
+        self.assign()
+    }
+
+    fn report(&mut self, index: usize, event: Event) {
+        let cancelled = self.run.as_ref().is_some_and(|run| run.stop_at.is_some());
+        if cancelled && let Event::FileFinished { file, .. } = event {
+            self.emit(Event::FileInterrupted { file });
+            return;
+        }
+        if let (Event::FileFinished { file, .. }, Some(job)) = (&event, &self.workers[index].job) {
+            self.durations.insert(
+                file.path.clone(),
+                (job.started.elapsed().as_secs_f64() * 1000.0).round(),
+            );
+        }
+        self.note(&event);
+        self.emit(event);
+    }
+
+    fn note(&mut self, event: &Event) {
+        if let Event::FileFinished { file, status, .. } = event {
+            if *status == Status::Failed {
+                self.failed.insert(file.clone());
+                if let Some(run) = &mut self.run {
+                    run.failed = true;
+                }
+            } else {
+                self.failed.remove(file);
+            }
+        }
+    }
+
+    /// Answers a worker that needs a file nobody could see in the code.
+    fn load(
+        &mut self,
+        index: usize,
+        id: &str,
+        importer: Option<&str>,
+        question: u64,
+    ) -> Result<(), String> {
+        let worker = &mut self.workers[index];
+        let root = slashes(&self.config.projects[worker.kind.0].root.join("x.js"));
+        let graph = self
+            .graphs
+            .get_mut(&(worker.kind.0, has_dom(&worker.kind.1)))
+            .expect("the worker got files from it");
+        let importer = importer.map_or(root.as_str(), |it| it.split('?').next().unwrap_or(it));
+        let mut modules: Vec<Arc<Module>> = Vec::new();
+        let target = match graph.resolve(importer, id) {
+            Some(Target::Source(id)) => {
+                if let Some(job) = &worker.job {
+                    self.dynamic
+                        .entry(job.file.clone())
+                        .or_default()
+                        .insert(id.clone());
+                }
+                // Too late to change engines, so the test shows what is missing.
+                if let Err(what) = graph.load([id.clone()]) {
+                    modules.push(Arc::new(Module {
+                        id: id.clone(),
+                        error: Some(format!("milon does not support {what}")),
+                        ..Module::default()
+                    }));
+                } else {
+                    modules.extend(
+                        graph
+                            .reachable([id.clone()])
+                            .into_iter()
+                            .filter_map(|id| graph.get(id).cloned()),
+                    );
+                }
+                Some(id)
+            }
+            Some(Target::Package(id)) => Some(id),
+            Some(Target::Builtin) => Some(id.to_owned()),
+            None => None,
+        };
+        let modules = worker.missing(modules.iter());
+        worker.send(&Order::Answer {
+            question,
+            modules,
+            target,
+        });
+        Ok(())
+    }
+
+    async fn changed(&mut self, paths: BTreeSet<PathBuf>) -> Result<(), String> {
+        if self.known.is_empty() && self.run.is_none() {
+            return Ok(());
+        }
+        if paths.iter().any(|path| {
+            self.config.files.contains(path)
+                || path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".env"))
+                || path.ends_with("tsconfig.json")
+        }) {
+            self.config = probe::read(&self.root, &self.cache).await?;
+            self.graphs.clear();
+            self.abandon();
+            self.workers.clear();
+            let plan = self.plan(&[])?;
+            return self.start(plan, self.selection.filters.is_empty(), false);
+        }
+
+        // A new folder can bring files with it, and only the folder is reported.
+        let mut paths = paths;
+        for folder in paths
+            .iter()
+            .filter(|path| path.is_dir())
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            for (index, project) in self.config.projects.iter().enumerate() {
+                if let Some(watcher) = &mut self.watcher {
+                    watcher.follow(&project.root, &self.matchers[index]);
+                }
+                paths.extend(self.matchers[index].find(&project.dir, &folder));
+            }
+        }
+
+        let files: FxHashSet<String> = paths.iter().map(|path| slashes(path)).collect();
+        let knows = |file: &String| self.graphs.values().any(|graph| graph.knows(file));
+        // Each new file counts once. Otherwise a test that writes files would run forever.
+        let mut came_or_went = false;
+        for path in &paths {
+            let file = slashes(path);
+            came_or_went |= if !path.exists() {
+                knows(&file) | self.unused.remove(&file)
+            } else {
+                !knows(&file) && self.unused.insert(file)
+            };
+        }
+        let mut run = BTreeSet::new();
+        for (&(project, dom), graph) in &self.graphs {
+            let mut changed: FxHashSet<&str> = files.iter().map(String::as_str).collect();
+            if came_or_went {
+                changed.extend(graph.incomplete());
+            }
+            for planned in self
+                .known
+                .values()
+                .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (project, dom))
+            {
+                if graph.reachable(self.entries(planned)).iter().any(|id| {
+                    changed.contains(id)
+                        || id
+                            .split('?')
+                            .next()
+                            .is_some_and(|file| changed.contains(file))
+                }) {
+                    run.insert(planned.file.clone());
+                }
+            }
+        }
+        let mut forgotten = Vec::new();
+        for graph in self.graphs.values_mut() {
+            forgotten.extend(if came_or_went {
+                graph.forget_all()
+            } else {
+                graph.forget(&files)
+            });
+        }
+        for worker in &mut self.workers {
+            for id in &forgotten {
+                worker.sent.remove(id);
+            }
+            worker.send(&Order::Forget { ids: &forgotten });
+        }
+
+        for path in &paths {
+            let shown = relative(&self.root, path);
+            for (index, project) in self.config.projects.iter().enumerate() {
+                let file = FileId {
+                    path: shown.clone(),
+                    project: project.name.clone(),
+                };
+                if !path.is_file() {
+                    if self.known.remove(&file).is_some() {
+                        run.remove(&file);
+                        self.failed.remove(&file);
+                        self.dynamic.remove(&file);
+                        self.emit(Event::FileRemoved {
+                            path: shown.clone(),
+                        });
+                    }
+                } else if self.matchers[index].is_test(&relative(&project.dir, path))
+                    && (self.selection.filters.is_empty()
+                        || self
+                            .selection
+                            .filters
+                            .iter()
+                            .any(|it| shown.contains(it.as_str())))
+                {
+                    // Again even when known, because its environment comment can be new.
+                    let planned = Self::planned(index, project, path, shown.clone())?;
+                    self.known.insert(file.clone(), planned);
+                    run.insert(file);
+                }
+            }
+        }
+        if run.is_empty() {
+            return Ok(());
+        }
+        // What was cut short has no result yet, so it runs again too.
+        if let Some(current) = &self.run {
+            run.extend(current.queue.iter().map(|it| it.file.clone()));
+            run.extend(
+                self.workers
+                    .iter()
+                    .filter_map(|it| it.job.as_ref())
+                    .map(|it| it.file.clone()),
+            );
+            self.abandon();
+        }
+        let plan = run
+            .iter()
+            .filter_map(|file| self.known.get(file).cloned())
+            .collect();
+        self.start(plan, false, false)
+    }
+}

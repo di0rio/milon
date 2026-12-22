@@ -1,0 +1,7 @@
+import { fileURLToPath } from 'node:url'
+import { defineConfig } from 'vitest/config'
+
+export default defineConfig({
+  resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)), 'counter-package': fileURLToPath(new URL('./packages/node_modules/counter-package/index.js', import.meta.url)) } },
+  test: { setupFiles: ['./src/setup.ts'], testTimeout: 400, env: { FROM_CONFIG: 'yes' } },
+})
