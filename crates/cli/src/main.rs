@@ -61,14 +61,22 @@ const EXIT_TESTS_FAILED: u8 = 1;
 const EXIT_COULD_NOT_RUN: u8 = 2;
 const EXIT_INTERRUPTED: u8 = 130;
 
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     let args = Args::parse();
-    let result = match args.command {
-        Some(Mode::Run(options)) => run(options).await,
-        None if args.options.json || !is_interactive() => run(args.options).await,
-        None => open(args.options).await,
-    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the system can start an async runtime");
+    let result = runtime.block_on(async {
+        match args.command {
+            Some(Mode::Run(options)) => run(options).await,
+            None if args.options.json || !is_interactive() => run(args.options).await,
+            None => open(args.options).await,
+        }
+    });
+    // On Windows, reads from the engine block a thread. If a process it left behind keeps
+    // the pipe open, a normal shutdown would wait for that process.
+    runtime.shutdown_background();
     match result {
         Ok(code) => code.into(),
         Err(message) => {
