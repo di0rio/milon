@@ -1,0 +1,52 @@
+# DESIGN.md · milon
+
+> If this file and the code disagree, the code wins until the person decides. Note the conflict under Open questions.
+
+## Product
+An open source test runner interface for JavaScript and TypeScript projects. Developers use it in a terminal, next to their editor. It runs the Vitest already installed in the project.
+Main job of the main screen: see what broke, understand why, and run it again without leaving the keyboard.
+
+## Audience and voice
+Frontend developers who know npm and Vitest but not Rust or terminal tools (assumed). It must be easy to use: no manual needed for the first run.
+Short, direct, plain words. Interface in English (assumed, like the README). Say what happened and what to do next. No jokes in errors (assumed).
+
+## Mood
+Words: modern, clean, strong (strong is assumed, from the logo).
+Never like: Anthropic's warm palette, anything purple, clip art, a dashboard full of boxes (the last one is assumed).
+
+## Brand
+Logo: bull in a discus. Files and rules in `design/logo/README.md`.
+Lime `#C6F432` means a passing test and nothing else. Red `#FF6369` means a failing test. Skipped is grey. Cursor and selection are white.
+Font: whatever the terminal uses.
+
+## References
+- Claude Code: the reference for interaction, not for looks or purpose.
+  - Take: it stays open and interactive; you type at the bottom and results appear above; `/` lists the commands; finished output stays in the terminal history (details assumed).
+  - Avoid: looking like a chat. milon has no conversation: the content is a list of results that updates in place (assumed).
+- Grok and Cursor: the reference for looks.
+  - Take: black and white, sharp shapes, few elements.
+  - Avoid: hiding information to look clean (assumed).
+
+## Constraints
+- Home is the terminal panel inside Cursor, VS Code and Zed. The panel is short and often narrow, so everything must work in 60 x 12 (size assumed). Any other terminal works too.
+- Editors keep many shortcuts for themselves. Use only plain keys: letters, `/`, arrows, Enter, Esc and Tab. Never Ctrl, Alt or function keys, except Ctrl-C.
+- Show places as `path:line:column`, relative to the root, so the editor can turn them into a link.
+- One command to start, with nothing to configure.
+- Works in 256 colours, with `NO_COLOR`, and on light and dark themes (assumed).
+- Colour never carries meaning alone: `✓`, `✗` and `-` always go with it.
+- Keyboard first. The mouse is optional (assumed).
+- No animation except progress (assumed).
+- Without a terminal (CI, pipes), milon prints plain text and never opens the interface.
+
+## Decisions log
+- 2026-12-22 — Name: milon — free on npm and crates.io when checked; Milo of Croton.
+- 2026-12-22 — Logo: discus, in lime and black — modern and clean; purple and the warm palette were rejected.
+- 2026-12-22 — Lime only means "passed" — a green run shows the brand without weakening the signal.
+- 2026-12-22 — Claude Code is the interaction reference — it is interactive; its purpose is different.
+- 2026-12-22 — Brief approved. milon draws inside the normal terminal, and goes full screen only to read a failure.
+- 2026-12-22 — It must be easy to run in the terminals of Cursor, Zed and VS Code — that is where people will use it.
+- 2026-12-22 — Foundations approved, first version of the interface built.
+- 2026-12-22 — `milon` stays open and watches; `milon run`, CI and pipes run once (assumed) — watching is what the reference does.
+
+## Open questions
+- Everything marked "(assumed)" above.
