@@ -2,7 +2,7 @@
 //! Install it first: `npm ci --prefix fixtures`.
 
 use std::{
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
@@ -85,18 +85,21 @@ fn coverage_is_skipped_out_loud() {
 #[test]
 fn dead_engine_does_not_hang_milon() {
     let started = Instant::now();
-    let output = milon("leaked-process", &[]);
-    assert_eq!(output.status.code(), Some(2));
+    // No pipes: on Windows the leaked process inherits them, and reading them to the end
+    // would measure how long that process lives instead of milon.
+    let status = command("leaked-process")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
     assert!(started.elapsed() < Duration::from_secs(15));
 }
 
 #[cfg(unix)]
 #[test]
 fn ctrl_c_ends_a_stuck_teardown() {
-    use std::{
-        io::{BufRead, BufReader},
-        process::Stdio,
-    };
+    use std::io::{BufRead, BufReader};
 
     let mut child = command("stuck-teardown")
         .stdout(Stdio::piped())
