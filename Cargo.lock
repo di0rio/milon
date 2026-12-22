@@ -741,7 +741,7 @@ dependencies = [
 
 [[package]]
 name = "milon"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "milon-core"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "milon-protocol",
  "nix 0.31.4",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "milon-protocol"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -773,7 +773,7 @@ dependencies = [
 
 [[package]]
 name = "milon-tui"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "milon-core",
  "milon-protocol",

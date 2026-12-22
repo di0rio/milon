@@ -9,12 +9,13 @@ A test runner interface for JavaScript and TypeScript that lives in your editor'
 
 milon uses the Vitest already installed in your project, so your config, plugins and mocks keep working. It needs Vitest 3 or newer and Node.js.
 
-> **Early work.** It is not on npm yet. Coverage is not supported yet: milon turns it off and says so.
+> **Early work.** Coverage is not supported yet: milon turns it off and says so.
 
 ## Use it
 
 ```sh
-cargo install --path crates/cli   # from this repository, needs Rust
+npx milon             # try it, nothing to install
+npm install -g milon  # or keep it
 
 milon                 # opens, and runs the affected tests when you save
 milon button          # only files whose path contains "button"

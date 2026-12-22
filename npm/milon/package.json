@@ -1,0 +1,11 @@
+{
+  "name": "milon",
+  "version": "0.0.0",
+  "description": "A test runner interface for JavaScript and TypeScript that lives in your editor's terminal",
+  "keywords": ["test", "testing", "test-runner", "vitest", "tui", "terminal", "cli"],
+  "license": "MIT",
+  "type": "commonjs",
+  "bin": { "milon": "bin/milon.js" },
+  "files": ["bin"],
+  "engines": { "node": ">=20" }
+}
