@@ -1,0 +1,7 @@
+{
+  "name": "milon-logo",
+  "private": true,
+  "type": "module",
+  "scripts": { "render": "python3 build.py && node render.js" },
+  "devDependencies": { "@resvg/resvg-js": "^2.6.2" }
+}
