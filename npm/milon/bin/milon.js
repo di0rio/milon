@@ -1,17 +1,13 @@
 #!/usr/bin/env node
-// npm installs only the binary package that fits this machine. This file finds and runs it.
+// The package holds one binary per system. This file finds and runs the right one.
 const { spawn } = require('node:child_process')
+const { existsSync } = require('node:fs')
+const { join } = require('node:path')
 
 const target = `${process.platform}-${process.arch}`
-const binary = process.platform === 'win32' ? 'milon.exe' : 'milon'
-
-let path
-try {
-  path = require.resolve(`milon-${target}/${binary}`)
-} catch {
-  console.error(
-    `error: milon has no binary for ${target}. If this system is supported, reinstall without --no-optional or --omit=optional.`,
-  )
+const path = join(__dirname, '..', 'binaries', target, process.platform === 'win32' ? 'milon.exe' : 'milon')
+if (!existsSync(path)) {
+  console.error(`error: milon does not support ${target} yet`)
   process.exit(2)
 }
 

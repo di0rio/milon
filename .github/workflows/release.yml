@@ -1,5 +1,5 @@
-# Builds the npm packages for every system. Publishing stays a manual step.
-name: Release packages
+# Builds the npm package with the binary of every system. Publishing stays a manual step.
+name: Release package
 
 on:
   push:
@@ -50,7 +50,8 @@ jobs:
         with:
           path: binaries
       - run: node npm/pack.mjs binaries
+      - run: node npm/dist/milon/bin/milon.js --version
       - uses: actions/upload-artifact@v7
         with:
-          name: npm-packages
+          name: npm-package
           path: npm/dist

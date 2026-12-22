@@ -2,10 +2,29 @@
   "name": "milon",
   "version": "0.0.0",
   "description": "A test runner interface for JavaScript and TypeScript that lives in your editor's terminal",
-  "keywords": ["test", "testing", "test-runner", "vitest", "tui", "terminal", "cli"],
+  "keywords": [
+    "test",
+    "testing",
+    "test-runner",
+    "vitest",
+    "tui",
+    "terminal",
+    "cli"
+  ],
   "license": "MIT",
   "type": "commonjs",
-  "bin": { "milon": "bin/milon.js" },
-  "files": ["bin"],
-  "engines": { "node": ">=20" }
+  "bin": {
+    "milon": "bin/milon.js"
+  },
+  "files": [
+    "bin",
+    "binaries"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/di0rio/milon.git"
+  }
 }
