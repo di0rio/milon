@@ -2,8 +2,7 @@
 //! Install it first: `npm ci --prefix fixtures`.
 
 use std::{
-    io::{BufRead, BufReader},
-    process::{Command, Output, Stdio},
+    process::{Command, Output},
     time::{Duration, Instant},
 };
 
@@ -94,6 +93,11 @@ fn dead_engine_does_not_hang_milon() {
 #[cfg(unix)]
 #[test]
 fn ctrl_c_ends_a_stuck_teardown() {
+    use std::{
+        io::{BufRead, BufReader},
+        process::Stdio,
+    };
+
     let mut child = command("stuck-teardown")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
