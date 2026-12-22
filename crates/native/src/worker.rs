@@ -46,15 +46,30 @@ pub enum Order<'a> {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     Ready,
-    Event { event: Event },
-    Unhandled { error: UnhandledError },
-    Load { id: String, importer: Option<String>, question: u64 },
-    Done { memory: u64 },
+    Event {
+        event: Event,
+    },
+    Unhandled {
+        error: UnhandledError,
+    },
+    Load {
+        id: String,
+        importer: Option<String>,
+        question: u64,
+    },
+    Done {
+        memory: u64,
+    },
     Saved,
     /// The worker itself failed, not a test.
-    Broken { message: String },
+    Broken {
+        message: String,
+    },
     #[serde(skip)]
-    Output { stream: Stream, text: String },
+    Output {
+        stream: Stream,
+        text: String,
+    },
     #[serde(skip)]
     Exited,
 }
@@ -118,7 +133,10 @@ impl Worker {
         tokio::spawn(read(id, stderr, Stream::Stderr, replies.clone()));
         Ok(Self {
             #[cfg(unix)]
-            group: child.id().and_then(|id| i32::try_from(id).ok()).map(nix::unistd::Pid::from_raw),
+            group: child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .map(nix::unistd::Pid::from_raw),
             id,
             kind,
             ready: false,
@@ -137,10 +155,16 @@ impl Worker {
     }
 
     /// Picks what the worker does not have yet, and notes that it will.
-    pub fn missing<'a>(&mut self, modules: impl Iterator<Item = &'a Arc<Module>>) -> Vec<&'a Module> {
+    pub fn missing<'a>(
+        &mut self,
+        modules: impl Iterator<Item = &'a Arc<Module>>,
+    ) -> Vec<&'a Module> {
         modules
             .filter(|module| {
-                let known = self.sent.get(&module.id).is_some_and(|old| Arc::ptr_eq(old, module));
+                let known = self
+                    .sent
+                    .get(&module.id)
+                    .is_some_and(|old| Arc::ptr_eq(old, module));
                 if !known {
                     self.sent.insert(module.id.clone(), Arc::clone(module));
                 }
@@ -180,8 +204,13 @@ async fn read(
         }
         let reply = match line.strip_prefix('\u{1e}') {
             Some(message) if stream == Stream::Stdout => serde_json::from_str(message)
-                .unwrap_or_else(|error| Reply::Broken { message: format!("unreadable message: {error}") }),
-            _ => Reply::Output { stream, text: line.to_owned() },
+                .unwrap_or_else(|error| Reply::Broken {
+                    message: format!("unreadable message: {error}"),
+                }),
+            _ => Reply::Output {
+                stream,
+                text: line.to_owned(),
+            },
         };
         if replies.send((worker, reply)).is_err() {
             return;

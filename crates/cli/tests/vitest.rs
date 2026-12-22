@@ -2,9 +2,12 @@
 //! Install it first: `npm ci --prefix fixtures`.
 
 use std::{
+    collections::BTreeSet,
     process::{Command, Output, Stdio},
     time::{Duration, Instant},
 };
+
+use serde_json::Value;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/");
 
@@ -18,6 +21,9 @@ fn milon(fixture: &str, args: &[&str]) -> Output {
     command(fixture).args(args).output().unwrap()
 }
 
+/// Both engines must give the same answer.
+const ENGINES: [&str; 2] = ["--engine=vitest", "--engine=native"];
+
 fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).unwrap()
 }
@@ -28,40 +34,129 @@ fn stdout(output: &Output) -> String {
 
 #[test]
 fn reports_every_kind_of_result() {
-    let output = milon("basic", &[]);
-    let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(text.contains("Files  2 failed, 1 passed"), "{text}");
-    assert!(
-        text.contains("Tests  1 failed, 2 passed, 1 skipped, 1 flaky"),
-        "{text}"
-    );
-    assert!(text.contains("at src/fail.test.ts:5:"), "{text}");
-    assert!(
-        text.contains("Cannot find module './does-not-exist'"),
-        "{text}"
-    );
+    for engine in ENGINES {
+        let output = milon("basic", &[engine]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{engine} {text}");
+        assert!(
+            text.contains("Files  2 failed, 1 passed"),
+            "{engine} {text}"
+        );
+        assert!(
+            text.contains("Tests  1 failed, 2 passed, 1 skipped, 1 flaky"),
+            "{engine} {text}"
+        );
+        assert!(text.contains("at src/fail.test.ts:5:"), "{engine} {text}");
+        assert!(
+            text.contains("Cannot find module './does-not-exist'"),
+            "{engine} {text}"
+        );
+    }
 }
 
 #[test]
 fn filters_by_file_and_test_name() {
-    let output = milon("basic", &["pass", "-t", "adds two"]);
-    let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(0), "{text}");
-    assert!(text.contains("Tests  1 passed, 2 skipped"), "{text}");
+    for engine in ENGINES {
+        let output = milon("basic", &[engine, "pass", "-t", "adds two"]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+        assert!(
+            text.contains("Tests  1 passed, 2 skipped"),
+            "{engine} {text}"
+        );
+    }
 }
 
 #[test]
 fn no_matching_file_is_an_error() {
-    let output = milon("basic", &["no-such-file"]);
-    assert_eq!(output.status.code(), Some(2));
+    for engine in ENGINES {
+        let output = milon("basic", &[engine, "no-such-file"]);
+        assert_eq!(output.status.code(), Some(2), "{engine}");
+    }
 }
 
 #[test]
 fn unhandled_error_fails_a_run_whose_tests_passed() {
-    let output = milon("unhandled-error", &[]);
+    for engine in ENGINES {
+        let output = milon("unhandled-error", &[engine]);
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+        assert!(stdout(&output).contains("thrown too late"), "{engine}");
+    }
+}
+
+/// `fixtures/parity` is full of traps: mocks, snapshots, state left behind by another file,
+/// errors of every kind.
+#[test]
+fn native_engine_agrees_with_vitest() {
+    let results = |engine| {
+        let output = milon("parity", &[engine, "--json"]);
+        let mut results = BTreeSet::new();
+        for line in stdout(&output).lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            match event["type"].as_str().unwrap() {
+                "test_finished" => {
+                    let test = &event["test"];
+                    let messages: Vec<_> = test["errors"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|error| {
+                            (
+                                &error["message"],
+                                &error["diff"],
+                                &error["stack"][0]["line"],
+                            )
+                        })
+                        .collect();
+                    results.insert(format!(
+                        "{} {} {} {} {messages:?}",
+                        event["file"]["path"], test["path"], test["status"], test["flaky"]
+                    ));
+                }
+                "file_finished" => {
+                    results.insert(format!("{} {}", event["file"]["path"], event["status"]));
+                }
+                "run_finished" => {
+                    let errors = event["errors"].as_array().unwrap().iter();
+                    results.extend(
+                        errors.map(|it| format!("{} {}", it["path"], it["error"]["message"])),
+                    );
+                }
+                "warning" => panic!("{engine}: {event}"),
+                _ => {}
+            }
+        }
+        (output.status.code(), results)
+    };
+    let (vitest, native) = (results(ENGINES[0]), results(ENGINES[1]));
+    assert!(vitest.1.len() > 80, "{vitest:?}");
+    let only = |a: &BTreeSet<String>, b: &BTreeSet<String>| {
+        a.difference(b).cloned().collect::<Vec<_>>().join("\n")
+    };
+    assert_eq!(only(&vitest.1, &native.1), "", "only in Vitest");
+    assert_eq!(only(&native.1, &vitest.1), "", "only in the native engine");
+    assert_eq!(vitest.0, native.0);
+}
+
+#[test]
+fn native_engine_steps_aside_when_it_lacks_something() {
+    let output = milon("failing-teardown", &["--engine=native"]);
     assert_eq!(output.status.code(), Some(1));
-    assert!(stdout(&output).contains("thrown too late"));
+    assert!(stderr(&output).contains("because of globalSetup"));
+    assert!(stderr(&output).contains("teardown failed"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_test_that_kills_its_process_fails_alone() {
+    let output = milon("dying-worker", &["--engine=native"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Files  1 failed, 1 passed"), "{text}");
+    assert!(
+        text.contains("process ended while this file was running"),
+        "{text}"
+    );
 }
 
 #[test]

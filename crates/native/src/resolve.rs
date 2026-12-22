@@ -17,14 +17,62 @@ use crate::{
 };
 
 pub const NODE_BUILTINS: [&str; 56] = [
-    "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster", "console",
-    "constants", "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises", "domain",
-    "events", "fs", "fs/promises", "http", "http2", "https", "inspector", "inspector/promises",
-    "module", "net", "os", "path", "path/posix", "path/win32", "perf_hooks", "process",
-    "punycode", "querystring", "readline", "readline/promises", "repl", "stream",
-    "stream/consumers", "stream/promises", "stream/web", "string_decoder", "sys", "timers",
-    "timers/promises", "tls", "trace_events", "tty", "url", "util", "util/types", "v8", "vm",
-    "wasi", "worker_threads", "zlib", "test", "sqlite",
+    "assert",
+    "assert/strict",
+    "async_hooks",
+    "buffer",
+    "child_process",
+    "cluster",
+    "console",
+    "constants",
+    "crypto",
+    "dgram",
+    "diagnostics_channel",
+    "dns",
+    "dns/promises",
+    "domain",
+    "events",
+    "fs",
+    "fs/promises",
+    "http",
+    "http2",
+    "https",
+    "inspector",
+    "inspector/promises",
+    "module",
+    "net",
+    "os",
+    "path",
+    "path/posix",
+    "path/win32",
+    "perf_hooks",
+    "process",
+    "punycode",
+    "querystring",
+    "readline",
+    "readline/promises",
+    "repl",
+    "stream",
+    "stream/consumers",
+    "stream/promises",
+    "stream/web",
+    "string_decoder",
+    "sys",
+    "timers",
+    "timers/promises",
+    "tls",
+    "trace_events",
+    "tty",
+    "url",
+    "util",
+    "util/types",
+    "v8",
+    "vm",
+    "wasi",
+    "worker_threads",
+    "zlib",
+    "test",
+    "sqlite",
 ];
 
 pub fn is_builtin(specifier: &str) -> bool {
@@ -96,13 +144,21 @@ impl SourceResolver {
     pub fn new(project: &Project, options: &config::ResolveOptions) -> Result<Self, String> {
         let tsconfig = project.root.join("tsconfig.json");
         let alias = |from: &str, to: &[&str]| {
-            (from.to_owned(), to.iter().map(|&it| it.to_owned()).collect())
+            (
+                from.to_owned(),
+                to.iter().map(|&it| it.to_owned()).collect(),
+            )
         };
         let resolver = Resolver::new(ResolveOptions {
             condition_names: conditions(options),
             extensions: options.extensions.clone(),
             // Vite falls back to `main` after the configured fields.
-            main_fields: options.main_fields.iter().cloned().chain(["main".into()]).collect(),
+            main_fields: options
+                .main_fields
+                .iter()
+                .cloned()
+                .chain(["main".into()])
+                .collect(),
             symlinks: !options.preserve_symlinks,
             extension_alias: vec![
                 alias(".js", &[".js", ".ts", ".tsx"]),
@@ -110,7 +166,7 @@ impl SourceResolver {
                 alias(".mjs", &[".mjs", ".mts"]),
                 alias(".cjs", &[".cjs", ".cts"]),
             ],
-            tsconfig: (project.tsconfig_paths && tsconfig.is_file()).then(|| {
+            tsconfig: (project.tsconfig_paths && tsconfig.is_file()).then_some({
                 TsconfigDiscovery::Manual(TsconfigOptions {
                     config_file: tsconfig,
                     references: TsconfigReferences::Auto,
@@ -130,7 +186,11 @@ impl SourceResolver {
                 .map(|it| Ok((Find::new(&it.find)?, braces(&it.find, &it.replacement))))
                 .collect::<Result<_, String>>()?,
             dedupe: options.dedupe.clone(),
-            inline: project.inline.iter().map(Find::new).collect::<Result<_, _>>()?,
+            inline: project
+                .inline
+                .iter()
+                .map(Find::new)
+                .collect::<Result<_, _>>()?,
             inline_all: project.inline_all,
             root: slashes(&project.root),
         })
@@ -153,9 +213,17 @@ impl SourceResolver {
         let directory = importer.parent().unwrap_or(importer);
         let from_root = path
             .starts_with('/')
-            .then(|| self.resolver.resolve(directory, &format!("{}{path}", self.root)).ok())
+            .then(|| {
+                self.resolver
+                    .resolve(directory, &format!("{}{path}", self.root))
+                    .ok()
+            })
             .flatten();
-        let directory = if self.is_deduped(path) { Path::new(&self.root) } else { directory };
+        let directory = if self.is_deduped(path) {
+            Path::new(&self.root)
+        } else {
+            directory
+        };
         let found = from_root.or_else(|| self.resolver.resolve(directory, path).ok());
         let Some(found) = found else {
             return is_builtin(path).then_some(Target::Builtin);
@@ -219,7 +287,10 @@ impl Default for PackageResolver {
             ..ResolveOptions::default()
         };
         let import = Resolver::new(options("import"));
-        Self { require: import.clone_with_options(options("require")), import }
+        Self {
+            require: import.clone_with_options(options("require")),
+            import,
+        }
     }
 }
 
@@ -266,7 +337,10 @@ impl Tsconfigs {
             .map(|folder| folder.join("tsconfig.json"))
             .find(|path| path.is_file())
             .and_then(|path| self.resolver.resolve_tsconfig(path).ok());
-        self.by_folder.lock().unwrap().insert(folder.to_owned(), found.clone());
+        self.by_folder
+            .lock()
+            .unwrap()
+            .insert(folder.to_owned(), found.clone());
         found
     }
 }

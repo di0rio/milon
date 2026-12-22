@@ -189,7 +189,12 @@ mod tests {
     #[test]
     fn default_vitest_pattern() {
         let glob = "**/*.{test,spec}.?(c|m)[jt]s?(x)";
-        for path in ["a.test.ts", "src/a.spec.tsx", "src/x/a.test.mjs", "a.test.cts"] {
+        for path in [
+            "a.test.ts",
+            "src/a.spec.tsx",
+            "src/x/a.test.mjs",
+            "a.test.cts",
+        ] {
             assert!(matches(glob, path), "{path}");
         }
         for path in ["a.ts", "a.test.json", "atest.ts", "a.test.ts.snap"] {

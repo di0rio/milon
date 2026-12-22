@@ -53,16 +53,35 @@ pub fn cache_folder(root: &Path) -> PathBuf {
 /// Everything that can change what the config says.
 fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
     const NAMES: [&str; 9] = [
-        "vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs",
-        "vite.config.ts", "vite.config.mts", "vite.config.js", "vite.config.mjs", "package.json",
+        "vitest.config.ts",
+        "vitest.config.mts",
+        "vitest.config.js",
+        "vitest.config.mjs",
+        "vite.config.ts",
+        "vite.config.mts",
+        "vite.config.js",
+        "vite.config.mjs",
+        "package.json",
     ];
-    const LOCKS: [&str; 6] =
-        ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "tsconfig.json"];
+    const LOCKS: [&str; 6] = [
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        "tsconfig.json",
+    ];
     let mut parts = BTreeMap::new();
     let mut add = |path: PathBuf| {
         if let Ok(data) = fs::metadata(&path) {
-            let time = data.modified().ok().and_then(|it| it.duration_since(std::time::UNIX_EPOCH).ok());
-            parts.insert(path.to_string_lossy().into_owned(), format!("{} {:?}", data.len(), time));
+            let time = data
+                .modified()
+                .ok()
+                .and_then(|it| it.duration_since(std::time::UNIX_EPOCH).ok());
+            parts.insert(
+                path.to_string_lossy().into_owned(),
+                format!("{} {:?}", data.len(), time),
+            );
         }
     };
     NAMES.iter().for_each(|name| add(root.join(name)));
@@ -80,8 +99,19 @@ fn fingerprint(root: &Path, files: &[PathBuf]) -> String {
 
     // The config reads some variables by name. Comparing all of them would never match.
     let used = Regex::new(r#"env(?:\.|\[['"])([A-Za-z_][A-Za-z0-9_]*)"#).unwrap();
-    let mut names = vec!["CI".to_owned(), "NODE_ENV".into(), "GITHUB_ACTIONS".into(), "NODE_OPTIONS".into(), "NO_COLOR".into(), "FORCE_COLOR".into()];
-    names.extend(std::env::vars().map(|(name, _)| name).filter(|name| name.starts_with("VITE")));
+    let mut names = vec![
+        "CI".to_owned(),
+        "NODE_ENV".into(),
+        "GITHUB_ACTIONS".into(),
+        "NODE_OPTIONS".into(),
+        "NO_COLOR".into(),
+        "FORCE_COLOR".into(),
+    ];
+    names.extend(
+        std::env::vars()
+            .map(|(name, _)| name)
+            .filter(|name| name.starts_with("VITE")),
+    );
     for file in files {
         if let Ok(text) = fs::read_to_string(file) {
             names.extend(used.captures_iter(&text).map(|found| found[1].to_owned()));
@@ -127,9 +157,17 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, String> {
         Ok(Answer::Unsupported { unsupported }) => Err(unsupported),
         Ok(Answer::Config(config)) => {
             let files = config.files.clone();
-            let cached = Cached { fingerprint: fingerprint(root, &files), files, config: *config };
-            let saved = fs::create_dir_all(cache)
-                .and_then(|()| write(&path, &serde_json::to_vec(&cached).expect("config is valid JSON")));
+            let cached = Cached {
+                fingerprint: fingerprint(root, &files),
+                files,
+                config: *config,
+            };
+            let saved = fs::create_dir_all(cache).and_then(|()| {
+                write(
+                    &path,
+                    &serde_json::to_vec(&cached).expect("config is valid JSON"),
+                )
+            });
             // A read-only home only costs time.
             drop(saved);
             Ok(cached.config)

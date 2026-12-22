@@ -25,18 +25,21 @@ impl Watcher {
     pub fn follow(&mut self, root: &Path, matcher: &Arc<Matcher>) {
         if self.inner.is_none() {
             let (sender, changes) = mpsc::unbounded_channel();
-            let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-                let Ok(event) = event else { return };
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
-                }
-                for path in event.paths {
-                    let _ = sender.send(path);
-                }
-            });
+            let watcher =
+                notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                    let Ok(event) = event else { return };
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        return;
+                    }
+                    for path in event.paths {
+                        let _ = sender.send(path);
+                    }
+                });
             self.inner = watcher.ok().map(|watcher| (watcher, changes));
         }
-        let Some((watcher, _)) = &mut self.inner else { return };
+        let Some((watcher, _)) = &mut self.inner else {
+            return;
+        };
         for folder in matcher.folders(root) {
             if self.folders.insert(folder.clone()) {
                 let _ = watcher.watch(&folder, RecursiveMode::NonRecursive);

@@ -48,10 +48,45 @@ pub struct Graph {
 }
 
 const ASSETS: [&str; 39] = [
-    "apng", "bmp", "png", "jpg", "jpeg", "jfif", "pjpeg", "pjp", "gif", "ico", "webp",
-    "avif", "cur", "jxl", "mp4", "webm", "ogg", "mp3", "wav", "flac", "aac", "opus", "mov", "m4a",
-    "vtt", "woff", "woff2", "eot", "ttf", "otf", "webmanifest", "pdf", "txt", "glb", "gltf",
-    "hdr", "obj", "heic", "heif",
+    "apng",
+    "bmp",
+    "png",
+    "jpg",
+    "jpeg",
+    "jfif",
+    "pjpeg",
+    "pjp",
+    "gif",
+    "ico",
+    "webp",
+    "avif",
+    "cur",
+    "jxl",
+    "mp4",
+    "webm",
+    "ogg",
+    "mp3",
+    "wav",
+    "flac",
+    "aac",
+    "opus",
+    "mov",
+    "m4a",
+    "vtt",
+    "woff",
+    "woff2",
+    "eot",
+    "ttf",
+    "otf",
+    "webmanifest",
+    "pdf",
+    "txt",
+    "glb",
+    "gltf",
+    "hdr",
+    "obj",
+    "heic",
+    "heif",
 ];
 
 impl Graph {
@@ -73,9 +108,15 @@ impl Graph {
     /// engine cannot do.
     pub fn load(&mut self, entries: impl IntoIterator<Item = String>) -> Result<(), String> {
         let mut seen: FxHashSet<String> = FxHashSet::default();
-        let mut level: Vec<String> = entries.into_iter().filter(|id| seen.insert(id.clone())).collect();
+        let mut level: Vec<String> = entries
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .collect();
         while !level.is_empty() {
-            let missing: Vec<_> = level.iter().filter(|id| !self.modules.contains_key(*id)).collect();
+            let missing: Vec<_> = level
+                .iter()
+                .filter(|id| !self.modules.contains_key(*id))
+                .collect();
             let loaded = missing
                 .into_par_iter()
                 .map(|id| self.compile(id).map(Arc::new))
@@ -154,24 +195,35 @@ impl Graph {
     fn compile(&self, id: &str) -> Result<Module, String> {
         let (file, query) = id.split_once('?').unwrap_or((id, ""));
         let path = Path::new(file);
-        let extension = path.extension().and_then(|it| it.to_str()).unwrap_or("").to_ascii_lowercase();
-        let value = |code: String| Module { id: id.to_owned(), code: default_export(&code), ..Module::default() };
+        let extension = path
+            .extension()
+            .and_then(|it| it.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let value = |code: String| Module {
+            id: id.to_owned(),
+            code: default_export(&code),
+            ..Module::default()
+        };
         let read = || {
-            std::fs::read_to_string(path).map_err(|error| Module {
-                id: id.to_owned(),
-                error: Some(format!("Cannot read {file}: {error}")),
-                incomplete: true,
-                ..Module::default()
+            std::fs::read_to_string(path).map_err(|error| {
+                Box::new(Module {
+                    id: id.to_owned(),
+                    error: Some(format!("Cannot read {file}: {error}")),
+                    incomplete: true,
+                    ..Module::default()
+                })
             })
         };
         let text = match query {
             "raw" => match read() {
                 Ok(text) => return Ok(value(quote(&text))),
-                Err(failed) => return Ok(failed),
+                Err(failed) => return Ok(*failed),
             },
             "url" if extension != "svg" => return Ok(value(quote(&self.url(file)))),
             "" | "url" => match extension.as_str() {
-                "css" | "scss" | "sass" | "less" | "styl" | "stylus" | "pcss" | "postcss" | "sss" => {
+                "css" | "scss" | "sass" | "less" | "styl" | "stylus" | "pcss" | "postcss"
+                | "sss" => {
                     if self.project.css {
                         return Err("compiled stylesheets (test.css)".into());
                     }
@@ -183,26 +235,35 @@ impl Graph {
                     }));
                 }
                 "svg" => match std::fs::read_to_string(path) {
-                    Ok(text) if text.len() < self.project.assets_inline_limit => return Ok(value(inline_svg(&text))),
+                    Ok(text) if text.len() < self.project.assets_inline_limit => {
+                        return Ok(value(inline_svg(&text)));
+                    }
                     _ => return Ok(value(quote(&self.url(file)))),
                 },
                 kind if ASSETS.contains(&kind) => return Ok(value(quote(&self.url(file)))),
                 "json" => match read() {
                     Ok(text) => {
-                        return Ok(Module { id: id.to_owned(), code: json(&text), ..Module::default() });
+                        return Ok(Module {
+                            id: id.to_owned(),
+                            code: json(&text),
+                            ..Module::default()
+                        });
                     }
-                    Err(failed) => return Ok(failed),
+                    Err(failed) => return Ok(*failed),
                 },
                 "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => match read() {
                     Ok(text) => text,
-                    Err(failed) => return Ok(failed),
+                    Err(failed) => return Ok(*failed),
                 },
                 _ => return Err(format!("importing {file}")),
             },
             _ => return Err(format!("the import suffix ?{query}")),
         };
 
-        let mut module = Module { id: id.to_owned(), ..Module::default() };
+        let mut module = Module {
+            id: id.to_owned(),
+            ..Module::default()
+        };
         let tsconfig = self.tsconfigs.of(path);
         let result = transform::source(
             path,
@@ -221,7 +282,11 @@ impl Graph {
                 module.code = source.code;
                 module.map = source.map;
             }
-            Err(transform::Error::Syntax { message, line, column }) => {
+            Err(transform::Error::Syntax {
+                message,
+                line,
+                column,
+            }) => {
                 module.error = Some(message);
                 module.error_at = Some((line, column));
             }
@@ -234,7 +299,10 @@ impl Graph {
 
     fn link(&self, module: &mut Module, path: &Path, specifier: &str) -> Option<String> {
         // Vitest finds its own packages.
-        if specifier == "vitest" || specifier.starts_with("vitest/") || specifier.starts_with("@vitest/") {
+        if specifier == "vitest"
+            || specifier.starts_with("vitest/")
+            || specifier.starts_with("@vitest/")
+        {
             return None;
         }
         match self.resolver.resolve(path, specifier) {
@@ -270,13 +338,27 @@ fn inline_svg(text: &str) -> String {
     static BETWEEN_TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r">\s+<").unwrap());
     static SPACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s+").unwrap());
     if text.contains("<text") || text.contains("<foreignObject") || NESTED_QUOTES.is_match(text) {
-        return format!("'data:image/svg+xml;base64,' + Buffer.from({}).toString('base64')", quote(text));
+        return format!(
+            "'data:image/svg+xml;base64,' + Buffer.from({}).toString('base64')",
+            quote(text)
+        );
     }
     let text = BETWEEN_TAGS.replace_all(text.trim(), "><");
-    let text = [('"', "'"), ('%', "%25"), ('#', "%23"), ('<', "%3c"), ('>', "%3e")]
-        .iter()
-        .fold(text.into_owned(), |text, (from, to)| text.replace(*from, to));
-    quote(&format!("data:image/svg+xml,{}", SPACE.replace_all(&text, "%20")))
+    let text = [
+        ('"', "'"),
+        ('%', "%25"),
+        ('#', "%23"),
+        ('<', "%3c"),
+        ('>', "%3e"),
+    ]
+    .iter()
+    .fold(text.into_owned(), |text, (from, to)| {
+        text.replace(*from, to)
+    });
+    quote(&format!(
+        "data:image/svg+xml,{}",
+        SPACE.replace_all(&text, "%20")
+    ))
 }
 
 fn quote(text: &str) -> String {
@@ -310,7 +392,10 @@ pub fn packages(entries: &[String]) -> Vec<PackageModule> {
     let mut level = entries.to_vec();
     let mut all = Vec::new();
     while !level.is_empty() {
-        let loaded: Vec<_> = level.par_iter().filter_map(|id| package(&resolver, id)).collect();
+        let loaded: Vec<_> = level
+            .par_iter()
+            .filter_map(|id| package(&resolver, id))
+            .collect();
         level = loaded
             .iter()
             .flat_map(|module| module.requests.iter().map(|(_, _, to)| to))
@@ -356,5 +441,9 @@ fn package(resolver: &PackageResolver, id: &str) -> Option<PackageModule> {
             })
             .collect(),
     };
-    Some(PackageModule { id: id.to_owned(), code, requests })
+    Some(PackageModule {
+        id: id.to_owned(),
+        code,
+        requests,
+    })
 }

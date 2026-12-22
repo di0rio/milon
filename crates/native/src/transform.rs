@@ -52,7 +52,11 @@ pub enum Package {
 #[derive(Debug, PartialEq)]
 pub enum Error {
     /// The user's mistake, shown as the error of the file.
-    Syntax { message: String, line: u32, column: u32 },
+    Syntax {
+        message: String,
+        line: u32,
+        column: u32,
+    },
     /// Valid code that this engine cannot run yet.
     Unsupported(String),
 }
@@ -75,7 +79,11 @@ pub fn source(
         .unwrap_or_default()
         .with_module(true);
     // Vite reads JSX in .js files only with a plugin, but React projects expect it to work.
-    let kind = if kind.is_javascript() { kind.with_jsx(true) } else { kind };
+    let kind = if kind.is_javascript() {
+        kind.with_jsx(true)
+    } else {
+        kind
+    };
     let parsed = Parser::new(&allocator, text, kind).parse();
     let mut program = parsed.program;
     if let Some(error) = parsed.diagnostics.into_iter().next() {
@@ -104,9 +112,16 @@ pub fn source(
     let ast = AstBuilder::from_program(&allocator, &program);
     let mut mocks = Mocks::default();
     mocks.visit_program(&program);
-    Specifiers { ast: &ast, resolve: &mut resolve }.visit_program(&mut program);
+    Specifiers {
+        ast: &ast,
+        resolve: &mut resolve,
+    }
+    .visit_program(&mut program);
 
-    let scoping = SemanticBuilder::new().build(&program).semantic.into_scoping();
+    let scoping = SemanticBuilder::new()
+        .build(&program)
+        .semantic
+        .into_scoping();
     ModuleRunnerTransform::new().transform(&allocator, &mut program, scoping);
     if text.contains(".mock(") || text.contains(".unmock(") || text.contains(".hoisted(") {
         hoist_mocks(&mut program, &allocator, &ast)?;
@@ -120,13 +135,19 @@ pub fn source(
         .build(&program);
     Ok(Source {
         code: output.code,
-        map: output.map.map(|map| map.to_json_string()).unwrap_or_default(),
+        map: output
+            .map
+            .map(|map| map.to_json_string())
+            .unwrap_or_default(),
         mocks: mocks.0,
     })
 }
 
 fn syntax(error: &OxcDiagnostic, text: &str) -> Error {
-    let offset = error.labels.first().map_or(0, |label| label.offset() as usize);
+    let offset = error
+        .labels
+        .first()
+        .map_or(0, |label| label.offset() as usize);
     let before = text.get(..offset).unwrap_or("");
     let line_start = before.rfind('\n').map_or(0, |at| at + 1);
     Error::Syntax {
@@ -158,7 +179,11 @@ fn options(jsx: &JsxSettings, typescript: Option<&CompilerOptions>) -> Transform
         options.decorator.emit_decorator_metadata = ts.emit_decorator_metadata == Some(true);
         let modern_target = ts.target.as_deref().is_none_or(|target| {
             let target = target.to_ascii_lowercase();
-            target == "esnext" || target.trim_start_matches("es").parse::<u32>().is_ok_and(|year| year >= 2022)
+            target == "esnext"
+                || target
+                    .trim_start_matches("es")
+                    .parse::<u32>()
+                    .is_ok_and(|year| year >= 2022)
         });
         if !ts.use_define_for_class_fields.unwrap_or(modern_target) {
             options.assumptions.set_public_class_fields = true;
@@ -202,7 +227,14 @@ impl<'a> Visit<'a> for Unsupported {
     }
 }
 
-const MOCK_CALLS: [&str; 6] = ["mock", "unmock", "doMock", "doUnmock", "importActual", "importMock"];
+const MOCK_CALLS: [&str; 6] = [
+    "mock",
+    "unmock",
+    "doMock",
+    "doUnmock",
+    "importActual",
+    "importMock",
+];
 
 #[derive(Default)]
 struct Mocks(Vec<String>);
@@ -256,7 +288,10 @@ impl<'a, F: FnMut(&str) -> Option<String>> VisitMut<'a> for Specifiers<'_, 'a, F
 }
 
 /// The call in `vi.mock()`, `await vi.hoisted()` and the like, when `expression` is one.
-fn vi_call<'b, 'a>(expression: &'b Expression<'a>, names: &[&str]) -> Option<&'b CallExpression<'a>> {
+fn vi_call<'b, 'a>(
+    expression: &'b Expression<'a>,
+    names: &[&str],
+) -> Option<&'b CallExpression<'a>> {
     let call = match expression {
         Expression::AwaitExpression(wait) => return vi_call(&wait.argument, names),
         Expression::CallExpression(call) => call,
@@ -270,7 +305,8 @@ fn vi_call<'b, 'a>(expression: &'b Expression<'a>, names: &[&str]) -> Option<&'b
         Expression::StaticMemberExpression(object) => object.property.name.as_str(),
         _ => return None,
     };
-    (matches!(object, "vi" | "vitest") && names.contains(&member.property.name.as_str())).then_some(call)
+    (matches!(object, "vi" | "vitest") && names.contains(&member.property.name.as_str()))
+        .then_some(call)
 }
 
 const HOISTED: [&str; 3] = ["mock", "unmock", "hoisted"];
@@ -284,20 +320,29 @@ fn hoist_mocks<'a>(
     let is_import = |statement: &Statement<'a>| match statement {
         Statement::VariableDeclaration(declaration) => {
             let init = declaration.declarations.first()?.init.as_ref()?;
-            let Expression::AwaitExpression(wait) = init else { return None };
-            let Expression::CallExpression(call) = &wait.argument else { return None };
-            let Expression::Identifier(callee) = &call.callee else { return None };
-            let Some(Argument::StringLiteral(source)) = call.arguments.first() else { return None };
+            let Expression::AwaitExpression(wait) = init else {
+                return None;
+            };
+            let Expression::CallExpression(call) = &wait.argument else {
+                return None;
+            };
+            let Expression::Identifier(callee) = &call.callee else {
+                return None;
+            };
+            let Some(Argument::StringLiteral(source)) = call.arguments.first() else {
+                return None;
+            };
             (callee.name == "__vite_ssr_import__").then(|| source.value.as_str() == Some("vitest"))
         }
         _ => None,
     };
     let is_hoisted = |statement: &Statement<'a>| match statement {
         Statement::ExpressionStatement(it) => vi_call(&it.expression, &HOISTED).is_some(),
-        Statement::VariableDeclaration(it) => it
-            .declarations
-            .iter()
-            .any(|it| it.init.as_ref().is_some_and(|init| vi_call(init, &["hoisted"]).is_some())),
+        Statement::VariableDeclaration(it) => it.declarations.iter().any(|it| {
+            it.init
+                .as_ref()
+                .is_some_and(|init| vi_call(init, &["hoisted"]).is_some())
+        }),
         _ => false,
     };
 
@@ -308,7 +353,12 @@ fn hoist_mocks<'a>(
     let mut rest = ArenaVec::new_in(&allocator);
     for mut statement in program.body.take_in(&allocator) {
         if let Some(from_vitest) = is_import(&statement) {
-            if from_vitest { &mut vitest } else { &mut imports }.push(statement);
+            if from_vitest {
+                &mut vitest
+            } else {
+                &mut imports
+            }
+            .push(statement);
         } else if is_hoisted(&statement) {
             if let Statement::ExpressionStatement(it) = &mut statement {
                 MockPath(ast).visit_expression(&mut it.expression);
@@ -325,7 +375,10 @@ fn hoist_mocks<'a>(
     }
 
     // Vitest also moves calls from inside functions, which almost nobody writes.
-    let mut nested = NestedMock { depth: 0, found: false };
+    let mut nested = NestedMock {
+        depth: 0,
+        found: false,
+    };
     nested.visit_program(program);
     if nested.found {
         return Err(Error::Unsupported("vi.mock() inside a function".into()));
@@ -400,7 +453,12 @@ pub fn package(
         return Package::Native;
     }
 
-    let mut loads = Loads { requests, imports: Vec::new(), waits: false, depth: 0 };
+    let mut loads = Loads {
+        requests,
+        imports: Vec::new(),
+        waits: false,
+        depth: 0,
+    };
     loads.visit_program(&program);
     if !is_module {
         let mut code = String::with_capacity(text.len() + 64);
@@ -417,13 +475,19 @@ pub fn package(
         return Package::Native;
     }
 
-    let scoping = SemanticBuilder::new().build(&program).semantic.into_scoping();
+    let scoping = SemanticBuilder::new()
+        .build(&program)
+        .semantic
+        .into_scoping();
     ModuleRunnerTransform::new().transform(&allocator, &mut program, scoping);
     // Nothing else waits at the top level, so without these the module runs in one go, as
     // `require()` of an ES module needs.
     for statement in &mut program.body {
         if let Statement::VariableDeclaration(declaration) = statement
-            && let Some(Some(init)) = declaration.declarations.first_mut().map(|it| it.init.as_mut())
+            && let Some(Some(init)) = declaration
+                .declarations
+                .first_mut()
+                .map(|it| it.init.as_mut())
             && let Expression::AwaitExpression(wait) = init
         {
             *init = wait.argument.take_in(&&allocator);

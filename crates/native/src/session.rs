@@ -104,8 +104,15 @@ fn environment_of(text: &str, project: &Project) -> (String, Option<serde_json::
         .captures(text)
         .map_or_else(|| project.environment.clone(), |found| found[1].to_owned());
     let options = OPTIONS.captures(text).and_then(|found| {
-        let options = serde_json::from_str::<serde_json::Value>(found[1].trim().trim_end_matches("*/").trim()).ok()?;
-        let key = if name == "happy-dom" { "happyDOM" } else { &name };
+        let options = serde_json::from_str::<serde_json::Value>(
+            found[1].trim().trim_end_matches("*/").trim(),
+        )
+        .ok()?;
+        let key = if name == "happy-dom" {
+            "happyDOM"
+        } else {
+            &name
+        };
         Some(serde_json::json!({ key: options }))
     });
     (name, options)
@@ -144,7 +151,10 @@ impl Session {
             replies,
             outputs,
             run: None,
-            selection: Selection { filters: vec![], pattern: None },
+            selection: Selection {
+                filters: vec![],
+                pattern: None,
+            },
             known: BTreeMap::new(),
             failed: BTreeSet::new(),
             durations,
@@ -215,7 +225,12 @@ impl Session {
             for path in paths {
                 let shown = relative(&self.root, &path);
                 let filters = &self.selection.filters;
-                if files.is_empty() && !filters.is_empty() && !filters.iter().any(|filter| shown.contains(filter.trim_start_matches("./"))) {
+                if files.is_empty()
+                    && !filters.is_empty()
+                    && !filters
+                        .iter()
+                        .any(|filter| shown.contains(filter.trim_start_matches("./")))
+                {
                     continue;
                 }
                 plan.push(Self::planned(index, project, &path, shown)?);
@@ -224,14 +239,22 @@ impl Session {
         Ok(plan)
     }
 
-    fn planned(index: usize, project: &Project, path: &Path, shown: String) -> Result<Planned, String> {
+    fn planned(
+        index: usize,
+        project: &Project,
+        path: &Path,
+        shown: String,
+    ) -> Result<Planned, String> {
         let text = fs::read_to_string(path).unwrap_or_default();
         let (environment, options) = environment_of(&text, project);
         if !has_dom(&environment) && environment != "node" {
             return Err(format!("the environment \"{environment}\""));
         }
         Ok(Planned {
-            file: FileId { path: shown, project: project.name.clone() },
+            file: FileId {
+                path: shown,
+                project: project.name.clone(),
+            },
             path: slashes(path),
             kind: (index, environment),
             options,
@@ -239,17 +262,31 @@ impl Session {
     }
 
     fn setup_files(&self, project: usize) -> impl Iterator<Item = String> + '_ {
-        self.config.projects[project].setup_files.iter().map(|path| slashes(path))
+        self.config.projects[project]
+            .setup_files
+            .iter()
+            .map(|path| slashes(path))
     }
 
-    fn start(&mut self, mut plan: Vec<Planned>, complete: bool, update: bool) -> Result<(), String> {
+    fn start(
+        &mut self,
+        mut plan: Vec<Planned>,
+        complete: bool,
+        update: bool,
+    ) -> Result<(), String> {
         if complete {
             self.known.clear();
         }
-        self.known.extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
+        self.known
+            .extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
         // The slowest first, so none is left alone at the end. New files count as slow.
         plan.sort_by(|a, b| {
-            let time = |it: &Planned| self.durations.get(&it.file.path).copied().unwrap_or(f64::MAX);
+            let time = |it: &Planned| {
+                self.durations
+                    .get(&it.file.path)
+                    .copied()
+                    .unwrap_or(f64::MAX)
+            };
             let failed = |it: &Planned| self.failed.contains(&it.file);
             failed(b).cmp(&failed(a)).then(time(b).total_cmp(&time(a)))
         });
@@ -260,7 +297,11 @@ impl Session {
                 self.add_worker(plan[0].kind.clone())?;
             }
         }
-        for (index, dom) in plan.iter().map(|it| (it.kind.0, has_dom(&it.kind.1))).collect::<BTreeSet<_>>() {
+        for (index, dom) in plan
+            .iter()
+            .map(|it| (it.kind.0, has_dom(&it.kind.1)))
+            .collect::<BTreeSet<_>>()
+        {
             let entries: Vec<_> = plan
                 .iter()
                 .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (index, dom))
@@ -377,7 +418,12 @@ impl Session {
                 .iter()
                 .map(|path| slashes(path))
                 .chain([planned.path.clone()]);
-            let modules = worker.missing(graph.reachable(entries).into_iter().filter_map(|id| graph.get(id)));
+            let modules = worker.missing(
+                graph
+                    .reachable(entries)
+                    .into_iter()
+                    .filter_map(|id| graph.get(id)),
+            );
             worker.send(&Order::Run {
                 file: &planned.file,
                 path: &planned.path,
@@ -386,7 +432,10 @@ impl Session {
                 pattern: self.selection.pattern.as_deref(),
                 update: run.update,
             });
-            worker.job = Some(Job { file: planned.file, started: Instant::now() });
+            worker.job = Some(Job {
+                file: planned.file,
+                started: Instant::now(),
+            });
         }
 
         let busy = self.workers.iter().filter(|it| it.job.is_some()).count();
@@ -396,13 +445,24 @@ impl Session {
         }
         // Some file can still wait for a kind of worker that nobody has.
         let limit = self.limit(run.queue.len() + busy);
-        let waiting = run.queue.iter().map(|it| it.kind.clone()).collect::<BTreeSet<_>>();
+        let waiting = run
+            .queue
+            .iter()
+            .map(|it| it.kind.clone())
+            .collect::<BTreeSet<_>>();
         for kind in waiting {
             let wanted = run.queue.iter().filter(|it| it.kind == kind).count();
-            let coming = self.workers.iter().filter(|it| it.kind == kind && !it.ready).count();
+            let coming = self
+                .workers
+                .iter()
+                .filter(|it| it.kind == kind && !it.ready)
+                .count();
             for _ in coming..wanted {
                 if self.workers.len() >= limit {
-                    let idle = self.workers.iter().position(|it| it.ready && it.job.is_none() && it.kind != kind);
+                    let idle = self
+                        .workers
+                        .iter()
+                        .position(|it| it.ready && it.job.is_none() && it.kind != kind);
                     let Some(idle) = idle else { break };
                     self.workers.swap_remove(idle);
                 }
@@ -414,7 +474,11 @@ impl Session {
     }
 
     fn finish(&mut self, run: Run) {
-        let ignore = self.config.projects.iter().any(|project| project.ignore_unhandled);
+        let ignore = self
+            .config
+            .projects
+            .iter()
+            .any(|project| project.ignore_unhandled);
         let failed = run.failed || (!run.errors.is_empty() && !ignore);
         self.emit(Event::RunFinished {
             outcome: if run.stop_at.is_some() {
@@ -450,7 +514,9 @@ impl Session {
         let end = Instant::now() + Duration::from_secs(5);
         while self.saving {
             match tokio::time::timeout_at(end.into(), self.replies.recv()).await {
-                Ok(Some((_, Reply::Saved | Reply::Exited | Reply::Broken { .. }))) | Err(_) | Ok(None) => return,
+                Ok(Some((_, Reply::Saved | Reply::Exited | Reply::Broken { .. })))
+                | Err(_)
+                | Ok(None) => return,
                 Ok(Some(_)) => {}
             }
         }
@@ -458,7 +524,8 @@ impl Session {
 
     fn cancel(&mut self) {
         let Some(run) = &mut self.run else { return };
-        run.stop_at.get_or_insert_with(|| Instant::now() + CANCEL_GRACE);
+        run.stop_at
+            .get_or_insert_with(|| Instant::now() + CANCEL_GRACE);
         for planned in run.queue.drain(..).collect::<Vec<_>>() {
             self.emit(Event::FileInterrupted { file: planned.file });
         }
@@ -469,16 +536,21 @@ impl Session {
 
     /// Ends the current run now. A test that never ends cannot stop this.
     fn abandon(&mut self) {
-        let Some(mut run) = self.run.take() else { return };
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
         run.stop_at.get_or_insert_with(Instant::now);
         for planned in run.queue.drain(..) {
             self.emit(Event::FileInterrupted { file: planned.file });
         }
-        let (busy, idle): (Vec<_>, Vec<_>) = self.workers.drain(..).partition(|it| it.job.is_some());
+        let (busy, idle): (Vec<_>, Vec<_>) =
+            self.workers.drain(..).partition(|it| it.job.is_some());
         self.workers = idle;
         for worker in busy {
             if let Some(job) = &worker.job {
-                self.emit(Event::FileInterrupted { file: job.file.clone() });
+                self.emit(Event::FileInterrupted {
+                    file: job.file.clone(),
+                });
             }
         }
         self.finish(run);
@@ -501,7 +573,11 @@ impl Session {
                     run.errors.push(error);
                 }
             }
-            Reply::Load { id, importer, question } => return self.load(index, &id, importer.as_deref(), question),
+            Reply::Load {
+                id,
+                importer,
+                question,
+            } => return self.load(index, &id, importer.as_deref(), question),
             Reply::Done { memory } => {
                 worker.job = None;
                 if memory > MAX_WORKER_BYTES {
@@ -515,7 +591,12 @@ impl Session {
                 self.emit(Event::Log { stream, text, file });
             }
             Reply::Broken { message } => return self.lost(index, &message),
-            Reply::Exited => return self.lost(index, "The Node.js process ended while this file was running."),
+            Reply::Exited => {
+                return self.lost(
+                    index,
+                    "The Node.js process ended while this file was running.",
+                );
+            }
         }
         Ok(())
     }
@@ -525,17 +606,27 @@ impl Session {
         let Some(job) = &worker.job else {
             if !worker.ready {
                 // Another one would fail in the same way.
-                self.emit(Event::Fatal { message: format!("a test worker could not start: {message}") });
+                self.emit(Event::Fatal {
+                    message: format!("a test worker could not start: {message}"),
+                });
                 self.run = None;
             }
             return Ok(());
         };
-        let error = TestError { name: "Error".into(), message: message.into(), diff: None, stack: vec![] };
+        let error = TestError {
+            name: "Error".into(),
+            message: message.into(),
+            diff: None,
+            stack: vec![],
+        };
         let event = Event::FileFinished {
             file: job.file.clone(),
             status: Status::Failed,
             errors: vec![error],
-            timings: Timings { tests: job.started.elapsed().as_secs_f64() * 1000.0, ..Timings::default() },
+            timings: Timings {
+                tests: job.started.elapsed().as_secs_f64() * 1000.0,
+                ..Timings::default()
+            },
         };
         self.note(&event);
         self.emit(event);
@@ -549,7 +640,10 @@ impl Session {
             return;
         }
         if let (Event::FileFinished { file, .. }, Some(job)) = (&event, &self.workers[index].job) {
-            self.durations.insert(file.path.clone(), (job.started.elapsed().as_secs_f64() * 1000.0).round());
+            self.durations.insert(
+                file.path.clone(),
+                (job.started.elapsed().as_secs_f64() * 1000.0).round(),
+            );
         }
         self.note(&event);
         self.emit(event);
@@ -569,10 +663,19 @@ impl Session {
     }
 
     /// Answers a worker that needs a file nobody could see in the code.
-    fn load(&mut self, index: usize, id: &str, importer: Option<&str>, question: u64) -> Result<(), String> {
+    fn load(
+        &mut self,
+        index: usize,
+        id: &str,
+        importer: Option<&str>,
+        question: u64,
+    ) -> Result<(), String> {
         let worker = &mut self.workers[index];
         let root = slashes(&self.config.projects[worker.kind.0].root.join("x.js"));
-        let graph = self.graphs.get_mut(&(worker.kind.0, has_dom(&worker.kind.1))).expect("the worker got files from it");
+        let graph = self
+            .graphs
+            .get_mut(&(worker.kind.0, has_dom(&worker.kind.1)))
+            .expect("the worker got files from it");
         let importer = importer.map_or(root.as_str(), |it| it.split('?').next().unwrap_or(it));
         let mut modules: Vec<Arc<Module>> = Vec::new();
         let target = match graph.resolve(importer, id) {
@@ -585,7 +688,12 @@ impl Session {
                         ..Module::default()
                     }));
                 } else {
-                    modules.extend(graph.reachable([id.clone()]).into_iter().filter_map(|id| graph.get(id).cloned()));
+                    modules.extend(
+                        graph
+                            .reachable([id.clone()])
+                            .into_iter()
+                            .filter_map(|id| graph.get(id).cloned()),
+                    );
                 }
                 Some(id)
             }
@@ -594,7 +702,11 @@ impl Session {
             None => None,
         };
         let modules = worker.missing(modules.iter());
-        worker.send(&Order::Answer { question, modules, target });
+        worker.send(&Order::Answer {
+            question,
+            modules,
+            target,
+        });
         Ok(())
     }
 
@@ -604,7 +716,9 @@ impl Session {
         }
         if paths.iter().any(|path| {
             self.config.files.contains(path)
-                || path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".env"))
+                || path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".env"))
                 || path.ends_with("tsconfig.json")
         }) {
             self.config = probe::read(&self.root, &self.cache).await?;
@@ -620,9 +734,17 @@ impl Session {
             let id = slashes(path);
             for (&(project, dom), graph) in &self.graphs {
                 let from_setup = self.setup_files(project).collect::<Vec<_>>();
-                for planned in self.known.values().filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (project, dom)) {
+                for planned in self
+                    .known
+                    .values()
+                    .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (project, dom))
+                {
                     let entries = from_setup.iter().cloned().chain([planned.path.clone()]);
-                    if graph.reachable(entries).iter().any(|it| it.split('?').next() == Some(&id)) {
+                    if graph
+                        .reachable(entries)
+                        .iter()
+                        .any(|it| it.split('?').next() == Some(&id))
+                    {
                         run.insert(planned.file.clone());
                     }
                 }
@@ -637,20 +759,35 @@ impl Session {
                 incomplete.extend(graph.forget_incomplete());
             }
         }
-        run.extend(self.known.values().filter(|it| incomplete.contains(&it.path)).map(|it| it.file.clone()));
+        run.extend(
+            self.known
+                .values()
+                .filter(|it| incomplete.contains(&it.path))
+                .map(|it| it.file.clone()),
+        );
 
         for path in &paths {
             let shown = relative(&self.root, path);
             for (index, project) in self.config.projects.iter().enumerate() {
-                let file = FileId { path: shown.clone(), project: project.name.clone() };
+                let file = FileId {
+                    path: shown.clone(),
+                    project: project.name.clone(),
+                };
                 if !path.is_file() {
                     if self.known.remove(&file).is_some() {
                         run.remove(&file);
                         self.failed.remove(&file);
-                        self.emit(Event::FileRemoved { path: shown.clone() });
+                        self.emit(Event::FileRemoved {
+                            path: shown.clone(),
+                        });
                     }
                 } else if self.matchers[index].is_test(&relative(&project.dir, path))
-                    && (self.selection.filters.is_empty() || self.selection.filters.iter().any(|it| shown.contains(it.as_str())))
+                    && (self.selection.filters.is_empty()
+                        || self
+                            .selection
+                            .filters
+                            .iter()
+                            .any(|it| shown.contains(it.as_str())))
                 {
                     // Again even when known, because its environment comment can be new.
                     let planned = Self::planned(index, project, path, shown.clone())?;
@@ -665,10 +802,18 @@ impl Session {
         // What was cut short has no result yet, so it runs again too.
         if let Some(current) = &self.run {
             run.extend(current.queue.iter().map(|it| it.file.clone()));
-            run.extend(self.workers.iter().filter_map(|it| it.job.as_ref()).map(|it| it.file.clone()));
+            run.extend(
+                self.workers
+                    .iter()
+                    .filter_map(|it| it.job.as_ref())
+                    .map(|it| it.file.clone()),
+            );
             self.abandon();
         }
-        let plan = run.iter().filter_map(|file| self.known.get(file).cloned()).collect();
+        let plan = run
+            .iter()
+            .filter_map(|file| self.known.get(file).cloned())
+            .collect();
         self.start(plan, false, false)
     }
 }

@@ -76,7 +76,12 @@ impl Engine {
         let (reason, was_ready) = match &mut self.inner {
             Inner::Process(process) => return process.next_event().await,
             Inner::Native { done: true, .. } => return None,
-            Inner::Native { handle, ready, done, .. } => match handle.outputs.recv().await {
+            Inner::Native {
+                handle,
+                ready,
+                done,
+                ..
+            } => match handle.outputs.recv().await {
                 Some(milon_native::Output::Event(event)) => {
                     *ready |= matches!(event, Event::Ready { .. });
                     return Some(event);
@@ -90,7 +95,9 @@ impl Engine {
         };
         match self.fall_back(was_ready).await {
             Ok(()) => Some(Event::Warning {
-                message: format!("This project runs with Vitest's own engine, because of {reason}."),
+                message: format!(
+                    "This project runs with Vitest's own engine, because of {reason}."
+                ),
             }),
             Err(error) => Some(Event::Fatal {
                 message: format!("could not start Node.js: {error}"),
@@ -100,7 +107,10 @@ impl Engine {
 
     /// Starts Vitest and repeats the orders that the native engine could not do.
     async fn fall_back(&mut self, was_ready: bool) -> io::Result<()> {
-        let Inner::Native { root, watch, sent, .. } = &mut self.inner else {
+        let Inner::Native {
+            root, watch, sent, ..
+        } = &mut self.inner
+        else {
             return Ok(());
         };
         let mut process = Process::vitest(root, *watch)?;
@@ -126,7 +136,10 @@ impl Engine {
             Inner::Process(process) => process.send(command).await,
             Inner::Native { handle, sent, .. } => {
                 sent.push(command.clone());
-                handle.commands.send(command.clone()).map_err(io::Error::other)
+                handle
+                    .commands
+                    .send(command.clone())
+                    .map_err(io::Error::other)
             }
         }
     }

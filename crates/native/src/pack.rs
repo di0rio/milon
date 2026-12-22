@@ -59,7 +59,12 @@ pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
     // Keeps earlier entries, so running one file and then all of them settles on one script.
     let mut wanted = entries.to_vec();
     if let Some(old) = &old {
-        wanted.extend(old.entries.iter().filter(|id| Path::new(id).is_file()).cloned());
+        wanted.extend(
+            old.entries
+                .iter()
+                .filter(|id| Path::new(id).is_file())
+                .cloned(),
+        );
         wanted.sort();
         wanted.dedup();
     }
@@ -82,7 +87,9 @@ pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
         entries: wanted,
         files: modules
             .iter()
-            .filter_map(|module| stamp(&module.id).map(|(size, time)| (module.id.clone(), size, time)))
+            .filter_map(|module| {
+                stamp(&module.id).map(|(size, time)| (module.id.clone(), size, time))
+            })
             .collect(),
     };
     write(&manifest_path, &serde_json::to_vec(&manifest)?)?;
