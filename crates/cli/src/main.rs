@@ -1,0 +1,196 @@
+mod report;
+
+use std::{
+    io::{IsTerminal, stdin, stdout},
+    path::{Path, PathBuf},
+    pin::pin,
+    process::ExitCode,
+};
+
+use clap::Parser;
+use milon_core::{
+    engine::{Engine, terminated},
+    state::{Phase, RunState},
+};
+use milon_protocol::{Command, Event, Outcome};
+use milon_tui::app::App;
+
+/// Run the tests of a JavaScript or TypeScript project.
+///
+/// In a terminal, milon stays open and runs the affected tests when you save a file.
+/// In CI and in pipes, it runs once and prints plain text.
+#[derive(Parser)]
+#[command(
+    version,
+    args_conflicts_with_subcommands = true,
+    after_help = "Examples:\n  milon\n  milon button\n  milon run -t 'adds two numbers'"
+)]
+struct Args {
+    #[command(subcommand)]
+    command: Option<Mode>,
+
+    #[command(flatten)]
+    options: Options,
+}
+
+#[derive(clap::Subcommand)]
+enum Mode {
+    /// Run once, print plain text and exit
+    Run(Options),
+}
+
+#[derive(clap::Args)]
+struct Options {
+    /// Run only files whose path contains one of these
+    filters: Vec<String>,
+
+    /// Run only tests whose full name matches this regular expression
+    #[arg(short = 't', long = "test-name", value_name = "PATTERN")]
+    test_name: Option<String>,
+
+    /// Project folder
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    root: PathBuf,
+
+    /// Run once and print one JSON event per line
+    #[arg(long)]
+    json: bool,
+}
+
+const EXIT_TESTS_FAILED: u8 = 1;
+const EXIT_COULD_NOT_RUN: u8 = 2;
+const EXIT_INTERRUPTED: u8 = 130;
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let args = Args::parse();
+    let result = match args.command {
+        Some(Mode::Run(options)) => run(options).await,
+        None if args.options.json || !is_interactive() => run(args.options).await,
+        None => open(args.options).await,
+    };
+    match result {
+        Ok(code) => code.into(),
+        Err(message) => {
+            report::error(&message);
+            EXIT_COULD_NOT_RUN.into()
+        }
+    }
+}
+
+fn is_interactive() -> bool {
+    stdin().is_terminal()
+        && stdout().is_terminal()
+        && std::env::var_os("CI").is_none()
+        && milon_tui::has_room()
+}
+
+fn start(root: &Path, watch: bool) -> Result<Engine, String> {
+    if !root.is_dir() {
+        return Err(format!("{} is not a folder", root.display()));
+    }
+    Engine::vitest(root, watch).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => "Node.js was not found in PATH".to_owned(),
+        _ => format!("could not start Node.js: {error}"),
+    })
+}
+
+async fn open(options: Options) -> Result<u8, String> {
+    let app = App::new(options.filters, options.test_name);
+    milon_tui::run(|| start(&options.root, true), &options.root, app).await?;
+    Ok(0)
+}
+
+async fn run(args: Options) -> Result<u8, String> {
+    let mut engine = start(&args.root, false)?;
+
+    let mut state = RunState::default();
+    let mut cancelling = false;
+    let mut terminated = pin!(terminated());
+    let outcome = loop {
+        let event = tokio::select! {
+            event = engine.next_event() => {
+                event.ok_or("the test engine stopped before the run finished")?
+            }
+            () = &mut terminated => return Ok(EXIT_INTERRUPTED),
+            _ = tokio::signal::ctrl_c() => {
+                // The second Ctrl-C does not wait. Dropping the engine kills it.
+                if cancelling || state.phase == Phase::Idle {
+                    return Ok(EXIT_INTERRUPTED);
+                }
+                cancelling = true;
+                report::note("Stopping. Press Ctrl-C again to force.");
+                send(&mut engine, &Command::Cancel).await?;
+                continue;
+            }
+        };
+
+        state.apply(&event);
+        if args.json {
+            report::json(&event);
+        } else {
+            report::progress(&event, &state);
+        }
+
+        match event {
+            Event::Ready { .. } => {
+                let command = Command::Run {
+                    files: vec![],
+                    filters: args.filters.clone(),
+                    name_pattern: args.test_name.clone(),
+                };
+                send(&mut engine, &command).await?;
+            }
+            Event::Fatal { message } => return Err(message),
+            _ => {}
+        }
+        if let Phase::Finished {
+            outcome,
+            duration_ms,
+        } = state.phase
+        {
+            if !args.json && !state.files.is_empty() {
+                report::summary(&state, duration_ms);
+            }
+            break outcome;
+        }
+    };
+
+    engine.request_shutdown().await;
+    loop {
+        let event = tokio::select! {
+            event = engine.next_event() => event,
+            () = &mut terminated => return Ok(EXIT_INTERRUPTED),
+            _ = tokio::signal::ctrl_c() => return Ok(EXIT_INTERRUPTED),
+        };
+        let Some(event) = event else { break };
+        if args.json {
+            report::json(&event);
+        } else {
+            report::progress(&event, &state);
+        }
+        if let Event::Fatal { message } = event {
+            return Err(message);
+        }
+    }
+
+    if state.files.is_empty() {
+        return Err("no test files found".to_owned());
+    }
+    Ok(match outcome {
+        Outcome::Passed if !engine.exited_cleanly() => {
+            report::error("the tests passed, but the test engine failed while it shut down");
+            EXIT_TESTS_FAILED
+        }
+        Outcome::Passed => 0,
+        Outcome::Failed => EXIT_TESTS_FAILED,
+        Outcome::Interrupted => EXIT_INTERRUPTED,
+    })
+}
+
+async fn send(engine: &mut Engine, command: &Command) -> Result<(), String> {
+    engine
+        .send(command)
+        .await
+        .map_err(|error| format!("lost contact with the test engine: {error}"))
+}

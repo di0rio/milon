@@ -1,0 +1,118 @@
+//! Runs the real binary against the real Vitest in `fixtures`.
+//! Install it first: `npm ci --prefix fixtures`.
+
+use std::{
+    io::{BufRead, BufReader},
+    process::{Command, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/");
+
+fn command(fixture: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_milon"));
+    command.args(["--root", &format!("{FIXTURES}{fixture}")]);
+    command
+}
+
+fn milon(fixture: &str, args: &[&str]) -> Output {
+    command(fixture).args(args).output().unwrap()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+#[test]
+fn reports_every_kind_of_result() {
+    let output = milon("basic", &[]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Files  2 failed, 1 passed"), "{text}");
+    assert!(
+        text.contains("Tests  1 failed, 2 passed, 1 skipped, 1 flaky"),
+        "{text}"
+    );
+    assert!(text.contains("at src/fail.test.ts:5:"), "{text}");
+    assert!(
+        text.contains("Cannot find module './does-not-exist'"),
+        "{text}"
+    );
+}
+
+#[test]
+fn filters_by_file_and_test_name() {
+    let output = milon("basic", &["pass", "-t", "adds two"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(text.contains("Tests  1 passed, 2 skipped"), "{text}");
+}
+
+#[test]
+fn no_matching_file_is_an_error() {
+    let output = milon("basic", &["no-such-file"]);
+    assert_eq!(output.status.code(), Some(2));
+}
+
+#[test]
+fn unhandled_error_fails_a_run_whose_tests_passed() {
+    let output = milon("unhandled-error", &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(stdout(&output).contains("thrown too late"));
+}
+
+#[test]
+fn failing_teardown_fails_the_run() {
+    let output = milon("failing-teardown", &[]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr(&output).contains("teardown failed"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn coverage_is_skipped_out_loud() {
+    let output = milon("coverage", &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("does not support coverage"));
+}
+
+#[test]
+fn dead_engine_does_not_hang_milon() {
+    let started = Instant::now();
+    let output = milon("leaked-process", &[]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(started.elapsed() < Duration::from_secs(15));
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_ends_a_stuck_teardown() {
+    let mut child = command("stuck-teardown")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    // The summary is the last thing printed before the teardown.
+    assert!(
+        lines
+            .map_while(Result::ok)
+            .any(|line| line.starts_with("Time"))
+    );
+
+    let started = Instant::now();
+    let interrupted = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(interrupted.success());
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}

@@ -1,0 +1,16 @@
+[package]
+name = "milon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "A test runner interface for JavaScript and TypeScript projects"
+
+[dependencies]
+milon-core.workspace = true
+milon-protocol.workspace = true
+milon-tui = { path = "../tui" }
+serde_json.workspace = true
+tokio.workspace = true
+anstream = "1"
+anstyle = "1"
+clap = { version = "4.6.10", features = ["derive"] }
