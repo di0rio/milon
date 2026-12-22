@@ -47,6 +47,8 @@ Font: whatever the terminal uses.
 - 2026-12-22 — It must be easy to run in the terminals of Cursor, Zed and VS Code — that is where people will use it.
 - 2026-12-22 — Foundations approved, first version of the interface built.
 - 2026-12-22 — `milon` stays open and watches; `milon run`, CI and pipes run once (assumed) — watching is what the reference does.
+- 2026-12-22 — The npm package is `milon-cli`, the command stays `milon` — npm refuses `milon` as too similar to milio, jison and sinon.
+- 2026-12-22 — One npm package holds the binary of every system — one page, easier to understand; it costs 3.8 MB per download.
 
 ## Open questions
 - Everything marked "(assumed)" above.

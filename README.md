@@ -17,19 +17,19 @@ Try it in a project that uses Vitest, with nothing to install:
 
 | | |
 | --- | --- |
-| npm | `npx milon` |
-| pnpm | `pnpm dlx milon` |
-| Bun | `bunx milon` |
+| npm | `npx milon-cli` |
+| pnpm | `pnpm dlx milon-cli` |
+| Bun | `bunx milon-cli` |
 
 Add it to the project:
 
 | | |
 | --- | --- |
-| npm | `npm install -D milon` |
-| pnpm | `pnpm add -D milon` |
-| Bun | `bun add -d milon` |
+| npm | `npm install -D milon-cli` |
+| pnpm | `pnpm add -D milon-cli` |
+| Bun | `bun add -d milon-cli` |
 
-Then use it as your test script. It opens in your terminal and runs once in CI:
+The package is `milon-cli` and the command is `milon`. Use it as your test script. It opens in your terminal and runs once in CI:
 
 ```json
 {
@@ -43,9 +43,9 @@ Or install it for every project:
 
 | | |
 | --- | --- |
-| npm | `npm install -g milon` |
-| pnpm | `pnpm add -g milon` |
-| Bun | `bun add -g milon` |
+| npm | `npm install -g milon-cli` |
+| pnpm | `pnpm add -g milon-cli` |
+| Bun | `bun add -g milon-cli` |
 
 It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64). The right binary is already in the package, so you do not need Rust. Node.js must be installed, also when you use Bun, because Vitest runs in it.
 

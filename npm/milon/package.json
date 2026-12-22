@@ -1,5 +1,5 @@
 {
-  "name": "milon",
+  "name": "milon-cli",
   "version": "0.0.0",
   "description": "A test runner interface for JavaScript and TypeScript that lives in your editor's terminal",
   "keywords": [
