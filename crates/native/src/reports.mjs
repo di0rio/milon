@@ -30,9 +30,18 @@ function readReports({ reporters, outputFile }) {
 }
 
 
-/** For `milon merge`, instead of a report that knows only one part. */
-function saveCoverage(file, coverage) {
-  // Vitest empties the folder of the report, which can hold this one.
-  mkdirSync(dirname(file), { recursive: true })
-  writeFileSync(file, JSON.stringify({ root: process.cwd(), coverage }))
+/** Keeps the coverage for `milon merge`, instead of a report that knows only one part. */
+function keepForMerge(provider, file) {
+  // The merge adds the files without tests. Here they would hide that another part ran them:
+  // each compiler gives its own positions, and the same line would count twice.
+  let untested = false
+  provider.getCoverageMapForUncoveredFiles = async () => {
+    untested = true
+    return provider.createCoverageMap()
+  }
+  provider.reportCoverage = async coverage => {
+    // Vitest empties the folder of the report, which can hold this one.
+    mkdirSync(dirname(file), { recursive: true })
+    writeFileSync(file, JSON.stringify({ root: process.cwd(), untested, coverage }))
+  }
 }

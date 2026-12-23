@@ -170,7 +170,7 @@ enum Inner {
         handle: Box<milon_native::Handle>,
         /// What to start instead.
         root: PathBuf,
-        settings: Settings,
+        settings: Box<Settings>,
         /// Orders so far, for the engine that takes over.
         sent: Vec<Command>,
         ready: bool,
@@ -187,7 +187,7 @@ impl Engine {
             Kind::Native => Inner::Native {
                 handle: Box::new(milon_native::start(root, settings.clone())),
                 root: root.to_owned(),
-                settings,
+                settings: Box::new(settings),
                 sent: Vec::new(),
                 ready: false,
                 done: false,

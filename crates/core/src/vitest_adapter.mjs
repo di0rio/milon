@@ -280,7 +280,7 @@ async function prepareCoverage() {
   // Vitest does this only in its own `start`, which milon does not call.
   await vitest.initCoverageProvider()
   await vitest.coverageProvider?.clean(vitest.config.coverage.clean)
-  if (coverageFile && vitest.coverageProvider) vitest.coverageProvider.reportCoverage = async coverage => saveCoverage(coverageFile, coverage)
+  if (coverageFile && vitest.coverageProvider) keepForMerge(vitest.coverageProvider, coverageFile)
 }
 
 const cancel = () => {

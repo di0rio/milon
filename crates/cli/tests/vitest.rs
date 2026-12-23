@@ -1657,7 +1657,7 @@ fn parts_of_an_older_run_do_not_count() {
 }
 
 #[test]
-fn a_part_whose_teardown_failed_did_not_finish() {
+fn a_part_with_a_failing_teardown_did_not_finish() {
     for engine in ENGINES {
         let folder = std::env::temp_dir().join(format!("milon-td{engine}-{}", std::process::id()));
         let save = format!("--save={}", folder.display());

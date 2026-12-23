@@ -35,7 +35,9 @@ try {
   await provider.clean(vitest.config.coverage.clean)
   await provider.onTestRunStart?.([])
   if (saved) {
-    await provider.mergeReports(saved)
+    const maps = saved.map(it => it.coverage)
+    if (saved.some(it => it.untested)) maps.push(await provider.getCoverageMapForUncoveredFiles(maps.flatMap(Object.keys)))
+    await provider.mergeReports(maps)
     send({ type: 'covered', passed: !process.exitCode })
     await new Promise(() => {})
   }
@@ -48,9 +50,8 @@ try {
     for (const { inline, ...result } of measured) {
       provider.onAfterSuiteRun(inline ? { ...result, coverage: JSON.parse(readFileSync(result.coverage, 'utf8')) } : result)
     }
-    const coverage = await provider.generateCoverage({ allTestsRun })
-    if (file) saveCoverage(file, coverage)
-    else await provider.reportCoverage(coverage, { allTestsRun })
+    if (file) keepForMerge(provider, file)
+    await provider.reportCoverage(await provider.generateCoverage({ allTestsRun }), { allTestsRun })
   }
   // A missed threshold only sets the exit code.
   send({ type: 'covered', passed: !process.exitCode })
@@ -60,9 +61,9 @@ try {
 
 /** Each part can run on another machine, with the project in another folder. */
 function readSaved(file) {
-  const { root, coverage } = JSON.parse(readFileSync(file, 'utf8'))
+  const { root, untested, coverage } = JSON.parse(readFileSync(file, 'utf8'))
   const here = path => (path.startsWith(root) ? process.cwd() + path.slice(root.length) : path)
-  return Object.fromEntries(Object.values(coverage).map(it => [here(it.path), { ...it, path: here(it.path) }]))
+  return { untested, coverage: Object.fromEntries(Object.values(coverage).map(it => [here(it.path), { ...it, path: here(it.path) }])) }
 }
 
 /**
