@@ -144,6 +144,9 @@ impl Session {
     ) -> Result<Self, String> {
         let cache = probe::cache_folder(&root);
         let config = probe::read(&root, &cache).await?;
+        if config.coverage && !watch {
+            return Err("coverage".into());
+        }
         let matchers = config
             .projects
             .iter()
@@ -199,6 +202,11 @@ impl Session {
             engine: "milon".into(),
             engine_version: env!("CARGO_PKG_VERSION").into(),
         });
+        if self.config.coverage {
+            self.emit(Event::Warning {
+                message: "Coverage is measured only by `milon run`.".into(),
+            });
+        }
         loop {
             let stop_at = self.run.as_ref().and_then(|run| run.stop_at);
             tokio::select! {
@@ -208,12 +216,12 @@ impl Session {
                         None => commands.recv().await,
                     }
                 } => match command {
-                    Some(Command::Run { files, filters, name_pattern }) => {
+                    Some(Command::Run { files, filters, name_pattern, update }) => {
                         self.selection = Selection { filters, pattern: name_pattern };
                         self.abandon();
                         let complete = files.is_empty();
                         let plan = self.plan(&files)?;
-                        self.start(plan, complete, false)?;
+                        self.start(plan, complete, update)?;
                     }
                     Some(Command::UpdateSnapshots) => {
                         self.abandon();

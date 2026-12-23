@@ -10,6 +10,7 @@ pub struct Config {
     pub version: String,
     /// The answer depends only on what the fingerprint covers.
     pub cacheable: bool,
+    pub coverage: bool,
     /// The folder of the installed `vitest` package.
     pub vitest: PathBuf,
     pub node: String,

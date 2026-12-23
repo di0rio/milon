@@ -209,10 +209,17 @@ fn failing_teardown_fails_the_run() {
 }
 
 #[test]
-fn coverage_is_skipped_out_loud() {
+fn a_missed_coverage_threshold_fails_the_run() {
     let output = milon("coverage", &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("does not meet global threshold"));
+}
+
+#[test]
+fn coverage_can_be_asked_for() {
+    let output = milon("basic", &["--coverage", "pass"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stderr(&output).contains("does not support coverage"));
+    assert!(stdout(&output).contains("% Stmts"), "{}", stdout(&output));
 }
 
 #[test]
@@ -255,4 +262,32 @@ fn ctrl_c_ends_a_stuck_teardown() {
     assert!(interrupted.success());
     assert_eq!(child.wait().unwrap().code(), Some(130));
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn update_writes_snapshots() {
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let name = format!("update-{index}");
+        let folder = format!("{FIXTURES}{name}");
+        std::fs::create_dir_all(format!("{folder}/__snapshots__")).unwrap();
+        std::fs::write(
+            format!("{folder}/old.test.ts"),
+            "import { expect, it } from 'vitest'\nit('a', () => expect(1).toMatchSnapshot())\nit('b', () => { expect(2).toMatchInlineSnapshot(`3`) })\n",
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{folder}/__snapshots__/old.test.ts.snap"),
+            "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n\nexports[`a 1`] = `9`;\n",
+        )
+        .unwrap();
+        let codes = [&[engine][..], &[engine, "-u"], &[engine]]
+            .map(|args| milon(&name, args).status.code());
+        let test = std::fs::read_to_string(format!("{folder}/old.test.ts")).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(codes, [Some(1), Some(0), Some(0)], "{engine}");
+        assert!(
+            test.contains("toMatchInlineSnapshot(`2`)"),
+            "{engine} {test}"
+        );
+    }
 }

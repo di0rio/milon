@@ -18,6 +18,7 @@ process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
 const watch = process.argv.includes('watch')
+const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
 // The leading newline ends any partial line that other code left on stdout.
@@ -59,6 +60,7 @@ let startedAt = 0
 let running = false
 let complete = false
 let cancelling = false
+let finish
 const unfinished = new Set()
 const reported = new Set()
 
@@ -147,16 +149,20 @@ const reporter = {
     }
     // Vitest reports `passed` here and turns unhandled errors into a failure later, in its CLI.
     const failed = errors.length > 0 && !vitest.config.dangerouslyIgnoreUnhandledErrors
-    emit({
+    finish = () => emit({
       type: 'run_finished',
-      outcome: failed && reason === 'passed' ? 'failed' : reason,
+      // A missed coverage threshold only sets the exit code.
+      outcome: (failed || process.exitCode) && reason === 'passed' ? 'failed' : reason,
       duration_ms: performance.now() - startedAt,
       errors: errors.map(error => ({
         path: error?.VITEST_TEST_PATH ? toPath(error.VITEST_TEST_PATH) : null,
         error: toError(error),
       })),
     })
+    const { enabled, reportOnFailure } = vitest.config.coverage
+    if (!enabled || (vitest.state.getCountOfFailedTests() > 0 && !reportOnFailure)) finish()
   },
+  onFinishedReportCoverage: () => finish(),
 }
 
 function fatal(message) {
@@ -194,11 +200,17 @@ async function loadVitest() {
 
 let vitest
 
-function disableCoverage() {
+async function prepareCoverage() {
   if (!vitest.config.coverage.enabled) return
-  // Vitest prepares coverage only in its own `start`, which milon does not call.
-  for (const { config } of [vitest, ...vitest.projects]) config.coverage.enabled = false
-  emit({ type: 'warning', message: 'milon does not support coverage yet. Thresholds are not checked.' })
+  if (watch) {
+    // Measuring on every save is slow, and `milon run` gives the full answer.
+    for (const { config } of [vitest, ...vitest.projects]) config.coverage.enabled = false
+    emit({ type: 'warning', message: COVERAGE_WHILE_WATCHING })
+    return
+  }
+  // Vitest does this only in its own `start`, which milon does not call.
+  await vitest.initCoverageProvider()
+  await vitest.coverageProvider?.clean(vitest.config.coverage.clean)
 }
 
 const cancel = () => {
@@ -209,12 +221,15 @@ const cancel = () => {
 let lastRun
 
 async function run(command) {
-  const { files, filters, name_pattern } = command
+  const { files, filters, name_pattern, update } = command
   // A small rerun must not decide what a config change runs later.
   lastRun = { ...command, files: [] }
   if (running) await cancel()
   if (name_pattern) vitest.setGlobalTestNamePattern(new RegExp(name_pattern))
   else vitest.resetGlobalTestNamePattern()
+
+  if (update) vitest.enableSnapshotUpdate()
+  else vitest.resetSnapshotUpdate()
 
   // This also fills the cache that `getModuleSpecifications` reads.
   const found = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
@@ -249,16 +264,16 @@ try {
   // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
   vitest = await createVitest(
     'test',
-    { root, watch, reporters: [reporter] },
+    { root, watch, reporters: [reporter], ...(process.argv.includes('coverage') && { coverage: { enabled: true } }) },
     {},
     { stdout: logStream('stdout'), stderr: logStream('stderr') },
   )
-  disableCoverage()
+  await prepareCoverage()
   emit({ type: 'ready', protocol: PROTOCOL_VERSION, engine: 'vitest', engine_version: version })
 
   // A change in the config file replaces the Vite server and forgets the tests.
-  vitest.onAfterSetServer(() => {
-    disableCoverage()
+  vitest.onAfterSetServer(async () => {
+    await prepareCoverage()
     if (lastRun) return run(lastRun)
   })
 

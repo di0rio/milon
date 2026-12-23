@@ -42,7 +42,6 @@ function blockers({ config }) {
   if (test.bail > 0) return 'bail'
   if (test.browser?.enabled) return 'browser mode'
   if (test.typecheck?.enabled) return 'type tests'
-  if (test.coverage?.enabled) return 'coverage'
   if (test.benchmark?.enabled) return 'benchmarks'
   if (typeof test.onUnhandledError === 'function') return 'onUnhandledError'
   if (test.isolate === false) return 'isolate: false'
@@ -112,7 +111,6 @@ try {
     }
     // With `test.projects`, the root config is not one of the projects.
     if (vitest.config.bail > 0) unsupported ??= 'bail'
-    if (vitest.config.coverage?.enabled) unsupported ??= 'coverage'
     if (typeof vitest.config.onUnhandledError === 'function') unsupported ??= 'onUnhandledError'
     const global_setup = [...new Set([vitest, ...vitest.projects].flatMap(({ config }) => config.globalSetup ?? []).flat())]
     const pass_with_no_tests = !!vitest.config.passWithNoTests
@@ -120,7 +118,7 @@ try {
     const listed = vitest.vite.config.test?.projects ?? []
     // A new folder can match a pattern, and only Vitest knows which ones do.
     const cacheable = !listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
-    write({ version, cacheable, vitest: vitestRoot, node: process.version, files: [...files], global_setup, pass_with_no_tests, projects, unsupported: unsupported ?? null })
+    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, vitest: vitestRoot, node: process.version, files: [...files], global_setup, pass_with_no_tests, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
   write({ unsupported: `a config that Vitest could not load here (${error.message})` })
