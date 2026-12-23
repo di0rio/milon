@@ -140,9 +140,10 @@ function runCommonJs(id, record, run, requires, modules) {
   Object.assign(module, { id, filename: id, path: dirname(id), exports: {}, loaded: false, children: [] })
   lazy(module, 'paths', () => Module._nodeModulePaths(dirname(id)))
   record.module = module
+  if (modules === loaded) Module._cache[nodePath(id)] = module
   const require = specifier => {
     const to = requires[specifier]
-    if (to) return exportsOf(load(to, modules))
+    if (to) return modules === loaded ? requirePackage(to) : exportsOf(load(to, modules))
     if (isBuiltin(specifier) || natives.has(specifier)) return requireNative(id, specifier)
     // The path was built at run time, so Rust could not know it.
     const file = toId(id, specifier)
@@ -163,14 +164,57 @@ function runCommonJs(id, record, run, requires, modules) {
     }
     const extra = { kind: 'cjs' }
     modules.set(file, extra)
-    runCommonJs(file, extra, compiled, {}, modules)
+    try {
+      runCommonJs(file, extra, compiled, {}, modules)
+    } catch (error) {
+      // Node runs it again the next time, and never gives a half of it.
+      modules.delete(file)
+      throw error
+    }
     return extra.module.exports
   }
   const node = nodeRequire(id)
   Object.assign(require, { resolve: node.resolve, cache: node.cache, extensions: node.extensions, main: undefined })
   module.require = require
-  run.call(module.exports, module.exports, require, module, id, dirname(id), importer(id, packages[id]?.[1] ?? {}, modules))
+  try {
+    run.call(module.exports, module.exports, require, module, id, dirname(id), importer(id, packages[id]?.[1] ?? {}, modules))
+  } catch (error) {
+    if (modules === loaded) delete Module._cache[nodePath(id)]
+    throw error
+  }
   module.loaded = true
+}
+
+/** Where Node would keep a file in `Module._cache`. */
+const nodePath = id => (sep === '/' ? id : id.split('/').join(sep))
+
+/** `require` of a package while a test file runs. Tests can change `require.cache`, as with Node. */
+function requirePackage(id) {
+  const path = nodePath(id)
+  const cached = Module._cache[path]
+  const known = loaded.get(id)
+  if (known?.module && !known.failed && !cached) loaded.delete(id)
+  // The environment has copies of its own, which stay for all files.
+  else if (cached && cached !== known?.module && cached !== keptCache?.get(path)) return cached.exports
+  return exportsOf(load(id))
+}
+
+// Node's `require` in a file of the project would get a second copy of a package.
+const nodeLoad = Module._load
+Module._load = function (request, parent, isMain) {
+  if (!keptGlobals || isBuiltin(request)) return nodeLoad.call(this, request, parent, isMain)
+  let path
+  try {
+    path = Module._resolveFilename(request, parent, isMain)
+  } catch {
+    // Node explains it.
+    return nodeLoad.call(this, request, parent, isMain)
+  }
+  const id = path.split(sep).join('/')
+  if (packages[id] && packages[id][0] !== 'native') return requirePackage(id)
+  const value = nodeLoad.call(this, request, parent, isMain)
+  if (value?.[Symbol.toStringTag] === 'Module') fromNode(id)
+  return value
 }
 
 const exportsOf = record => {
@@ -365,8 +409,13 @@ const server = {
     id = addresses.get(id) ?? addresses.get(plain) ?? plain
     const known = fetched(id)
     if (known) return known
-    const { modules, target: to } = await ask({ type: 'load', id, importer: importer ?? null })
+    let { modules, target: to } = await ask({ type: 'load', id, importer: importer ?? null })
     addModules(modules)
+    // Vite looks for these from the project folder, as `importSource: './src/jsx'` needs.
+    if (!to && id.startsWith('.')) {
+      ;({ modules, target: to } = await ask({ type: 'load', id, importer: `${context.config.root}/index.html` }))
+      addModules(modules)
+    }
     const now = to && fetched(to)
     if (now) return now
     if (to) return { externalize: isBuiltin(to) ? to : pathToFileURL(to).href, type: isBuiltin(to) ? 'builtin' : 'module' }
@@ -535,6 +584,8 @@ let keptCache
 let keptStateKeys
 let keptTesters
 let dirty = false
+/** The jsdom environment of Vitest replaces it and leaves that, because its process ends. */
+const originalRequest = Object.getOwnPropertyDescriptor(globalThis, 'Request')
 
 const isObject = value => value !== null && (typeof value === 'object' || typeof value === 'function')
 /** Node changes the data of its streams and emitters by itself. */
@@ -906,6 +957,7 @@ async function run(message) {
   try {
     restoreGlobals()
     await teardown?.()
+    Object.defineProperty(globalThis, 'Request', originalRequest)
   } catch (error) {
     server.onUnhandledError(error)
   }

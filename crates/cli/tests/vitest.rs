@@ -721,6 +721,42 @@ fn a_plain_group_in_a_glob_finds_the_same_files() {
 }
 
 #[test]
+fn a_relative_jsx_import_source_starts_at_the_project_folder() {
+    let config =
+        "export default { oxc: { jsx: { runtime: 'automatic', importSource: './src/jsx' } } }";
+    let runtime = "export const jsxDEV = tag => `<${tag}>`\n";
+    let test = "import { expect, it } from 'vitest'\nit('x', () => expect(<b />).toBe('<b>'))\n";
+    let files = [
+        ("vitest.config.mjs", config),
+        ("src/jsx/jsx-dev-runtime.js", runtime),
+        ("src/deep/a.test.jsx", test),
+    ];
+    for engine in ENGINES {
+        let it = project(&format!("source{engine}"), &files);
+        let output = milon(&it.0, &[engine]);
+        let text = stdout(&output) + &stderr(&output);
+        assert!(text.contains("Files  1 passed"), "{engine} {text}");
+    }
+}
+
+/// The jsdom environment of Vitest replaces `Request` and does not put it back.
+#[test]
+fn a_second_file_with_jsdom_has_a_working_request() {
+    let config = "export default { test: { environment: 'jsdom', maxWorkers: 1 } }";
+    let test = "import { expect, it } from 'vitest'\nit('x', () => expect({} instanceof Request).toBe(false))\n";
+    let files = [
+        ("vitest.config.mjs", config),
+        ("a.test.js", test),
+        ("b.test.js", test),
+    ];
+    for engine in ENGINES {
+        let it = project(&format!("request{engine}"), &files);
+        let text = stdout(&milon(&it.0, &[engine]));
+        assert!(text.contains("Files  2 passed"), "{engine} {text}");
+    }
+}
+
+#[test]
 fn classic_jsx_uses_the_factory_of_the_project() {
     for engine in ENGINES {
         let output = milon("classic-jsx", &[engine]);
@@ -1603,6 +1639,83 @@ fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
         .env("REPORT", report)
         .output()
         .unwrap()
+}
+
+#[test]
+fn require_gives_the_same_packages_as_import() {
+    let shares = "import { expect, it } from 'vitest'
+import { createRequire } from 'node:module'
+import { o } from 'user-package'
+it('in a helper', () => expect(require('./helper.cjs').o).toBe(o))
+it('with createRequire', () => expect(createRequire(import.meta.url)('used-package').o).toBe(o))
+it('without its cache', () => {
+  delete require.cache[require.resolve('used-package')]
+  expect(require('used-package').o).not.toBe(o)
+})
+";
+    let late = "import { expect, it } from 'vitest'
+it('in a helper that comes first', async () => {
+  const { o } = require('./helper.cjs')
+  expect((await import('user-package')).o).toBe(o)
+})
+";
+    let stub = "import { expect, it } from 'vitest'
+it('a stub in the cache', () => {
+  const id = require.resolve('used-package')
+  require.cache[id] = { id, filename: id, loaded: true, exports: { o: 'stub' } }
+  expect(require('used-package').o).toBe('stub')
+  expect(require('user-package').o).toBe('stub')
+})
+it.runIf(false)('loads it', () => import('user-package'))
+";
+    let state = "import { expect, it } from 'vitest'
+it('a new ES module', () => expect(require('./state.mjs').state.runs++).toBe(0))
+";
+    let files = [
+        (
+            "vitest.config.mjs",
+            "export default { test: { maxWorkers: 1, alias: { 'user-package': new URL('./lib/node_modules/user-package/index.js', import.meta.url).pathname } } }",
+        ),
+        ("lib/node_modules/used-package/index.js", "exports.o = {}\n"),
+        (
+            "lib/node_modules/user-package/index.js",
+            "exports.o = require('used-package').o\n",
+        ),
+        ("lib/node_modules/used-package/package.json", "{}"),
+        ("lib/node_modules/user-package/package.json", "{}"),
+        (
+            "helper.cjs",
+            "exports.o = require('./lib/node_modules/used-package/index.js').o\n",
+        ),
+        ("state.mjs", "export const state = { runs: 0 }\n"),
+        (
+            "shares.test.js",
+            &shares.replace(
+                "'used-package'",
+                "'./lib/node_modules/used-package/index.js'",
+            ),
+        ),
+        ("late.test.js", late),
+        (
+            "stub.test.js",
+            &stub
+                .replace(
+                    "require('user-package')",
+                    "require('./lib/node_modules/user-package/index.js')",
+                )
+                .replace(
+                    "'used-package'",
+                    "'./lib/node_modules/used-package/index.js'",
+                ),
+        ),
+        ("a.test.js", state),
+        ("b.test.js", state),
+    ];
+    for engine in ENGINES {
+        let it = project(&format!("one-copy{engine}"), &files);
+        let text = stdout(&milon(&it.0, &[engine]));
+        assert!(text.contains("Files  5 passed"), "{engine} {text}");
+    }
 }
 
 /// The parts together say the same as one run of everything.
