@@ -51,6 +51,9 @@ function nodeRequire(id) {
   return nodeRequires.get(id)
 }
 
+/** Resolves as Node does, and writes the path as the ids of `packages`. */
+const toId = (id, specifier) => nodeRequire(id).resolve(specifier).split(sep).join('/')
+
 /** Node never drops an ES module, so only a new process forgets it. Vitest is meant to stay. */
 function fromNode(id) {
   if (!isBuiltin(id) && !id.endsWith('.node') && !/[\\/]node_modules[\\/]@?vitest[\\/]/.test(id)) dirty = true
@@ -139,7 +142,7 @@ function runCommonJs(id, record, run, requires) {
     if (to) return exportsOf(load(to))
     if (isBuiltin(specifier) || natives.has(specifier)) return requireNative(id, specifier)
     // The path was built at run time, so Rust could not know it.
-    const file = nodeRequire(id).resolve(specifier)
+    const file = toId(id, specifier)
     if (packages[file]) return exportsOf(load(file))
     if (!/\.c?js$/.test(file)) {
       const value = nodeRequire(id)(specifier)
@@ -147,9 +150,16 @@ function runCommonJs(id, record, run, requires) {
       return value
     }
     if (loaded.has(file)) return loaded.get(file).module.exports
+    let compiled
+    try {
+      compiled = vm.compileFunction(readFileSync(file, 'utf8').replace(/^#!.*/, ''), ['exports', 'require', 'module', '__filename', '__dirname'], { filename: file })
+    } catch {
+      // An ES module, or a mistake that Node explains better.
+      fromNode(file)
+      return nodeRequire(id)(specifier)
+    }
     const extra = { kind: 'cjs' }
     loaded.set(file, extra)
-    const compiled = vm.compileFunction(readFileSync(file, 'utf8').replace(/^#!.*/, ''), ['exports', 'require', 'module', '__filename', '__dirname'], { filename: file })
     runCommonJs(file, extra, compiled, {})
     return extra.module.exports
   }
@@ -188,7 +198,7 @@ const importer = (id, imports) => async specifier => {
   const to = imports[specifier] ?? (packages[specifier] && specifier)
   if (to && packages[to][0] !== 'native') return namespaceOf(load(to))
   if (!to && isBuiltin(specifier)) return builtinNamespace(specifier)
-  const file = to ?? nodeRequire(id).resolve(specifier)
+  const file = to ?? toId(id, specifier)
   if (!to && packages[file]) return namespaceOf(load(file))
   fromNode(file)
   return import(pathToFileURL(file).href)
