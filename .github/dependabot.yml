@@ -1,0 +1,10 @@
+# The workflows name actions by commit, and only this keeps them up to date.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']

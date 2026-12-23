@@ -64,7 +64,8 @@ pub fn cache_folder(root: &Path) -> PathBuf {
                 home.join(".cache")
             })
         })
-        .unwrap_or_else(std::env::temp_dir);
+        // Not the temporary folder: other users can write there, and milon runs code from here.
+        .unwrap_or_else(|| root.join("node_modules/.cache"));
     let mut hasher = FxBuildHasher.build_hasher();
     hasher.write(root.as_os_str().as_encoded_bytes());
     // The workers run a lot of code from here. Below a folder with this name, Vitest does not
@@ -111,8 +112,8 @@ impl Reads {
     }
 }
 
-/// Variables that never hold a secret.
-const HARMLESS: [&str; 7] = [
+/// Variables that many packages read, whatever the config says.
+const COMMON: [&str; 7] = [
     "CI",
     "VITEST",
     "NODE_ENV",
@@ -207,7 +208,7 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
     parts.insert("vitest".into(), vitest.unwrap_or_default());
     parts.insert("installed".into(), installed(root));
 
-    let mut names = BTreeSet::from(HARMLESS.map(str::to_owned));
+    let mut names = BTreeSet::from(COMMON.map(str::to_owned));
     names.extend(
         std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
@@ -240,7 +241,13 @@ fn roots(config: &Config) -> Vec<PathBuf> {
 
 pub async fn read(root: &Path, cache: &Path) -> Result<Config, Failure> {
     let path = cache.join("config.json");
-    if let Some(cached) = fs::read(&path)
+    // A config can hold secrets, from variables that a package reads for it too, and a CI can
+    // keep the cache where others can read it.
+    let public = std::env::var_os("CI").is_some();
+    if public {
+        // Before anything can fail, because an older milon can have left one.
+        let _ = fs::remove_file(&path);
+    } else if let Some(cached) = fs::read(&path)
         .ok()
         .and_then(|text| serde_json::from_slice::<Cached>(&text).ok())
         && cached.fingerprint == fingerprint(root, &cached.files, &roots(&cached.config))
@@ -276,20 +283,11 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, Failure> {
         Ok(Answer::Broken { broken }) => Err(Failure::Broken(broken)),
         Ok(Answer::Config(config)) => {
             let files = config.files.clone();
-            // A CI can keep the cache where others can read it.
-            let public = std::env::var_os("CI").is_some();
             let certain = files.iter().all(|file| {
                 let text = fs::read_to_string(file).unwrap_or_default();
-                let known = match Reads::of(&text) {
-                    Reads::Anything => false,
-                    Reads::AnyVariable => !public,
-                    Reads::Variables(names) => {
-                        !public || names.iter().all(|name| HARMLESS.contains(&name.as_str()))
-                    }
-                };
-                known && !imports_own_package(file, &text)
+                Reads::of(&text) != Reads::Anything && !imports_own_package(file, &text)
             });
-            if !config.cacheable || !certain || (public && config.loads_env) {
+            if public || !config.cacheable || !certain {
                 let _ = fs::remove_file(&path);
                 let _ = fs::create_dir_all(cache);
                 return Ok(*config);

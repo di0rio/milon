@@ -142,7 +142,6 @@ try {
     const vitest = await createVitest('test', { root, watch: false }, { plugins: [replaceReporters({})] })
     const projects = []
     let unsupported
-    let loads_env = false
     // Before Vitest 5, projects inside the root config do not name its file.
     const files = new Set([vitest.vite, ...vitest.projects.map(({ vite }) => vite)].flatMap(({ config }) => [config.configFile, ...config.configFileDependencies]).filter(Boolean))
     for (const project of vitest.projects) {
@@ -151,9 +150,6 @@ try {
       unsupported ??= blockers({ config: { vite: config, test } })
       unsupported ??= await customCompiler({ config })
       for (const alias of config.resolve.alias) if (alias.customResolver) unsupported ??= 'an alias with customResolver'
-      // Vite puts variables of `.env` files and of the process in here.
-      const prefixes = [config.envPrefix ?? 'VITE_'].flat()
-      loads_env ||= Object.keys(project.serializedConfig.env ?? {}).some(name => prefixes.some(prefix => name.startsWith(prefix)))
       projects.push({
         name: project.name || null,
         plain_class_names: test.css?.modules?.classNameStrategy === 'non-scoped',
@@ -192,7 +188,7 @@ try {
     const listed = vitest.vite.config.test?.projects ?? []
     // A new folder can match a pattern, and only Vitest knows which ones do.
     const cacheable = !listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
-    write({ version, cacheable, loads_env, coverage: !!vitest.config.coverage?.enabled, coverage_blocker: coverageBlocker(vitest.config.coverage), reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, projects, unsupported: unsupported ?? null })
+    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, coverage_blocker: coverageBlocker(vitest.config.coverage), reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
   write({ broken: `a config that Vitest could not load here (${error.message})` })
