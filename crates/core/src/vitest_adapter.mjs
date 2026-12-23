@@ -18,7 +18,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, bail, shard } = JSON.parse(process.argv[1])
+const { watch, bail, changed, shard } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -225,6 +225,22 @@ const cancel = () => {
   return vitest.cancelCurrentRun('keyboard-input')
 }
 
+/** The tests that load a file of `changed`. */
+async function affected(found, filters) {
+  const everyTest = [vitest.vite, ...vitest.projects.map(({ vite }) => vite)]
+    .flatMap(({ config }) => [config.configFile, ...config.configFileDependencies])
+    .concat([vitest, ...vitest.projects].flatMap(({ config }) => [config.globalSetup ?? [], config.setupFiles ?? []].flat()))
+    .filter(Boolean)
+    .map(file => resolve(file))
+  const file = changed.find(file => everyTest.includes(resolve(file)))
+  if (file) {
+    emit({ type: 'warning', message: `${toPath(file)} changed, so every test runs.` })
+    return found
+  }
+  vitest.config.related = changed
+  return vitest.getRelevantTestSpecifications(filters)
+}
+
 /** See `take_shard` in the native engine. Both must split in the same way. */
 function takeShard(specifications) {
   const key = spec => [createHash('sha1').update(`/${toPath(spec.moduleId)}`).digest('hex'), spec.project.name || '']
@@ -253,16 +269,17 @@ async function run(command) {
 
   // This also fills the cache that `getModuleSpecifications` reads.
   const found = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
+  const chosen = changed && files.length === 0 ? await affected(found, filters) : found
   const specifications =
     files.length > 0
       ? files.flatMap(({ path, project = '' }) =>
           vitest.getModuleSpecifications(resolve(root, path)).filter(spec => (spec.project.name || '') === project),
         )
-      : shard ? takeShard(found) : found
+      : shard ? takeShard(chosen) : chosen
   if (specifications.length === 0) {
     // Vitest reports nothing for an empty run, and milon would wait forever.
     emit({ type: 'run_started', files: [], complete: true })
-    const outcome = vitest.config.passWithNoTests ? 'passed' : 'failed'
+    const outcome = vitest.config.passWithNoTests || (changed && found.length > 0) ? 'passed' : 'failed'
     emit({ type: 'run_finished', outcome, duration_ms: 0, errors: [] })
     return
   }

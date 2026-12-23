@@ -152,6 +152,150 @@ fn shards_run_every_file_once_in_both_engines() {
     assert_eq!(seen, all);
 }
 
+/// A project in a git repository of its own.
+struct Repository(String);
+
+impl Repository {
+    fn new(name: &str) -> Self {
+        let it = Self(format!("tmp-{name}"));
+        let _ = std::fs::remove_dir_all(it.path(""));
+        for (file, text) in [
+            ("vitest.config.mjs", "export default {}\n"),
+            ("package-lock.json", "{}\n"),
+            ("notes.md", "one\n"),
+            ("src/a.ts", "export const a = 1\n"),
+            ("src/b.ts", "export const b = 1\n"),
+            (
+                "a.test.ts",
+                "import { expect, it } from 'vitest'\nimport { a } from './src/a'\nit('a', () => expect(a).toBeDefined())\n",
+            ),
+            (
+                "b.test.ts",
+                "import { expect, it } from 'vitest'\nimport { b } from './src/b'\nit('b', () => expect(b).toBeDefined())\n",
+            ),
+        ] {
+            it.write(file, text);
+        }
+        it.git(&["init", "--quiet", "--initial-branch=main"]);
+        it.commit();
+        it
+    }
+
+    fn path(&self, file: &str) -> String {
+        format!("{FIXTURES}{}/{file}", self.0)
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = std::path::PathBuf::from(self.path(file));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn git(&self, args: &[&str]) {
+        let status = Command::new("git")
+            .current_dir(self.path(""))
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--message=x"]);
+    }
+
+    /// The exit code, the files that ran, and everything else that was said.
+    fn run(&self, args: &[&str]) -> (Option<i32>, Vec<String>, String) {
+        let output = milon(&self.0, &[args, &["--json"]].concat());
+        let mut files: Vec<_> = stdout(&output)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["type"] == "file_finished")
+            .map(|event| event["file"]["path"].as_str().unwrap().to_owned())
+            .collect();
+        files.sort();
+        (
+            output.status.code(),
+            files,
+            stdout(&output) + &stderr(&output),
+        )
+    }
+}
+
+impl Drop for Repository {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.path(""));
+    }
+}
+
+#[test]
+fn changed_runs_only_the_affected_tests() {
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let project = Repository::new(&format!("changed-{index}"));
+        let check = |args: &[&str], expected: &[&str], said: &str| {
+            let (code, files, text) = project.run(&[args, &[engine]].concat());
+            assert_eq!(files, expected, "{engine} {args:?} {text}");
+            assert_eq!(code, Some(0), "{engine} {args:?} {text}");
+            assert!(text.contains(said), "{engine} {args:?} {text}");
+        };
+        let nothing = "Nothing ran";
+        check(&["--changed"], &[], nothing);
+        project.write("notes.md", "two\n");
+        check(&["--changed"], &[], nothing);
+
+        project.write("src/a.ts", "export const a = 2\n");
+        check(&["--changed"], &["a.test.ts"], "");
+        // The filter still counts, and so does the part of this machine.
+        check(&["--changed", "b.test"], &[], nothing);
+        let parts: Vec<_> = ["--shard=1/2", "--shard=2/2"]
+            .iter()
+            .map(|shard| project.run(&["--changed", shard, engine]))
+            .collect();
+        assert!(parts.iter().all(|part| part.0 == Some(0)), "{parts:?}");
+        assert_eq!(parts[0].1.len() + parts[1].1.len(), 1, "{parts:?}");
+
+        project.git(&["checkout", "--quiet", "-b", "feature"]);
+        project.commit();
+        check(&["--changed"], &[], nothing);
+        check(&["--changed=main"], &["a.test.ts"], "");
+        project.write("src/b.ts", "export const b = 2\n");
+        check(&["--changed=main"], &["a.test.ts", "b.test.ts"], "");
+        check(&["--changed"], &["b.test.ts"], "");
+
+        project.commit();
+        project.write(
+            "c.test.ts",
+            "import { it } from 'vitest'\nit('c', () => {})\n",
+        );
+        check(&["--changed"], &["c.test.ts"], "");
+        project.commit();
+
+        let all = ["a.test.ts", "b.test.ts", "c.test.ts"];
+        project.write("package-lock.json", "{ }\n");
+        check(&["--changed"], &all, "package-lock.json changed, so every");
+        project.commit();
+        project.write("vitest.config.mjs", "export default { test: {} }\n");
+        check(&["--changed"], &all, "vitest.config.mjs changed, so every");
+
+        let (code, files, text) = project.run(&["--changed=no-such-branch", engine]);
+        assert_eq!((code, files.len()), (Some(2), 0), "{engine} {text}");
+        assert!(text.contains("no-such-branch"), "{engine} {text}");
+    }
+}
+
+/// Its test breaks, which is what the user has to know.
+#[test]
+fn a_deleted_file_runs_the_tests_that_need_it() {
+    let project = Repository::new("deleted");
+    std::fs::remove_file(project.path("src/a.ts")).unwrap();
+    let (code, files, text) = project.run(&["--changed", "--engine=native"]);
+    assert_eq!(files, ["a.test.ts"], "{text}");
+    assert_eq!(code, Some(1), "{text}");
+}
+
 #[test]
 fn junit_report_has_every_result() {
     let folder = std::env::temp_dir().join(format!("milon-junit-{}", std::process::id()));

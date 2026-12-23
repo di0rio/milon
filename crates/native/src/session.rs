@@ -119,6 +119,8 @@ pub struct Session {
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
     watcher: Option<Watcher>,
+    /// There are tests, but `settings.changed` can leave out all of them.
+    unaffected: bool,
     /// The config on disk does not load, so `config` is an older one.
     broken: bool,
     /// The packages that V8 compiled are on disk, for the Node.js in use.
@@ -228,6 +230,7 @@ impl Session {
             dynamic: BTreeMap::new(),
             unused: FxHashSet::default(),
             durations,
+            unaffected: false,
             broken: false,
             compiled: false,
             saving: None,
@@ -320,6 +323,13 @@ impl Session {
                 plan.push(Self::planned(index, project, &path, shown)?);
             }
         }
+        if files.is_empty()
+            && !plan.is_empty()
+            && let Some(changed) = self.settings.changed.clone()
+        {
+            self.unaffected = true;
+            self.keep_affected(&mut plan, &changed)?;
+        }
         if let Some(shard) = self.settings.shard {
             take_shard(&mut plan, shard);
         }
@@ -346,6 +356,68 @@ impl Session {
             kind: (index, environment),
             options,
         })
+    }
+
+    /// Leaves out the tests that load none of the changed files.
+    fn keep_affected(&mut self, plan: &mut Vec<Planned>, changed: &[String]) -> Result<(), String> {
+        if let Some(file) = changed.iter().find(|file| {
+            let path = PathBuf::from(file);
+            self.config.files.contains(&path) || self.config.global_setup.contains(&path)
+        }) {
+            let file = relative(&self.root, Path::new(file));
+            self.emit(Event::Warning {
+                message: format!("{file} changed, so every test runs."),
+            });
+            return Ok(());
+        }
+        self.load_graphs(plan)?;
+        let changed: FxHashSet<_> = changed.iter().cloned().collect();
+        // One that no test loads can be new, and then a glob can find it.
+        let came_or_went = changed.iter().any(|file| {
+            !Path::new(file).exists() || !self.graphs.values().any(|graph| graph.knows(file))
+        });
+        let affected = self.affected(plan.iter(), &changed, came_or_went);
+        plan.retain(|it| affected.contains(&it.file));
+        Ok(())
+    }
+
+    /// The test files that load one of `files`. When some file came or went, also those that
+    /// can find another one now.
+    fn affected<'a>(
+        &self,
+        tests: impl Iterator<Item = &'a Planned>,
+        files: &FxHashSet<String>,
+        came_or_went: bool,
+    ) -> BTreeSet<FileId> {
+        let changed: BTreeMap<_, FxHashSet<&str>> = self
+            .graphs
+            .iter()
+            .map(|(kind, graph)| {
+                let incomplete = came_or_went.then(|| graph.incomplete());
+                let files = files.iter().map(String::as_str);
+                (
+                    kind,
+                    files.chain(incomplete.into_iter().flatten()).collect(),
+                )
+            })
+            .collect();
+        tests
+            .filter(|it| {
+                let kind = (it.kind.0, has_dom(&it.kind.1));
+                let Some(graph) = self.graphs.get(&kind) else {
+                    return false;
+                };
+                let changed = &changed[&kind];
+                graph.reachable(self.entries(it)).iter().any(|id| {
+                    changed.contains(id)
+                        || id
+                            .split('?')
+                            .next()
+                            .is_some_and(|file| changed.contains(file))
+                })
+            })
+            .map(|it| it.file.clone())
+            .collect()
     }
 
     fn setup_files(&self, project: usize) -> impl Iterator<Item = String> + '_ {
@@ -377,7 +449,7 @@ impl Session {
         if complete {
             self.known.clear();
         }
-        let empty = plan.is_empty() && !update;
+        let empty = plan.is_empty() && !update && !self.unaffected;
         self.known
             .extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
         // The slowest first, so none is left alone at the end. New files count as slow.
@@ -1125,28 +1197,7 @@ impl Session {
                 !knows(&file) && self.unused.insert(file)
             };
         }
-        let mut run = BTreeSet::new();
-        for (&(project, dom), graph) in &self.graphs {
-            let mut changed: FxHashSet<&str> = files.iter().map(String::as_str).collect();
-            if came_or_went {
-                changed.extend(graph.incomplete());
-            }
-            for planned in self
-                .known
-                .values()
-                .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (project, dom))
-            {
-                if graph.reachable(self.entries(planned)).iter().any(|id| {
-                    changed.contains(id)
-                        || id
-                            .split('?')
-                            .next()
-                            .is_some_and(|file| changed.contains(file))
-                }) {
-                    run.insert(planned.file.clone());
-                }
-            }
-        }
+        let mut run = self.affected(self.known.values(), &files, came_or_went);
         let mut forgotten = Vec::new();
         for graph in self.graphs.values_mut() {
             forgotten.extend(if came_or_went {

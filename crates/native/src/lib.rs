@@ -17,7 +17,11 @@ mod transform;
 mod watch;
 mod worker;
 
-use std::{path::Path, time::Duration};
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use milon_protocol::{Command, Settings};
 use tokio::sync::mpsc;
@@ -41,6 +45,18 @@ impl Drop for Handle {
     }
 }
 
+/// The path without links, in the form that Node and git use too.
+pub fn real_path(path: &Path) -> io::Result<PathBuf> {
+    let path = std::fs::canonicalize(path)?;
+    // Neither understands the `\\?\` prefix of Windows.
+    Ok(
+        match path.to_str().and_then(|path| path.strip_prefix(r"\\?\")) {
+            Some(short) => short.into(),
+            None => path,
+        },
+    )
+}
+
 /// Starts the engine on its own thread, because compiling must not stop the interface.
 pub fn start(root: &Path, settings: Settings) -> Handle {
     let (commands, mut orders) = mpsc::unbounded_channel();
@@ -53,12 +69,7 @@ pub fn start(root: &Path, settings: Settings) -> Handle {
             .build()
             .expect("the system can start an async runtime");
         let result = runtime.block_on(async {
-            let root = std::fs::canonicalize(&root).map_err(|error| error.to_string())?;
-            // Node does not understand the `\\?\` prefix of Windows.
-            let root = match root.to_str().and_then(|root| root.strip_prefix(r"\\?\")) {
-                Some(short) => short.into(),
-                None => root,
-            };
+            let root = real_path(&root).map_err(|error| error.to_string())?;
             let mut session = session::Session::new(root, settings, sender.clone()).await?;
             let result = session.serve(&mut orders).await;
             // Vitest takes over, so what the setup started must end first.

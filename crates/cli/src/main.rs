@@ -1,3 +1,4 @@
+mod git;
 mod junit;
 mod report;
 
@@ -16,6 +17,8 @@ use milon_core::{
 };
 use milon_protocol::{Command, Event, Outcome, Settings, Shard};
 use milon_tui::app::App;
+
+use git::Changed;
 
 /// Run the tests of a JavaScript or TypeScript project.
 ///
@@ -58,6 +61,11 @@ struct Options {
     #[arg(long, value_name = "NUMBER")]
     bail: Option<usize>,
 
+    /// Run once, only the tests affected by what is not committed. With a branch or commit,
+    /// also by the commits since then
+    #[arg(long, value_name = "REF", num_args = 0..=1, require_equals = true)]
+    changed: Option<Option<String>>,
+
     /// Run once, only one part of the files, to split them between machines
     #[arg(long, value_name = "INDEX/COUNT")]
     shard: Option<Shard>,
@@ -85,7 +93,12 @@ struct Options {
 
 impl Options {
     fn runs_once(&self) -> bool {
-        self.json || self.coverage || self.update || self.junit.is_some() || self.shard.is_some()
+        self.json
+            || self.coverage
+            || self.update
+            || self.junit.is_some()
+            || self.shard.is_some()
+            || self.changed.is_some()
     }
 }
 
@@ -147,8 +160,19 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         EngineName::Native => Kind::Native,
         EngineName::Vitest => Kind::Vitest,
     };
+    let changed = match &options.changed {
+        Some(since) => match git::changed(root, since.as_deref())? {
+            Changed::Files(files) => Some(files),
+            Changed::Everything(file) => {
+                report::note(&format!("{file} changed, so every test runs."));
+                None
+            }
+        },
+        None => None,
+    };
     let settings = Settings {
         watch,
+        changed,
         bail: options.bail,
         shard: options.shard,
     };
@@ -264,6 +288,10 @@ async fn run(args: Options) -> Result<u8, String> {
             }
             None => "no test files found".to_owned(),
         });
+    }
+    if state.files.is_empty() && args.changed.is_some() {
+        // An empty run must not look like tests that passed.
+        report::note("Nothing ran: no test file here is affected by the changes.");
     }
     Ok(match outcome {
         Outcome::Passed if !engine.exited_cleanly() => {

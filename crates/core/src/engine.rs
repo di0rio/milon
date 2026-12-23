@@ -15,6 +15,8 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+pub use milon_native::real_path;
+
 /// Embedded so milon stays a single binary with nothing to install in the project.
 const VITEST_ADAPTER: &str = concat!(
     include_str!("../../native/src/reports.mjs"),

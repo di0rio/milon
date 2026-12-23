@@ -86,7 +86,9 @@ pub struct Settings {
     pub watch: bool,
     /// Stop after this many failed tests. `None` leaves it to the config, 0 never stops.
     pub bail: Option<usize>,
-    /// Run only one part of the files.
+    /// Run only the tests that load one of these files, as absolute paths with `/`.
+    pub changed: Option<Vec<String>>,
+    /// Run only one part of the files, after everything else chose them.
     pub shard: Option<Shard>,
 }
 
