@@ -44,6 +44,7 @@ fn run(filters: &[&str]) -> Command {
     Command::Run {
         files: vec![],
         filters: filters.iter().map(|&it| it.to_owned()).collect(),
+        changed: None,
         name_pattern: None,
         update: false,
     }

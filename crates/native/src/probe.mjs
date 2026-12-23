@@ -171,10 +171,12 @@ try {
     const pass_with_no_tests = !!vitest.config.passWithNoTests
     const vitestRoot = realpathSync(dirname(createRequire(`${root}/x.js`).resolve('vitest/package.json')))
     if (reports.junit) reports.junit = resolve(vitest.config.root, reports.junit)
+    // Vitest's own ones are the config and every `package.json`, which milon treats by itself.
+    const rerun_triggers = (vitest.config.forceRerunTriggers ?? []).filter(glob => !/package\.json|\{vitest,vite\}/.test(glob)).map(glob => glob.replace(/^\//, ''))
     const listed = vitest.vite.config.test?.projects ?? []
     // A new folder can match a pattern, and only Vitest knows which ones do.
     const cacheable = !listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
-    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, bail: vitest.config.bail ?? 0, projects, unsupported: unsupported ?? null })
+    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
   write({ broken: `a config that Vitest could not load here (${error.message})` })

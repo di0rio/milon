@@ -86,8 +86,6 @@ pub struct Settings {
     pub watch: bool,
     /// Stop after this many failed tests. `None` leaves it to the config, 0 never stops.
     pub bail: Option<usize>,
-    /// Run only the tests that load one of these files, as absolute paths with `/`.
-    pub changed: Option<Vec<String>>,
     /// Run only one part of the files, after everything else chose them.
     pub shard: Option<Shard>,
 }
@@ -124,6 +122,9 @@ pub enum Command {
         files: Vec<FileId>,
         /// Path filters. Empty runs every file.
         filters: Vec<String>,
+        /// Of the files that the filters leave, only those that load one of these. Absolute
+        /// paths, with `/`.
+        changed: Option<Vec<String>>,
         /// Regular expression matched against full test names.
         name_pattern: Option<String>,
         /// Writes snapshots that differ instead of failing.

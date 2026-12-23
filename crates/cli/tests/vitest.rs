@@ -300,9 +300,50 @@ fn changed_runs_only_the_affected_tests() {
 fn a_deleted_file_runs_the_tests_that_need_it() {
     let project = Repository::new("deleted");
     std::fs::remove_file(project.path("src/a.ts")).unwrap();
-    let (code, files, text) = project.run(&["--changed", "--engine=native"]);
-    assert_eq!(files, ["a.test.ts"], "{text}");
-    assert_eq!(code, Some(1), "{text}");
+    // Vitest cannot tell which test it was.
+    for (engine, expected) in ENGINES
+        .into_iter()
+        .zip([&["a.test.ts", "b.test.ts"][..], &["a.test.ts"]])
+    {
+        let (code, files, text) = project.run(&["--changed", engine]);
+        assert_eq!(files, expected, "{engine} {text}");
+        assert_eq!(code, Some(1), "{engine} {text}");
+    }
+}
+
+/// For files that tests read by themselves.
+#[test]
+fn a_rerun_trigger_of_the_config_runs_everything() {
+    let project = Repository::new("trigger");
+    project.write(
+        "vitest.config.mjs",
+        "export default { test: { forceRerunTriggers: ['**/data/**'] } }\n",
+    );
+    project.commit();
+    project.write("data/x.json", "{}\n");
+    for engine in ENGINES {
+        let (code, files, text) = project.run(&["--changed", engine]);
+        assert_eq!(files, ["a.test.ts", "b.test.ts"], "{engine} {text}");
+        assert_eq!(code, Some(0), "{engine} {text}");
+    }
+}
+
+/// Windows allows 32767 characters in a command line.
+#[test]
+fn many_changed_files_reach_both_engines() {
+    let project = Repository::new("many");
+    for index in 0..2000 {
+        project.write(
+            &format!("docs/a page with quite a long name in this folder {index}.md"),
+            "x\n",
+        );
+    }
+    project.write("src/a.ts", "export const a = 2\n");
+    for engine in ENGINES {
+        let (code, files, text) = project.run(&["--changed", engine]);
+        assert_eq!(files, ["a.test.ts"], "{engine} {text}");
+        assert_eq!(code, Some(0), "{engine} {text}");
+    }
 }
 
 #[test]

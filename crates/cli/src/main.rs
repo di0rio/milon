@@ -160,19 +160,8 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         EngineName::Native => Kind::Native,
         EngineName::Vitest => Kind::Vitest,
     };
-    let changed = match &options.changed {
-        Some(since) => match git::changed(root, since.as_deref())? {
-            Changed::Files(files) => Some(files),
-            Changed::Everything(file) => {
-                report::note(&format!("{file} changed, so every test runs."));
-                None
-            }
-        },
-        None => None,
-    };
     let settings = Settings {
         watch,
-        changed,
         bail: options.bail,
         shard: options.shard,
     };
@@ -190,6 +179,16 @@ async fn open(options: Options) -> Result<u8, String> {
 
 async fn run(args: Options) -> Result<u8, String> {
     let mut engine = start(&args, false)?;
+    let changed = match &args.changed {
+        Some(since) => match git::changed(&args.root, since.as_deref())? {
+            Changed::Files(files) => Some(files),
+            Changed::Everything(file) => {
+                report::note(&format!("{file} changed, so every test runs."));
+                None
+            }
+        },
+        None => None,
+    };
 
     let mut junit = args.junit.clone();
     let mut state = RunState::default();
@@ -231,6 +230,7 @@ async fn run(args: Options) -> Result<u8, String> {
                 let command = Command::Run {
                     files: vec![],
                     filters: args.filters.clone(),
+                    changed: changed.clone(),
                     name_pattern: args.test_name.clone(),
                     update: args.update,
                 };

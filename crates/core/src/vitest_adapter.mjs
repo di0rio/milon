@@ -1,6 +1,7 @@
 // Runs inside Node, started by engine.rs with the project root as the working directory.
 // Translates the Vitest Node API into the milon protocol (crates/protocol).
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
@@ -18,7 +19,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, bail, changed, shard } = JSON.parse(process.argv[1])
+const { watch, bail, shard } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -226,7 +227,7 @@ const cancel = () => {
 }
 
 /** The tests that load a file of `changed`. */
-async function affected(found, filters) {
+async function affected(changed, found, filters) {
   const everyTest = [vitest.vite, ...vitest.projects.map(({ vite }) => vite)]
     .flatMap(({ config }) => [config.configFile, ...config.configFileDependencies])
     .concat([vitest, ...vitest.projects].flatMap(({ config }) => [config.globalSetup ?? [], config.setupFiles ?? []].flat()))
@@ -235,6 +236,12 @@ async function affected(found, filters) {
   const file = changed.find(file => everyTest.includes(resolve(file)))
   if (file) {
     emit({ type: 'warning', message: `${toPath(file)} changed, so every test runs.` })
+    return found
+  }
+  // Vitest cannot tell which tests imported it.
+  const gone = changed.find(file => !existsSync(file))
+  if (gone) {
+    emit({ type: 'warning', message: `${toPath(gone)} is gone, so every test runs.` })
     return found
   }
   vitest.config.related = changed
@@ -257,7 +264,7 @@ function takeShard(specifications) {
 let lastRun
 
 async function run(command) {
-  const { files, filters, name_pattern, update } = command
+  const { files, filters, changed, name_pattern, update } = command
   // A small rerun must not decide what a config change runs later.
   lastRun = { ...command, files: [] }
   if (running) await cancel()
@@ -269,7 +276,7 @@ async function run(command) {
 
   // This also fills the cache that `getModuleSpecifications` reads.
   const found = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
-  const chosen = changed && files.length === 0 ? await affected(found, filters) : found
+  const chosen = changed && files.length === 0 ? await affected(changed, found, filters) : found
   const specifications =
     files.length > 0
       ? files.flatMap(({ path, project = '' }) =>

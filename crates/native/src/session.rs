@@ -82,6 +82,7 @@ struct Run {
 
 struct Selection {
     filters: Vec<String>,
+    changed: Option<Vec<String>>,
     pattern: Option<String>,
 }
 
@@ -119,7 +120,7 @@ pub struct Session {
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
     watcher: Option<Watcher>,
-    /// There are tests, but `settings.changed` can leave out all of them.
+    /// There are tests, but `selection.changed` can leave out all of them.
     unaffected: bool,
     /// The config on disk does not load, so `config` is an older one.
     broken: bool,
@@ -223,6 +224,7 @@ impl Session {
             run: None,
             selection: Selection {
                 filters: vec![],
+                changed: None,
                 pattern: None,
             },
             known: BTreeMap::new(),
@@ -270,8 +272,8 @@ impl Session {
                         None => commands.recv().await,
                     }
                 } => match command {
-                    Some(Command::Run { files, filters, name_pattern, update }) => {
-                        self.selection = Selection { filters, pattern: name_pattern };
+                    Some(Command::Run { files, filters, changed, name_pattern, update }) => {
+                        self.selection = Selection { filters, changed, pattern: name_pattern };
                         self.abandon();
                         let complete = files.is_empty();
                         let plan = self.plan(&files)?;
@@ -323,9 +325,10 @@ impl Session {
                 plan.push(Self::planned(index, project, &path, shown)?);
             }
         }
+        self.unaffected = false;
         if files.is_empty()
             && !plan.is_empty()
-            && let Some(changed) = self.settings.changed.clone()
+            && let Some(changed) = self.selection.changed.clone()
         {
             self.unaffected = true;
             self.keep_affected(&mut plan, &changed)?;
@@ -360,9 +363,13 @@ impl Session {
 
     /// Leaves out the tests that load none of the changed files.
     fn keep_affected(&mut self, plan: &mut Vec<Planned>, changed: &[String]) -> Result<(), String> {
+        let triggers = Matcher::new(&self.config.rerun_triggers, &[])
+            .map_err(|glob| format!("the file pattern {glob}"))?;
         if let Some(file) = changed.iter().find(|file| {
             let path = PathBuf::from(file);
-            self.config.files.contains(&path) || self.config.global_setup.contains(&path)
+            self.config.files.contains(&path)
+                || self.config.global_setup.contains(&path)
+                || triggers.is_test(file.trim_start_matches('/'))
         }) {
             let file = relative(&self.root, Path::new(file));
             self.emit(Event::Warning {

@@ -239,6 +239,7 @@ impl App {
         Effect::Send(Command::Run {
             files: vec![],
             filters: self.filters.clone(),
+            changed: None,
             name_pattern: self.name_pattern.clone(),
             update: false,
         })
@@ -262,6 +263,7 @@ impl App {
         Some(Effect::Send(Command::Run {
             files,
             filters: self.filters.clone(),
+            changed: None,
             name_pattern: self.name_pattern.clone(),
             update: false,
         }))
