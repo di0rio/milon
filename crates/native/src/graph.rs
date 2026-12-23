@@ -16,7 +16,7 @@ use crate::{
     expand,
     glob::slashes,
     resolve::{PackageResolver, SourceResolver, Target, Tsconfigs, is_builtin},
-    transform::{self, JsxSettings, Package, Request},
+    transform::{self, Package, Request},
 };
 
 /// One file of the project, as a worker needs it.
@@ -44,7 +44,6 @@ pub struct Graph {
     project: Arc<Project>,
     resolver: SourceResolver,
     tsconfigs: Tsconfigs,
-    jsx: JsxSettings,
     modules: FxHashMap<String, Arc<Module>>,
 }
 
@@ -112,10 +111,6 @@ impl Graph {
             resolver: SourceResolver::new(&project, options)
                 .map_err(|pattern| format!("the pattern {pattern} in the config"))?,
             tsconfigs: Tsconfigs::default(),
-            jsx: JsxSettings {
-                runtime: project.jsx.runtime.clone(),
-                import_source: project.jsx.import_source.clone(),
-            },
             modules: FxHashMap::default(),
             project,
         })
@@ -321,7 +316,7 @@ impl Graph {
         let result = transform::source(
             path,
             &text,
-            &self.jsx,
+            &self.project.jsx,
             tsconfig.as_ref().map(|it| &it.compiler_options),
             &files,
             |specifier| self.link(&mut module, path, specifier),

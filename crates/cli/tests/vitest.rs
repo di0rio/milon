@@ -680,6 +680,16 @@ fn failing_teardown_fails_the_run() {
 }
 
 #[test]
+fn classic_jsx_uses_the_factory_of_the_project() {
+    for engine in ENGINES {
+        let output = milon("classic-jsx", &[engine]);
+        let (text, errors) = (stdout(&output), stderr(&output));
+        assert!(text.contains("Files  3 passed"), "{engine} {text}");
+        assert_eq!(errors, "", "{engine}");
+    }
+}
+
+#[test]
 fn a_missed_coverage_threshold_fails_the_run() {
     for engine in ENGINES {
         let output = milon("coverage", &[engine]);

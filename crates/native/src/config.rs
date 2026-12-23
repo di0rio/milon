@@ -75,7 +75,11 @@ pub struct Project {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Jsx {
     pub runtime: Option<String>,
+    /// The runtime when neither the config nor `tsconfig.json` names one.
+    pub default_runtime: String,
     pub import_source: Option<String>,
+    pub pragma: Option<String>,
+    pub pragma_frag: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

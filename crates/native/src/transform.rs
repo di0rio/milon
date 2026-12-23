@@ -21,7 +21,7 @@ use oxc_sourcemap::SourceMap;
 use oxc_transformer_plugins::ModuleRunnerTransform;
 use serde::{Deserialize, Serialize};
 
-use crate::expand;
+use crate::{config::Jsx, expand};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,16 +66,11 @@ pub enum Error {
     Unsupported(String),
 }
 
-pub struct JsxSettings {
-    pub runtime: Option<String>,
-    pub import_source: Option<String>,
-}
-
 /// `resolve` returns what to import instead, or `None` to keep the text.
 pub fn source(
     path: &Path,
     text: &str,
-    jsx: &JsxSettings,
+    jsx: &Jsx,
     typescript: Option<&CompilerOptions>,
     files: &expand::Files<'_>,
     mut resolve: impl FnMut(&str) -> Option<String>,
@@ -169,23 +164,33 @@ pub fn syntax_at(message: String, offset: usize, text: &str) -> Error {
     }
 }
 
-fn options(jsx: &JsxSettings, typescript: Option<&CompilerOptions>) -> TransformOptions {
+fn options(jsx: &Jsx, typescript: Option<&CompilerOptions>) -> TransformOptions {
     let mut options = TransformOptions::default();
     options.helper_loader.mode = HelperLoaderMode::External;
     options.jsx.development = true;
     options.jsx.jsx_plugin = true;
     options.jsx.import_source = jsx.import_source.clone();
+    options.jsx.pragma = jsx.pragma.clone();
+    options.jsx.pragma_frag = jsx.pragma_frag.clone();
     let mut runtime = jsx.runtime.clone();
     if let Some(ts) = typescript {
         // These win only when the Vite config says nothing, as in Vite.
-        if runtime.is_none() && ts.jsx.as_deref() == Some("react") {
-            runtime = Some("classic".into());
+        if runtime.is_none() {
+            runtime = match ts.jsx.as_deref() {
+                Some("react") => Some("classic".into()),
+                Some("react-jsx" | "react-jsxdev") => Some("automatic".into()),
+                _ => None,
+            };
         }
         if options.jsx.import_source.is_none() {
             options.jsx.import_source = ts.jsx_import_source.clone();
         }
-        options.jsx.pragma = ts.jsx_factory.clone();
-        options.jsx.pragma_frag = ts.jsx_fragment_factory.clone();
+        if options.jsx.pragma.is_none() {
+            options.jsx.pragma = ts.jsx_factory.clone();
+        }
+        if options.jsx.pragma_frag.is_none() {
+            options.jsx.pragma_frag = ts.jsx_fragment_factory.clone();
+        }
         options.typescript.only_remove_type_imports = ts.verbatim_module_syntax == Some(true);
         options.decorator.legacy = ts.experimental_decorators == Some(true);
         options.decorator.emit_decorator_metadata = ts.emit_decorator_metadata == Some(true);
@@ -202,9 +207,8 @@ fn options(jsx: &JsxSettings, typescript: Option<&CompilerOptions>) -> Transform
             options.typescript.remove_class_fields_without_initializer = true;
         }
     }
-    if runtime.as_deref() == Some("classic") {
+    if runtime.as_ref().unwrap_or(&jsx.default_runtime) == "classic" {
         options.jsx.runtime = JsxRuntime::Classic;
-        options.jsx.import_source = None;
     } else {
         // The automatic runtime rejects them.
         options.jsx.pragma = None;

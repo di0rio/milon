@@ -68,17 +68,18 @@ function coverageBlocker({ provider, autoAttachSubprocess }) {
   return null
 }
 
-// Settings of Vite's compiler that the Rust one does not read. JSX runtime and import
-// source are read, and Vitest itself sets the target.
+// Settings of Vite's compiler that the Rust one does not read. `jsxOptions` reads the ones
+// for JSX, and Vitest itself sets the target.
 function compilerSetting(vite) {
   for (const name of ['oxc', 'esbuild']) {
     const options = vite[name]
     if (!options) continue
-    for (const key of ['define', 'inject', 'jsxInject', 'banner', 'footer', 'drop', 'dropLabels', 'jsxFactory', 'jsxFragment', 'assumptions', 'decorator', 'typescript']) {
+    for (const key of ['define', 'inject', 'jsxInject', 'banner', 'footer', 'drop', 'dropLabels', 'assumptions', 'decorator', 'typescript']) {
       const value = options[key]
       if (value && (typeof value !== 'object' || Object.keys(value).length > 0)) return `${name}.${key}`
     }
-    for (const key of ['pragma', 'pragmaFrag']) if (options.jsx?.[key]) return `${name}.jsx.${key}`
+    // Vite 8 gives these names to Oxc, which does not do what they say.
+    if (typeof options.jsx === 'string' && (name === 'oxc' || options.jsx === 'preserve')) return `${name}.jsx: "${options.jsx}"`
     // Only targets this old change what the code does.
     if ([options.target ?? []].flat().some(target => /^es(3|5|6|20(1\d|2[01]))$/i.test(target))) return `${name}.target`
   }
@@ -123,8 +124,12 @@ function resolveOptions(environment, vite) {
 
 // Vite 8 compiles with Oxc and older versions with esbuild. Both can hold the JSX settings.
 function jsxOptions({ oxc, esbuild }) {
-  if (typeof oxc?.jsx === 'object') return { runtime: oxc.jsx.runtime ?? null, import_source: oxc.jsx.importSource ?? null }
-  return { runtime: esbuild?.jsx === 'automatic' ? 'automatic' : null, import_source: esbuild?.jsxImportSource ?? null }
+  const runtimes = { transform: 'classic', automatic: 'automatic' }
+  const older = { runtime: runtimes[esbuild?.jsx], importSource: esbuild?.jsxImportSource, pragma: esbuild?.jsxFactory, pragmaFrag: esbuild?.jsxFragment }
+  const { runtime, importSource, pragma, pragmaFrag } = oxc ? (oxc.jsx ?? {}) : older
+  // Without esbuild, a plugin compiles JSX, and the ones for React use the automatic runtime.
+  const default_runtime = !oxc && esbuild ? 'classic' : 'automatic'
+  return { runtime: runtime ?? null, default_runtime, import_source: importSource ?? null, pragma: pragma ?? null, pragma_frag: pragmaFrag ?? null }
 }
 
 try {
