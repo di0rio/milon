@@ -1741,7 +1741,7 @@ it('a new ES module', () => expect(require('./state.mjs').state.runs++).toBe(0))
     let files = [
         (
             "vitest.config.mjs",
-            "export default { test: { maxWorkers: 1, alias: { 'user-package': new URL('./lib/node_modules/user-package/index.js', import.meta.url).pathname } } }",
+            "import { fileURLToPath } from 'node:url'\nexport default { test: { maxWorkers: 1, alias: { 'user-package': fileURLToPath(new URL('./lib/node_modules/user-package/index.js', import.meta.url)) } } }",
         ),
         ("lib/node_modules/used-package/index.js", "exports.o = {}\n"),
         (
