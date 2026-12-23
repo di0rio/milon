@@ -153,7 +153,7 @@ Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 thre
 
 ### What still runs in Vitest
 
-milon switches to Vitest's own engine and says why when a project uses coverage, `import.meta.glob`, browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte), or Vitest 3. `--engine vitest` forces it.
+milon switches to Vitest's own engine and says why when a project uses coverage, browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte, or Babel and SWC plugins added to the React one), Vite compiler settings it does not read (`define`, `jsxInject`, old `target`s and the like), `server.deps.external`, or Vitest 3. `--engine vitest` forces it.
 
 ### The code
 

@@ -20,6 +20,8 @@ use oxc_resolver::CompilerOptions;
 use oxc_transformer_plugins::ModuleRunnerTransform;
 use serde::{Deserialize, Serialize};
 
+use crate::expand;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Request {
@@ -36,6 +38,8 @@ pub struct Source {
     pub map: String,
     /// Paths given to `vi.mock`, `vi.importActual` and similar, as written.
     pub mocks: Vec<String>,
+    /// Which files it loads depends on which files exist.
+    pub globbed: bool,
 }
 
 /// Code from a package.
@@ -72,6 +76,7 @@ pub fn source(
     text: &str,
     jsx: &JsxSettings,
     typescript: Option<&CompilerOptions>,
+    files: &expand::Files<'_>,
     mut resolve: impl FnMut(&str) -> Option<String>,
 ) -> Result<Source, Error> {
     let allocator = Allocator::default();
@@ -84,16 +89,13 @@ pub fn source(
     } else {
         kind
     };
+    let expanded = expand::expand(text, kind, files)?;
+    let globbed = expanded.is_some();
+    let text = expanded.as_deref().unwrap_or(text);
     let parsed = Parser::new(&allocator, text, kind).parse();
     let mut program = parsed.program;
     if let Some(error) = parsed.diagnostics.into_iter().next() {
         return Err(syntax(&error, text));
-    }
-
-    let mut check = Unsupported(None);
-    check.visit_program(&program);
-    if let Some(what) = check.0 {
-        return Err(Error::Unsupported(what));
     }
 
     let scoping = SemanticBuilder::new()
@@ -141,6 +143,7 @@ pub fn source(
             .map(|map| map.to_json_string())
             .unwrap_or_default(),
         mocks: mocks.0,
+        globbed,
     })
 }
 
@@ -149,10 +152,15 @@ fn syntax(error: &OxcDiagnostic, text: &str) -> Error {
         .labels
         .first()
         .map_or(0, |label| label.offset() as usize);
+    syntax_at(error.message.to_string(), offset, text)
+}
+
+/// The user's mistake at a byte of the text.
+pub fn syntax_at(message: String, offset: usize, text: &str) -> Error {
     let before = text.get(..offset).unwrap_or("");
     let line_start = before.rfind('\n').map_or(0, |at| at + 1);
     Error::Syntax {
-        message: error.message.to_string(),
+        message,
         line: before.matches('\n').count() as u32 + 1,
         column: before[line_start..].encode_utf16().count() as u32 + 1,
     }
@@ -200,32 +208,6 @@ fn options(jsx: &JsxSettings, typescript: Option<&CompilerOptions>) -> Transform
         options.jsx.pragma_frag = None;
     }
     options
-}
-
-/// Finds syntax that needs a Vite plugin this engine does not have.
-struct Unsupported(Option<String>);
-
-impl<'a> Visit<'a> for Unsupported {
-    fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Expression::StaticMemberExpression(member) = &call.callee
-            && let Expression::ImportMeta(_) = member.object
-            && member.property.name.starts_with("glob")
-        {
-            self.0 = Some("import.meta.glob".into());
-        }
-        walk::walk_call_expression(self, call);
-    }
-
-    fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {
-        // Vite turns `import(`./pages/${name}.ts`)` into a list of files.
-        if let Expression::TemplateLiteral(template) = &import.source
-            && !template.expressions.is_empty()
-            && template.quasis[0].value.raw.starts_with('.')
-        {
-            self.0 = Some("import() with a relative path built at run time".into());
-        }
-        walk::walk_import_expression(self, import);
-    }
 }
 
 const MOCK_CALLS: [&str; 6] = [

@@ -84,6 +84,30 @@ fn unhandled_error_fails_a_run_whose_tests_passed() {
     }
 }
 
+#[test]
+fn workers_start_where_vitest_was_started() {
+    for engine in ENGINES {
+        let output = milon("cwd", &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn settings_the_native_engine_does_not_read_fall_back() {
+    let output = milon("blocked", &["--engine=native", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Babel plugins in @vitejs/plugin-react"),
+        "{}",
+        stdout(&output)
+    );
+}
+
 /// `fixtures/parity` is full of traps: mocks, snapshots, state left behind by another file,
 /// errors of every kind.
 #[test]

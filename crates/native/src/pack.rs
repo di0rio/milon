@@ -39,6 +39,7 @@ fn stamp(path: &str) -> Option<(u64, u64)> {
 fn build() -> String {
     let mut hasher = FxBuildHasher.build_hasher();
     for source in [
+        include_str!("expand.rs"),
         include_str!("graph.rs"),
         include_str!("pack.rs"),
         include_str!("resolve.rs"),

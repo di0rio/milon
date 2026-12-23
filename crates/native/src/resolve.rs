@@ -196,11 +196,15 @@ impl SourceResolver {
         })
     }
 
-    pub fn resolve(&self, importer: &Path, specifier: &str) -> Option<Target> {
-        let aliased = self
-            .aliases
+    /// What the first matching alias turns the text into.
+    pub fn alias(&self, specifier: &str) -> Option<String> {
+        self.aliases
             .iter()
-            .find_map(|(find, to)| find.replace(specifier, to));
+            .find_map(|(find, to)| find.replace(specifier, to))
+    }
+
+    pub fn resolve(&self, importer: &Path, specifier: &str) -> Option<Target> {
+        let aliased = self.alias(specifier);
         let specifier = aliased.as_deref().unwrap_or(specifier);
         if specifier.starts_with("node:") {
             return Some(Target::Builtin);

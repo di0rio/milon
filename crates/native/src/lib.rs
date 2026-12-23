@@ -5,6 +5,7 @@
 //! warm, with the test runtime of the Vitest installed in the project.
 
 mod config;
+mod expand;
 mod glob;
 mod graph;
 mod pack;

@@ -1,0 +1,18 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`empties styles 1`] = `
+[
+  "",
+  "",
+  "",
+  "_box_2f1f1d",
+]
+`;
+
+exports[`names classes 1`] = `
+[
+  "_box_68a4bd",
+  "_a-b_68a4bd",
+  "_box_9ee0cf",
+]
+`;

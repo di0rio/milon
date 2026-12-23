@@ -3,6 +3,7 @@
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { serialize } from 'node:v8'
 
 process.execArgv = []
@@ -28,7 +29,7 @@ const COVERED = [
   /^tsconfig-paths/,
 ]
 // These start with `vite:` but compile code of their own.
-const COMPILERS = /^vite:(vue|svelte|solid|preact|legacy|mdx|marko)/
+const COMPILERS = /^vite:(vue|svelte|solid|preact|legacy|mdx|marko|react-compiler)/
 
 const HOOKS = ['resolveId', 'load', 'transform']
 
@@ -50,7 +51,60 @@ function blockers({ config }) {
   const define = Object.entries(vite.define ?? {}).find(([key, value]) => key !== value)
   if (define) return `the define "${define[0]}"`
   if (test.includeSource?.length > 0) return 'tests inside source files'
+  if (test.server?.deps?.external?.length > 0) return 'server.deps.external'
+  // The engine only looks at the length, which a single expression does not have.
+  if (test.css?.include instanceof RegExp) return 'test.css.include'
+  if (test.deps?.interopDefault === false) return 'deps.interopDefault: false'
+  if (vite.json?.namedExports === false || vite.json?.stringify === true) return 'custom json options'
+  if (vite.build?.dynamicImportVarsOptions?.include?.length > 0) return 'dynamicImportVarsOptions'
+  const setting = compilerSetting(vite)
+  if (setting) return setting
   if (test.experimental?.viteModuleRunner === false) return 'viteModuleRunner: false'
+}
+
+// Settings of Vite's compiler that the Rust one does not read. JSX runtime and import
+// source are read, and Vitest itself sets the target.
+function compilerSetting(vite) {
+  for (const name of ['oxc', 'esbuild']) {
+    const options = vite[name]
+    if (!options) continue
+    for (const key of ['define', 'inject', 'jsxInject', 'banner', 'footer', 'drop', 'dropLabels', 'jsxFactory', 'jsxFragment', 'assumptions', 'decorator', 'typescript']) {
+      const value = options[key]
+      if (value && (typeof value !== 'object' || Object.keys(value).length > 0)) return `${name}.${key}`
+    }
+    for (const key of ['pragma', 'pragmaFrag']) if (options.jsx?.[key]) return `${name}.jsx.${key}`
+    // Only targets this old change what the code does.
+    if ([options.target ?? []].flat().some(target => /^es(3|5|6|20(1\d|2[01]))$/i.test(target))) return `${name}.target`
+  }
+}
+
+// @vitejs/plugin-react and its SWC variant share their names with plugins that change
+// nothing, so only their own behaviour tells whether they run Babel or SWC plugins.
+async function customCompiler({ config }) {
+  const root = config.root
+  const babel = config.plugins.find(({ name }) => name === 'vite:react-babel')
+  const transform = babel?.transform?.handler ?? babel?.transform
+  if (transform) {
+    // Newer versions have no transform at all, and older ones return nothing without Babel plugins.
+    const context = { environment: { name: 'ssr', config: { consumer: 'server' } }, warn() {}, error(error) { throw error } }
+    const sample = 'const a: number = 1\nexport const b = () => <p>{a}</p>\n'
+    if (await transform.call(context, sample, `${root}/milon-sample.tsx`, { ssr: true })) return 'Babel plugins in @vitejs/plugin-react'
+  }
+  if (config.plugins.some(({ name }) => name === 'vite:react-swc')) {
+    // With `plugins`, the SWC variant of the build compiles by itself. Vite drops it here,
+    // so it is read from the config as written.
+    const fromVitest = createRequire(createRequire(`${root}/x.js`).resolve('vitest/package.json'))
+    const { loadConfigFromFile } = await import(pathToFileURL(fromVitest.resolve('vite')).href)
+    const loaded = config.configFile ? await loadConfigFromFile({ command: 'serve', mode: 'test' }, config.configFile, root, 'silent') : null
+    const written = await flatten([loaded?.config.plugins, config.inlineConfig?.plugins])
+    if (written.some(plugin => plugin.name === 'vite:react-swc' && plugin.apply === 'build' && plugin.transform)) return 'plugins in @vitejs/plugin-react-swc'
+  }
+}
+
+async function flatten(plugins) {
+  const value = await plugins
+  if (Array.isArray(value)) return (await Promise.all(value.map(flatten))).flat()
+  return value ? [value] : []
 }
 
 const pattern = value =>
@@ -81,10 +135,12 @@ try {
       const { vite, config: test } = project
       const { config } = vite
       unsupported ??= blockers({ config: { vite: config, test } })
+      unsupported ??= await customCompiler({ config })
       for (const file of [config.configFile, ...config.configFileDependencies]) if (file) files.add(file)
       for (const alias of config.resolve.alias) if (alias.customResolver) unsupported ??= 'an alias with customResolver'
       projects.push({
         name: project.name || null,
+        plain_class_names: test.css?.modules?.classNameStrategy === 'non-scoped',
         root: test.root,
         dir: test.dir ?? test.root,
         include: test.include,

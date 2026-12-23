@@ -6,8 +6,9 @@ use ignore::{WalkBuilder, WalkState};
 use regex::RegexSet;
 
 /// Translates one glob. Handles what test patterns use, including `?(c|m)`, which the
-/// common Rust glob crates do not.
-fn to_regex(glob: &str) -> Result<String, String> {
+/// common Rust glob crates do not. Without `dot`, wildcards skip names that start with a dot,
+/// as `import.meta.glob` does.
+pub fn to_regex(glob: &str, dot: bool) -> Result<String, String> {
     let glob = glob.strip_prefix("./").unwrap_or(glob);
     let chars: Vec<char> = glob.chars().collect();
     let mut out = String::from("^");
@@ -17,6 +18,7 @@ fn to_regex(glob: &str) -> Result<String, String> {
     let mut i = 0;
     while i < chars.len() {
         let next = chars.get(i + 1);
+        let starts_name = i == 0 || matches!(chars[i - 1], '/' | '{' | ',');
         match chars[i] {
             '!' if next == Some(&'(') => return Err(glob.to_owned()),
             c @ ('?' | '*' | '+' | '@') if next == Some(&'(') => {
@@ -31,7 +33,16 @@ fn to_regex(glob: &str) -> Result<String, String> {
             }
             '*' if next == Some(&'*') => {
                 let whole_segment = i == 0 || chars[i - 1] == '/';
-                if whole_segment && chars.get(i + 2) == Some(&'/') {
+                if !dot && whole_segment && chars.get(i + 2) == Some(&'/') {
+                    out.push_str("(?:[^/.][^/]*/)*");
+                    i += 2;
+                } else if !dot && whole_segment && i + 2 == chars.len() {
+                    out.push_str("(?:[^/.][^/]*(?:/[^/.][^/]*)*)?");
+                    i += 1;
+                } else if !dot {
+                    out.push_str("[^/]*");
+                    i += 1;
+                } else if whole_segment && chars.get(i + 2) == Some(&'/') {
                     out.push_str("(?:[^/]+/)*");
                     i += 2;
                 } else {
@@ -39,7 +50,9 @@ fn to_regex(glob: &str) -> Result<String, String> {
                     i += 1;
                 }
             }
+            '*' if !dot && starts_name => out.push_str("(?:[^/.][^/]*)?"),
             '*' => out.push_str("[^/]*"),
+            '?' if !dot && starts_name => out.push_str("[^/.]"),
             '?' => out.push_str("[^/]"),
             '|' if !groups.is_empty() => out.push('|'),
             ')' if !groups.is_empty() => out.push_str(groups.pop().unwrap()),
@@ -86,7 +99,7 @@ impl Matcher {
         let set = |globs: &[String]| {
             let patterns = globs
                 .iter()
-                .map(|glob| to_regex(glob))
+                .map(|glob| to_regex(glob, true))
                 .collect::<Result<Vec<_>, _>>()?;
             RegexSet::new(patterns).map_err(|_| globs.join(", "))
         };
@@ -208,6 +221,13 @@ mod tests {
         assert!(matches("src/*.ts", "src/a.ts"));
         assert!(!matches("src/*.ts", "src/x/a.ts"));
         assert!(matches("src/**", "src/x/a.ts"));
+    }
+
+    #[test]
+    fn without_dot_wildcards_skip_hidden_names() {
+        let regex = regex::Regex::new(&to_regex("**/*.ts", false).unwrap()).unwrap();
+        assert!(regex.is_match("a.ts") && regex.is_match("x/a.ts"));
+        assert!(!regex.is_match(".a.ts") && !regex.is_match(".x/a.ts"));
     }
 
     #[test]

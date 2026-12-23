@@ -469,14 +469,8 @@ impl Session {
         let id = self.next_worker;
         self.next_worker += 1;
         let exec_argv = &self.config.projects[kind.0].exec_argv;
-        let worker = Worker::start(
-            id,
-            kind,
-            &self.config.projects[0].root,
-            exec_argv,
-            &self.sender,
-        )
-        .map_err(|error| format!("Node.js did not start ({error})"))?;
+        let worker = Worker::start(id, kind, &self.root, exec_argv, &self.sender)
+            .map_err(|error| format!("Node.js did not start ({error})"))?;
         self.workers.push(worker);
         self.init_workers();
         Ok(())
