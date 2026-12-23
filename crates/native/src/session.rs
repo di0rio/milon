@@ -20,8 +20,9 @@ use crate::{
     glob::{Matcher, relative, slashes},
     graph::{Graph, Module},
     pack, probe,
-    resolve::Target,
+    resolve::{PackageResolver, Target},
     setup::{HOST, Host, Setup},
+    transform::Request,
     watch::Watcher,
     worker::{self, Job, Order, Reply, Worker},
 };
@@ -42,6 +43,8 @@ const IDLE_WORKERS: usize = 4;
 
 /// Editors write a file in several steps.
 const SETTLE: Duration = Duration::from_millis(40);
+
+const JSDOM: &str = "jsdom";
 
 /// About what a worker needs before its first test.
 const WORKER_START_MS: f64 = 300.0;
@@ -105,6 +108,8 @@ pub struct Session {
     /// Runs `globalSetup`, and its teardown at the end.
     host: Option<Host>,
     setup: Option<Setup>,
+    /// Vitest's own jsdom, once a test needs it.
+    jsdom: Option<String>,
     /// Orders that arrived during a teardown.
     later: VecDeque<Command>,
 }
@@ -185,6 +190,7 @@ impl Session {
             saving: None,
             host: None,
             setup: None,
+            jsdom: None,
             later: VecDeque::new(),
         })
     }
@@ -429,6 +435,13 @@ impl Session {
 
     fn prepare_packages(&mut self) -> Result<(), String> {
         let mut entries: Vec<_> = self.graphs.values().flat_map(Graph::packages).collect();
+        if self.known.values().any(|it| it.kind.1 == JSDOM) {
+            if self.jsdom.is_none() {
+                let vitest = self.config.vitest.join("dist/index.js");
+                self.jsdom = PackageResolver::default().resolve(&vitest, Request::Import, JSDOM);
+            }
+            entries.extend(self.jsdom.clone());
+        }
         entries.sort();
         entries.dedup();
         let packages = pack::prepare(&self.cache, &entries)
@@ -504,6 +517,7 @@ impl Session {
                 vitest: slashes(&self.config.vitest),
                 major: self.config.major(),
                 environment: &worker.kind.1,
+                environment_package: self.jsdom.as_deref().filter(|_| worker.kind.1 == JSDOM),
                 config: &project.config,
                 packages: &self.packages,
                 env: &setup.env,
@@ -961,6 +975,7 @@ impl Session {
                 || path.ends_with("tsconfig.json")
         }) {
             self.config = probe::read(&self.root, &self.cache).await?;
+            self.jsdom = None;
             self.graphs.clear();
             self.abandon();
             if !self.stop_setup(commands).await {

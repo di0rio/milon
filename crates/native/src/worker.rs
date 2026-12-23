@@ -30,6 +30,8 @@ pub enum Order<'a> {
         vitest: String,
         major: u32,
         environment: &'a str,
+        /// The file of the environment, when it is one of the packages.
+        environment_package: Option<&'a str>,
         config: &'a str,
         packages: &'a Path,
         /// Variables that `globalSetup` changed.

@@ -98,15 +98,15 @@ function importMeta(id) {
 }
 
 /** Runs a package file once per test file and returns its record. */
-function load(id) {
-  let record = loaded.get(id)
+function load(id, modules = loaded) {
+  let record = modules.get(id)
   if (record) {
     if (record.failed) throw record.error
     return record
   }
   const [kind, imports, requires, run] = packages[id]
   record = { kind, namespace: null, module: null }
-  loaded.set(id, record)
+  modules.set(id, record)
   try {
     if (kind === 'native') {
       const value = requireNative(id)
@@ -116,14 +116,14 @@ function load(id) {
         fromNode(id)
       }
     } else if (kind === 'cjs') {
-      runCommonJs(id, record, run, requires)
+      runCommonJs(id, record, run, requires, modules)
     } else {
       const namespace = (record.namespace = Object.create(null, { [Symbol.toStringTag]: { value: 'Module' } }))
       const define = (name, get) => lazy(namespace, name, get)
       const exportAll = from => {
         for (const key of Object.keys(from)) if (key !== 'default' && !(key in namespace)) lazy(namespace, key, () => from[key])
       }
-      run(namespace, importMeta(id), specifier => importNow(id, specifier, imports), importer(id, imports), exportAll, define)
+      run(namespace, importMeta(id), specifier => importNow(id, specifier, imports, modules), importer(id, imports, modules), exportAll, define)
     }
   } catch (error) {
     Object.assign(record, { failed: true, error })
@@ -132,24 +132,24 @@ function load(id) {
   return record
 }
 
-function runCommonJs(id, record, run, requires) {
+function runCommonJs(id, record, run, requires, modules) {
   const module = Object.create(Module.prototype)
   Object.assign(module, { id, filename: id, path: dirname(id), exports: {}, loaded: false, children: [] })
   lazy(module, 'paths', () => Module._nodeModulePaths(dirname(id)))
   record.module = module
   const require = specifier => {
     const to = requires[specifier]
-    if (to) return exportsOf(load(to))
+    if (to) return exportsOf(load(to, modules))
     if (isBuiltin(specifier) || natives.has(specifier)) return requireNative(id, specifier)
     // The path was built at run time, so Rust could not know it.
     const file = toId(id, specifier)
-    if (packages[file]) return exportsOf(load(file))
+    if (packages[file]) return exportsOf(load(file, modules))
     if (!/\.c?js$/.test(file)) {
       const value = nodeRequire(id)(specifier)
       if (value?.[Symbol.toStringTag] === 'Module') fromNode(file)
       return value
     }
-    if (loaded.has(file)) return loaded.get(file).module.exports
+    if (modules.has(file)) return modules.get(file).module.exports
     let compiled
     try {
       compiled = vm.compileFunction(readFileSync(file, 'utf8').replace(/^#!.*/, ''), ['exports', 'require', 'module', '__filename', '__dirname'], { filename: file })
@@ -159,14 +159,14 @@ function runCommonJs(id, record, run, requires) {
       return nodeRequire(id)(specifier)
     }
     const extra = { kind: 'cjs' }
-    loaded.set(file, extra)
-    runCommonJs(file, extra, compiled, {})
+    modules.set(file, extra)
+    runCommonJs(file, extra, compiled, {}, modules)
     return extra.module.exports
   }
   const node = nodeRequire(id)
   Object.assign(require, { resolve: node.resolve, cache: node.cache, extensions: node.extensions, main: undefined })
   module.require = require
-  run.call(module.exports, module.exports, require, module, id, dirname(id), importer(id, packages[id]?.[1] ?? {}))
+  run.call(module.exports, module.exports, require, module, id, dirname(id), importer(id, packages[id]?.[1] ?? {}, modules))
   module.loaded = true
 }
 
@@ -180,26 +180,26 @@ const exportsOf = record => {
 
 const namespaceOf = record => (record.namespace ??= toNamespace(record.module.exports))
 
-function importNow(id, specifier, imports) {
+function importNow(id, specifier, imports, modules) {
   // First, because a package can find a second copy of the test runtime.
   if (natives.has(specifier)) return natives.get(specifier)
   const to = imports[specifier]
-  if (to) return namespaceOf(load(to))
+  if (to) return namespaceOf(load(to, modules))
   if (isBuiltin(specifier)) return builtinNamespace(specifier)
   const error = new Error(`Cannot find package '${specifier}' imported from ${id}`)
   throw Object.assign(error, { code: 'ERR_MODULE_NOT_FOUND' })
 }
 
 /** `import()` inside a package. */
-const importer = (id, imports) => async specifier => {
+const importer = (id, imports, modules) => async specifier => {
   specifier = String(specifier)
   if (specifier.startsWith('file:')) specifier = fileURLToPath(specifier)
   if (natives.has(specifier)) return natives.get(specifier)
   const to = imports[specifier] ?? (packages[specifier] && specifier)
-  if (to && packages[to][0] !== 'native') return namespaceOf(load(to))
+  if (to && packages[to][0] !== 'native') return namespaceOf(load(to, modules))
   if (!to && isBuiltin(specifier)) return builtinNamespace(specifier)
   const file = to ?? toId(id, specifier)
-  if (!to && packages[file]) return namespaceOf(load(file))
+  if (!to && packages[file]) return namespaceOf(load(file, modules))
   fromNode(file)
   return import(pathToFileURL(file).href)
 }
@@ -217,6 +217,20 @@ async function loadPackages(path) {
   for (const id of preload) {
     await import(pathToFileURL(id).href).then(namespace => natives.set(id, namespace), () => {})
   }
+}
+
+/**
+ * jsdom is about 700 files, and reading them takes most of the time that a worker needs to
+ * start. Vitest imports it by itself, and finds this copy. It stays for all the test files.
+ */
+function loadEnvironment(id) {
+  try {
+    const { module } = load(id, new Map())
+    if (module) Module._cache[fileURLToPath(pathToFileURL(id))] = module
+  } catch {
+    // Node loads it, and reports what is wrong with it.
+  }
+  dirty = false
 }
 
 /** Keeps the functions that V8 already compiled. */
@@ -728,12 +742,13 @@ async function init(message) {
   }
   const url = path => pathToFileURL(`${vitestRoot}/dist/${path}`).href
   const environment = message.environment
-  const warm = ['jsdom', 'happy-dom'].includes(environment)
+  const warm = environment === 'happy-dom'
     ? import(pathToFileURL(createRequire(`${vitestRoot}/dist/x.js`).resolve(environment)).href).catch(() => {})
     : undefined
   ;[vitestWorker, vitestIndex] = await Promise.all([import(url('worker.js')), import(url('index.js')), warm])
   natives.set('vitest', vitestIndex)
   await loadPackages(message.packages)
+  if (message.environment_package) loadEnvironment(message.environment_package)
   vitestWorker.init({
     post: fromVitest,
     on: listener => vitestListeners.add(listener),
