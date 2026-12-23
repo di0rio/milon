@@ -43,3 +43,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       # Only Vitest 5 fails a run for its setup or teardown in the way that these two check.
       - run: cargo test -- ${{ matrix.vitest != 'locked' && '--skip failing_setup --skip failing_teardown' || '' }}
+      # Before Vite 8, other options hold the JSX settings.
+      - if: matrix.vitest != 'locked'
+        run: |
+          npm install --prefix fixtures --no-save vitest@${{ matrix.vitest }} @vitest/coverage-v8@${{ matrix.vitest }} vite@7
+          cargo test --test vitest classic_jsx
