@@ -12,6 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { deserialize } from 'node:v8'
 import vm from 'node:vm'
+import { isMainThread, parentPort } from 'node:worker_threads'
 
 process.execArgv = []
 const { setTimeout, setInterval, setImmediate, clearTimeout, clearImmediate } = globalThis
@@ -19,9 +20,9 @@ const exitProcess = process.exit.bind(process)
 const writeStdout = process.stdout.write.bind(process.stdout)
 const startFolder = process.cwd()
 // Orders come through the real one, which a test could read or pause. Tests get one that
-// never says anything, as in Vitest.
+// never says anything, as in Vitest. A thread gets its orders in another way.
 const orders = process.stdin
-{
+if (isMainThread) {
   const silent = Object.assign(new Socket(), { fd: 0 })
   Object.defineProperty(process, 'stdin', { configurable: true, enumerable: true, get: () => silent })
 }
@@ -37,6 +38,8 @@ let vitestRoot
 let vitestIndex
 /** The project's compiled files, by id. */
 const sources = new Map()
+/** What the addresses in code from Vite stand for. They mean the same in every file. */
+const addresses = new Map()
 
 // ---- Packages ----------------------------------------------------------------------------
 
@@ -296,6 +299,7 @@ function addModules(modules) {
     const old = evaluated?.getModuleById(module.id)
     if (old) evaluated.invalidateModule(old)
     sources.set(module.id, module)
+    for (const text in module.resolved) if (/^[/\0]/.test(text)) addresses.set(text, module.resolved[text])
   }
 }
 
@@ -313,7 +317,7 @@ function fetched(id) {
   if (module) {
     if (module.error) {
       const [line, column] = module.error_at ?? [1, 1]
-      throw at(Object.assign(new Error(module.error), { name: 'SyntaxError' }), id, line, column)
+      throw at(Object.assign(new Error(module.error), { name: module.error_name ?? 'SyntaxError' }), id, line, column)
     }
     const { code, map } = module
     const inline = map && setup.major < 5
@@ -349,10 +353,16 @@ const target = id => (isBuiltin(id) ? { file: id, id, url: id.startsWith('node:'
 let file
 let tasks = new Map()
 let reported = new Set()
+/** Names of the snapshots that no test of the file uses. */
+let obsolete = []
+/** Logs that show up only when their test fails. */
+const quiet = new Map()
 
 const server = {
   async fetch(id, importer) {
-    id = id.replace(/^\/@id\//, '')
+    // Code from Vite asks by addresses of its server.
+    const plain = id.replace(/^\/@id\//, '').replace('__x00__', '\0')
+    id = addresses.get(id) ?? addresses.get(plain) ?? plain
     const known = fetched(id)
     if (known) return known
     const { modules, target: to } = await ask({ type: 'load', id, importer: importer ?? null })
@@ -386,8 +396,21 @@ const server = {
   onTaskUpdate(_packs, events) {
     for (const [id, name] of events) if (name === 'test-finished' && tasks.has(id)) reportTest(tasks.get(id))
   },
-  onUserConsoleLog({ type, content }) {
-    emit({ type: 'log', stream: type, text: clean(content).trimEnd(), file: job.file })
+  onUserConsoleLog({ type, content, taskId }) {
+    if (setup.silent === 'yes') return
+    const log = { type: 'log', stream: type, text: clean(content).trimEnd(), file: job.file }
+    if (setup.silent === 'no') emit(log)
+    else quiet.set(taskId, [...(quiet.get(taskId) ?? []), log])
+  },
+  onAsyncLeaks(leaks) {
+    const texts = leaks.map(({ type, stack }) => {
+      const [at] = toStack({ stack })
+      return at && `${type} leaking in ${job.file.path} at ${at.path}:${at.line}:${at.column}`
+    })
+    for (const message of new Set(texts)) if (message) emit({ type: 'warning', message })
+  },
+  snapshotSaved({ uncheckedKeys }) {
+    obsolete = uncheckedKeys.map(clean)
   },
   onUnhandledError(error) {
     send({ type: 'unhandled', error: { path: job?.file.path ?? null, error: toError(error) } })
@@ -449,6 +472,7 @@ function reportTest(test) {
   const path = [clean(test.name)]
   for (let suite = test.suite; suite && suite !== file; suite = suite.suite) path.unshift(clean(suite.name))
   const status = toStatus(test)
+  if (status === 'failed') printQuiet(test.id)
   emit({
     type: 'test_finished',
     file: job.file,
@@ -459,8 +483,20 @@ function reportTest(test) {
       duration_ms: test.result?.duration ?? 0,
       flaky: status === 'passed' && (test.result?.retryCount ?? 0) > 0,
       errors: (test.result?.errors ?? []).map(toError),
+      kind: test.mode === 'todo' ? 'todo' : test.fails && status === 'passed' ? 'expected_failure' : 'usual',
+      note: test.result?.note ? clean(test.result.note) : null,
+      annotations: (test.annotations ?? []).map(({ type, message, location }) => ({
+        kind: clean(type),
+        message: clean(message),
+        at: location ? { path: toPath(location.file), line: location.line, column: location.column } : null,
+      })),
     },
   })
+}
+
+function printQuiet(id) {
+  for (const log of quiet.get(id) ?? []) emit(log)
+  quiet.delete(id)
 }
 
 function reportFile(failure) {
@@ -472,11 +508,14 @@ function reportFile(failure) {
     if (!file || [...tasks.values()].some(task => task.type === 'test' && toStatus(task) === 'skipped')) return send({ type: 'cut' })
   }
   for (const task of tasks.values()) if (task.type === 'test') reportTest(task)
+  const status = errors.length > 0 ? 'failed' : file ? toStatus(file) : 'failed'
+  if (status === 'failed') for (const task of tasks.values()) if (task.type === 'suite') printQuiet(task.id)
   emit({
     type: 'file_finished',
     file: job.file,
-    status: errors.length > 0 ? 'failed' : file ? toStatus(file) : 'failed',
+    status,
     errors,
+    obsolete,
     timings: {
       environment: job.environmentTime,
       setup: file?.setupDuration ?? 0,
@@ -628,7 +667,8 @@ function keepSettings() {
   const dns = process.getBuiltinModule('dns')
   const [umask, title, maxListeners, order] = [process.umask(), process.title, events.defaultMaxListeners, dns.getDefaultResultOrder()]
   return () => {
-    process.umask(umask)
+    // A thread shares it with the process, and cannot change it.
+    if (isMainThread) process.umask(umask)
     if (process.title !== title) process.title = title
     events.defaultMaxListeners = maxListeners
     dns.setDefaultResultOrder(order)
@@ -818,7 +858,7 @@ async function init(message) {
     poolId: message.worker,
     workerId: message.worker,
     options: { reportMemory: false },
-    context: { environment: { name: message.environment, options: null }, config, pool: 'forks' },
+    context: { environment: { name: message.environment, options: null }, config, pool: isMainThread ? 'forks' : 'threads' },
   })
   send({ type: 'ready', compiled: packageScript.cachedDataRejected === false })
 }
@@ -828,6 +868,8 @@ async function run(message) {
   file = undefined
   tasks = new Map()
   reported = new Set()
+  obsolete = []
+  quiet.clear()
   loaded = new Map()
   const environmentVariables = { ...process.env }
   const restoreSettings = keepSettings()
@@ -841,13 +883,15 @@ async function run(message) {
     config.snapshotOptions.updateSnapshot = job.update ? 'all' : (setup.updateSnapshot ??= config.snapshotOptions.updateSnapshot)
     setup.pattern ??= [config.testNamePattern]
     config.testNamePattern = job.pattern ? new RegExp(job.pattern) : setup.pattern[0]
+    setup.locations ??= [config.includeTaskLocation]
+    config.includeTaskLocation = job.lines.length > 0 || setup.locations[0]
     context.environment = { name: setup.environment, options: job.environment_options }
     const startedAt = performance.now()
     teardown = await vitestWorker.setupEnvironment(context)
     job.environmentTime = performance.now() - startedAt
     const { error } = await request({
       type: 'run',
-      context: { files: [{ filepath: job.path }], providedContext: deserialize(Buffer.from(setup.provided, 'base64')), environment: context.environment, workerId: setup.worker, invalidates: [] },
+      context: { files: [{ filepath: job.path, testLocations: job.lines.length > 0 ? job.lines : undefined }], providedContext: deserialize(Buffer.from(setup.provided, 'base64')), environment: context.environment, workerId: setup.worker, invalidates: [] },
     })
     failure = error
   } catch (error) {
@@ -894,12 +938,15 @@ const actions = {
   },
 }
 
-const input = createInterface({ input: orders })
-input.on('line', line => {
+function obey(line) {
   const message = JSON.parse(line)
   Promise.resolve(actions[message.type](message)).catch(error => {
     send({ type: 'broken', message: clean(error?.stack ?? error) })
   })
-})
-// milon is gone. Do not outlive it.
-input.on('close', () => exitProcess(1))
+}
+if (isMainThread) {
+  // When it closes, milon is gone. Do not outlive it.
+  createInterface({ input: orders }).on('line', obey).on('close', () => exitProcess(1))
+} else {
+  parentPort.on('message', obey)
+}

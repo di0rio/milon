@@ -8,7 +8,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { root, watch, projects } = JSON.parse(process.argv[1])
+const { root, watch, projects, options } = JSON.parse(process.argv[1])
 // The leading newline ends any partial line that other code left on stdout.
 const send = message => process.stdout.write(`\n\x1e${JSON.stringify(message)}\n`)
 // Exit from the callback: on Windows, pipes are asynchronous and would lose the last lines.
@@ -19,7 +19,7 @@ const asked = new Promise(done => process.stdin.on('end', done).on('error', done
 let vitest
 try {
   const { createVitest } = await import('vitest/node')
-  vitest = await createVitest('test', { root, watch, reporters: [{}] }, {})
+  vitest = await createVitest('test', { root, watch, reporters: [{}], ...options }, {})
   const before = { ...process.env }
   // Vitest adds the root project by itself.
   const wanted = vitest.projects.filter(project => !projects || projects.includes(project.name))

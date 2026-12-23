@@ -210,6 +210,7 @@ mod tests {
                 // Tests that passed after a retry keep their errors.
                 flaky: status == Status::Passed,
                 errors,
+                ..TestReport::default()
             },
         };
         let mut state = RunState::default();
@@ -217,6 +218,7 @@ mod tests {
             Event::RunStarted {
                 files: vec![id("a.test.ts"), id("never.test.ts")],
                 complete: true,
+                joins: false,
             },
             Event::Log {
                 stream: Stream::Stdout,
@@ -234,6 +236,7 @@ mod tests {
                     tests: 3.0,
                     ..Timings::default()
                 },
+                obsolete: vec![],
             },
         ] {
             state.apply(&event);

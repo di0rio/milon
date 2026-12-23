@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use milon_protocol::{Command, Event, Outcome, PROTOCOL_VERSION, Settings, Stream, decode_event};
+use milon_protocol::{
+    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Settings, Stream, UnhandledError,
+    decode_event,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin},
@@ -41,14 +44,130 @@ pub enum Kind {
 
 pub struct Engine {
     inner: Inner,
+    /// Runs the projects that the native engine cannot, next to it.
+    side: Option<Side>,
     /// Comes before what the engine says.
     pending: Option<Event>,
+}
+
+/// Vitest with some of the projects. Whoever reads the events sees a single run.
+struct Side {
+    process: Box<Process>,
+    projects: Vec<String>,
+    gone: bool,
+    /// How many runs the native engine and this one still have to finish.
+    owed: [usize; 2],
+    /// Whether some file runs in the current run, in each of them.
+    has_files: [bool; 2],
+    /// The run that both work on was announced.
+    open: bool,
+    /// What the first one said at its end.
+    ended: Option<(Outcome, f64, Vec<UnhandledError>)>,
+}
+
+impl Side {
+    /// `None` when there is nothing to tell yet. `from` is 0 for the native engine.
+    fn merge(&mut self, from: usize, event: Event) -> Option<Event> {
+        match event {
+            Event::Ready { .. } if from == 1 => None,
+            Event::RunStarted {
+                files, complete, ..
+            } => {
+                // Nobody asked for it, so a file changed.
+                if self.owed[from] == 0 {
+                    self.owed[from] = 1;
+                    self.open &= self.owed[1 - from] > 0;
+                }
+                let joins = std::mem::replace(&mut self.open, true);
+                if !joins {
+                    self.has_files = [false; 2];
+                    self.ended = None;
+                }
+                self.has_files[from] = !files.is_empty();
+                Some(Event::RunStarted {
+                    files,
+                    complete,
+                    joins,
+                })
+            }
+            Event::RunFinished {
+                mut outcome,
+                duration_ms,
+                errors,
+            } => {
+                self.owed[from] = self.owed[from].saturating_sub(1);
+                // No test file is only a failure when the other one has none either.
+                if outcome == Outcome::Failed && !self.has_files[from] && errors.is_empty() {
+                    let other_waits = self.owed[1 - from] > 0 && self.ended.is_none();
+                    if other_waits || self.has_files[1 - from] {
+                        outcome = Outcome::Passed;
+                    }
+                }
+                let all = match self.ended.take() {
+                    None => (outcome, duration_ms, errors),
+                    Some((other, time, mut others)) => {
+                        others.extend(errors);
+                        let worst = [Outcome::Interrupted, Outcome::Failed]
+                            .into_iter()
+                            .find(|it| [outcome, other].contains(it));
+                        let worst = worst.unwrap_or(Outcome::Passed);
+                        (worst, time.max(duration_ms), others)
+                    }
+                };
+                if self.owed != [0, 0] {
+                    self.ended = Some(all);
+                    return None;
+                }
+                self.open = false;
+                Some(Event::RunFinished {
+                    outcome: all.0,
+                    duration_ms: all.1,
+                    errors: all.2,
+                })
+            }
+            event => Some(event),
+        }
+    }
+
+    /// The part of an order for the native engine and for this one.
+    fn divide(&mut self, command: &Command) -> [Option<Command>; 2] {
+        let Command::Run {
+            files,
+            filters,
+            changed,
+            name_pattern,
+            update,
+        } = command
+        else {
+            return [Some(command.clone()), Some(command.clone())];
+        };
+        self.open = false;
+        [false, true].map(|side| {
+            let is_mine = |file: &&FileId| {
+                let project = file.project.as_ref();
+                project.is_some_and(|it| self.projects.contains(it)) == side
+            };
+            let mine: Vec<_> = files.iter().filter(is_mine).cloned().collect();
+            // An empty list would mean every file.
+            if mine.is_empty() && !files.is_empty() {
+                return None;
+            }
+            self.owed[usize::from(side)] += 1;
+            Some(Command::Run {
+                files: mine,
+                filters: filters.clone(),
+                changed: changed.clone(),
+                name_pattern: name_pattern.clone(),
+                update: *update,
+            })
+        })
+    }
 }
 
 enum Inner {
     Process(Box<Process>),
     Native {
-        handle: milon_native::Handle,
+        handle: Box<milon_native::Handle>,
         /// What to start instead.
         root: PathBuf,
         settings: Settings,
@@ -66,7 +185,7 @@ impl Engine {
         let inner = match kind {
             Kind::Vitest => Inner::Process(Box::new(Process::vitest(root, &settings)?)),
             Kind::Native => Inner::Native {
-                handle: milon_native::start(root, settings.clone()),
+                handle: Box::new(milon_native::start(root, settings.clone())),
                 root: root.to_owned(),
                 settings,
                 sent: Vec::new(),
@@ -77,6 +196,7 @@ impl Engine {
         };
         Ok(Self {
             inner,
+            side: None,
             pending: None,
         })
     }
@@ -88,24 +208,99 @@ impl Engine {
         }
         let (reason, was_ready) = match &mut self.inner {
             Inner::Process(process) => return process.next_event().await,
-            Inner::Native { done: true, .. } => return None,
             Inner::Native {
                 handle,
+                root,
+                settings,
+                sent,
                 ready,
                 done,
                 failed,
-                ..
             } => loop {
-                match handle.outputs.recv().await {
+                let side_waits = self.side.as_ref().is_some_and(|side| !side.gone);
+                if *done && !side_waits {
+                    return None;
+                }
+                let output = tokio::select! {
+                    output = handle.outputs.recv(), if !*done => output,
+                    event = async { self.side.as_mut().unwrap().process.next_event().await }, if side_waits => {
+                        let side = self.side.as_mut().unwrap();
+                        let Some(event) = event else {
+                            side.gone = true;
+                            // Its runs will never end.
+                            if side.owed[1] > 0 {
+                                return Some(Event::Fatal {
+                                    message: "Vitest stopped before its projects finished".into(),
+                                });
+                            }
+                            continue;
+                        };
+                        match side.merge(1, event) {
+                            Some(event) => return Some(event),
+                            None => continue,
+                        }
+                    }
+                };
+                match output {
                     Some(milon_native::Output::Event(event)) => {
                         *ready |= matches!(event, Event::Ready { .. });
-                        return Some(event);
+                        let event = match &mut self.side {
+                            Some(side) => side.merge(0, event),
+                            None => Some(event),
+                        };
+                        match event {
+                            Some(event) => return Some(event),
+                            None => continue,
+                        }
+                    }
+                    Some(milon_native::Output::Left(left)) => {
+                        let mut settings = settings.clone();
+                        settings
+                            .options
+                            .insert("project".into(), left.projects.clone().into());
+                        let process = match Process::vitest(root, &settings) {
+                            Ok(process) => process,
+                            Err(error) => {
+                                return Some(Event::Fatal {
+                                    message: format!("could not start Node.js: {error}"),
+                                });
+                            }
+                        };
+                        let message = format!(
+                            "{} {} with Vitest's own engine, because of {}.",
+                            left.projects.join(", "),
+                            if left.projects.len() == 1 {
+                                "runs"
+                            } else {
+                                "run"
+                            },
+                            left.reason
+                        );
+                        let side = self.side.insert(Side {
+                            process: Box::new(process),
+                            projects: left.projects,
+                            gone: false,
+                            owed: [0, 0],
+                            has_files: [false; 2],
+                            open: false,
+                            ended: None,
+                        });
+                        // The native engine has these already.
+                        for command in sent.iter() {
+                            if let [_, Some(command)] = side.divide(command)
+                                && let Err(error) = side.process.send(&command).await
+                            {
+                                return Some(Event::Fatal {
+                                    message: format!("lost contact with Vitest: {error}"),
+                                });
+                            }
+                        }
+                        return Some(Event::Warning { message });
                     }
                     Some(milon_native::Output::Unsupported(reason)) => break (reason, *ready),
                     Some(milon_native::Output::ShutdownFailed) => *failed = true,
                     None => {
                         *done = true;
-                        return None;
                     }
                 }
             },
@@ -151,6 +346,7 @@ impl Engine {
             }
         }
         self.inner = Inner::Process(Box::new(process));
+        self.side = None;
         Ok(())
     }
 
@@ -158,7 +354,10 @@ impl Engine {
     pub fn exited_cleanly(&self) -> bool {
         match &self.inner {
             Inner::Process(process) => process.clean_exit == Some(true),
-            Inner::Native { failed, .. } => !failed,
+            Inner::Native { failed, .. } => {
+                let side = self.side.as_ref();
+                !failed && side.is_none_or(|side| side.process.clean_exit == Some(true))
+            }
         }
     }
 
@@ -167,10 +366,18 @@ impl Engine {
             Inner::Process(process) => process.send(command).await,
             Inner::Native { handle, sent, .. } => {
                 sent.push(command.clone());
-                handle
-                    .commands
-                    .send(command.clone())
-                    .map_err(io::Error::other)
+                let mut command = Some(command.clone());
+                if let Some(side) = &mut self.side {
+                    let [mine, other] = side.divide(command.as_ref().unwrap());
+                    if let Some(other) = other {
+                        side.process.send(&other).await?;
+                    }
+                    command = mine;
+                }
+                let Some(command) = command else {
+                    return Ok(());
+                };
+                handle.commands.send(command).map_err(io::Error::other)
             }
         }
     }
@@ -181,7 +388,12 @@ impl Engine {
         match &mut self.inner {
             Inner::Process(process) => process.request_shutdown().await,
             // The engine may already be gone, and gone is what we want.
-            Inner::Native { handle, .. } => drop(handle.commands.send(Command::Shutdown)),
+            Inner::Native { handle, .. } => {
+                drop(handle.commands.send(Command::Shutdown));
+                if let Some(side) = &mut self.side {
+                    side.process.request_shutdown().await;
+                }
+            }
         }
     }
 }
@@ -428,5 +640,78 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         panic!("worker survived");
+    }
+
+    const PASSES: &str = "import { it } from 'vitest'\nit('x', () => {})\n";
+    const FAILS: &str = "import { it } from 'vitest'\nit('x', () => { throw new Error('no') })\n";
+
+    struct Folder(PathBuf);
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The files and the outcome of the next run.
+    async fn next_run(engine: &mut Engine) -> (Vec<String>, Outcome) {
+        let mut files = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(30), engine.next_event());
+            match event.await.expect("a run ends").expect("the engine lives") {
+                Event::FileFinished { file, .. } => files.push(file.path),
+                Event::RunFinished { outcome, .. } => {
+                    files.sort();
+                    return (files, outcome);
+                }
+                Event::Fatal { message } => panic!("{message}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// The first project runs in the native engine and the second one in Vitest.
+    #[tokio::test]
+    async fn two_engines_watch_like_one() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tmp-two-engines");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = Folder(root);
+        let write = |file: &str, text: &str| std::fs::write(folder.0.join(file), text).unwrap();
+        write(
+            "vitest.config.mjs",
+            "const project = (name, isolate) => ({ test: { name, isolate, include: [`${name}.test.ts`] } })
+export default { test: { projects: [project('a', true), project('b', false)] } }",
+        );
+        write("a.test.ts", PASSES);
+        write("b.test.ts", PASSES);
+        let settings = Settings {
+            watch: true,
+            ..Settings::default()
+        };
+        let mut engine = Engine::start(Kind::Native, &folder.0, settings).unwrap();
+        let run = Command::Run {
+            files: vec![],
+            filters: vec![],
+            changed: None,
+            name_pattern: None,
+            update: false,
+        };
+        engine.send(&run).await.unwrap();
+        let both = vec!["a.test.ts".to_owned(), "b.test.ts".to_owned()];
+        assert_eq!(next_run(&mut engine).await, (both, Outcome::Passed));
+        // Vitest starts to watch a moment after its run.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for file in ["a.test.ts", "b.test.ts"] {
+            for (text, outcome) in [(FAILS, Outcome::Failed), (PASSES, Outcome::Passed)] {
+                write(file, text);
+                let expected = (vec![file.to_owned()], outcome);
+                assert_eq!(next_run(&mut engine).await, expected);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+        engine.request_shutdown().await;
+        while engine.next_event().await.is_some() {}
+        assert!(engine.exited_cleanly());
     }
 }

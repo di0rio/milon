@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
 
 const PROTOCOL_VERSION = 1
@@ -19,7 +20,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, coverage, bail, shard } = JSON.parse(process.argv[1])
+const { watch, coverage, bail, shard, options } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -67,18 +68,71 @@ let finish
 const unfinished = new Set()
 const reported = new Set()
 
+/** Logs that show up only when their test fails. */
+const quiet = new Map()
+
+const printQuiet = id => {
+  for (const log of quiet.get(id) ?? []) printLog(log, vitest.config.onConsoleLog)
+  quiet.delete(id)
+}
+
+/** The first place of a stack that is not in a package. */
+function placeOf(stack) {
+  for (const line of String(stack).split('\n')) {
+    const found = /^\s*at (?:async )?(?:.*\()?((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^()]*?):(\d+):(\d+)\)?$/.exec(line)
+    if (!found || /[\\/]node_modules[\\/]/.test(found[1])) continue
+    return `${toPath(found[1].startsWith('file:') ? fileURLToPath(found[1]) : found[1])}:${found[2]}:${found[3]}`
+  }
+}
+
+function* leaks() {
+  const seen = new Set()
+  for (const { type, filename, stack } of vitest.state.leakSet ?? []) {
+    const at = placeOf(stack)
+    if (!at) continue
+    const text = `${type} leaking in ${toPath(filename)} at ${at}`
+    if (!seen.has(text)) yield text
+    seen.add(text)
+  }
+}
+
+const toAnnotation = ({ type, message, location }) => ({
+  kind: clean(type),
+  message: clean(message),
+  at: location ? { path: toPath(location.file), line: location.line, column: location.column } : null,
+})
+
+function printLog(log, onConsoleLog) {
+  const task = log.taskId && vitest.state.idMap.get(log.taskId)
+  const entity = task && vitest.state.getReportedEntity(task)
+  if (onConsoleLog?.(log.content, log.type, entity) === false) return
+  const owner = entity?.type === 'module' ? entity : entity?.module
+  emit({
+    type: 'log',
+    stream: log.type,
+    text: clean(log.content).trimEnd(),
+    file: owner ? fileId(owner.project, owner.moduleId) : null,
+  })
+}
+
 const reporter = {
   onTestRunStart(specifications) {
     startedAt = performance.now()
     unfinished.clear()
     reported.clear()
+    quiet.clear()
     running = true
     cancelling = false
+    // A failure of the last run stays here, and nobody starts Vitest again while watching.
+    if (watch) process.exitCode = undefined
     emit({
       type: 'run_started',
       files: specifications.map(spec => fileId(spec.project, spec.moduleId)),
       complete,
     })
+    if (vitest.config.sequence.sequencer.name === 'RandomSequencer' || vitest.projects.some(({ config }) => config.sequence.shuffle)) {
+      emit({ type: 'log', stream: 'stdout', text: `Random order, with the seed ${vitest.config.sequence.seed}`, file: null })
+    }
     // Runs that Vitest starts by itself cover only what changed.
     complete = false
   },
@@ -88,6 +142,7 @@ const reporter = {
   },
   onTestCaseResult(test) {
     reported.add(test.id)
+    if (test.result().state === 'failed') printQuiet(test.id)
     const { state, errors } = test.result()
     const diagnostic = test.diagnostic()
     emit({
@@ -100,6 +155,9 @@ const reporter = {
         duration_ms: diagnostic?.duration ?? 0,
         flaky: diagnostic?.flaky ?? false,
         errors: (errors ?? []).map(toError),
+        kind: test.options.mode === 'todo' ? 'todo' : test.options.fails && state === 'passed' ? 'expected_failure' : 'usual',
+        note: test.result().note ? clean(test.result().note) : null,
+        annotations: (test.annotations?.() ?? []).map(toAnnotation),
       },
     })
   },
@@ -116,6 +174,7 @@ const reporter = {
     for (const test of module.children.allTests('failed')) {
       if (!reported.has(test.id)) reporter.onTestCaseResult(test)
     }
+    if (module.state() === 'failed') printQuiet(module.id)
     const timing = module.diagnostic()
     emit({
       type: 'file_finished',
@@ -129,24 +188,26 @@ const reporter = {
         import: timing.collectDuration,
         tests: timing.duration,
       },
+      obsolete: (vitest.snapshot.summary.uncheckedKeysByFile ?? []).filter(({ filePath }) => filePath === module.moduleId).flatMap(({ keys }) => keys.map(clean)),
     })
   },
   onUserConsoleLog(log) {
-    const task = log.taskId && vitest.state.idMap.get(log.taskId)
-    const module = task && vitest.state.getReportedEntity(task)
-    const owner = module?.type === 'module' ? module : module?.module
-    emit({
-      type: 'log',
-      stream: log.type,
-      text: clean(log.content).trimEnd(),
-      file: owner ? fileId(owner.project, owner.moduleId) : null,
-    })
+    const { silent, onConsoleLog } = vitest.config
+    if (silent === true) return
+    if (silent === 'passed-only') {
+      // Vitest gives no result yet, so they wait for it.
+      const waiting = quiet.get(log.taskId) ?? []
+      quiet.set(log.taskId, [...waiting, log])
+      return
+    }
+    printLog(log, onConsoleLog)
   },
   onTestRemoved(file) {
     if (file) emit({ type: 'file_removed', path: toPath(file) })
   },
   onTestRunEnd(modules, errors, reason) {
     running = false
+    for (const text of leaks()) emit({ type: 'warning', message: text })
     // Vitest 3 skips onTestModuleEnd when a file fails to import, and every version does it
     // for a file that never started.
     for (const module of modules) {
@@ -262,6 +323,8 @@ function takeShard(specifications) {
 }
 
 let lastRun
+/** What each project says about `includeTaskLocation`. */
+const locations = new Map()
 
 async function run(command) {
   const { files, filters, changed, name_pattern, update } = command
@@ -274,6 +337,11 @@ async function run(command) {
   if (update) vitest.enableSnapshotUpdate()
   else vitest.resetSnapshotUpdate()
 
+  // Vitest needs the places of the tests to find one by its line.
+  for (const { config } of [vitest, ...vitest.projects]) {
+    if (!locations.has(config)) locations.set(config, config.includeTaskLocation)
+    config.includeTaskLocation = filters.some(filter => /:\d+$/.test(filter)) || locations.get(config)
+  }
   // This also fills the cache that `getModuleSpecifications` reads.
   const found = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
   const chosen = changed && files.length === 0 ? await affected(changed, found, filters) : found
@@ -313,7 +381,7 @@ try {
   // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
   vitest = await createVitest(
     'test',
-    { root, watch, ...(bail !== null && { bail }), ...(coverage && { coverage: { enabled: true } }) },
+    { root, watch, ...options, ...(bail !== null && { bail }), ...(coverage && { coverage: { enabled: true } }) },
     { plugins: [replaceReporters(reporter)] },
     { stdout: logStream('stdout'), stderr: logStream('stderr') },
   )

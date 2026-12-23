@@ -240,6 +240,17 @@ impl SourceResolver {
         })
     }
 
+    /// Sorts a file that Vite found.
+    pub fn target(&self, id: String) -> Target {
+        if is_builtin(&id) {
+            Target::Builtin
+        } else if self.is_package(&id) {
+            Target::Package(id)
+        } else {
+            Target::Source(id)
+        }
+    }
+
     /// Files appeared, so what was missing may be there now.
     pub fn clear(&self) {
         self.resolver.clear_cache();

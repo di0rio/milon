@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use milon_protocol::Reports;
+use milon_protocol::{Reports, Settings};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,10 @@ pub struct Config {
     pub version: String,
     /// The answer depends only on what the fingerprint covers.
     pub cacheable: bool,
+    /// Changes with everything that decides how plugins compile. `None` where nothing they
+    /// compiled may be kept.
+    #[serde(default)]
+    pub fingerprint: Option<String>,
     pub coverage: bool,
     /// Why only Vitest can measure the coverage of this project.
     pub coverage_blocker: Option<String>,
@@ -26,10 +30,79 @@ pub struct Config {
     pub rerun_triggers: Vec<String>,
     /// How many failed tests end a run, or 0.
     pub bail: usize,
+    /// Which logs of the tests are shown.
+    pub silent: Silent,
+    /// `onConsoleLog` decides about each log, and only Node can call it.
+    pub filters_logs: bool,
+    /// Of the random order of files or tests, when the config asks for one.
+    pub seed: Option<f64>,
+    /// The seed also mixes the files, and not only the tests in them.
+    pub shuffles_files: bool,
     pub projects: Vec<Project>,
 }
 
+/// Projects that need Vitest itself, while milon runs the others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Left {
+    pub projects: Vec<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Silent {
+    No,
+    Yes,
+    /// Shows only the logs of tests that failed.
+    PassedOnly,
+}
+
 impl Config {
+    /// Takes out the projects that only Vitest can run. `Err` says why it has to run all.
+    pub fn split(&mut self, settings: &Settings) -> Result<Option<Left>, String> {
+        let blocked = |project: &Project| project.blocker.clone();
+        let Some(reason) = self.projects.iter().find_map(blocked) else {
+            return Ok(None);
+        };
+        // Neither engine waits for the other, and each of them uses all the cores.
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let group = self.projects[0].group();
+        let waits = self.projects.iter().any(|it| {
+            it.group() != group
+                || it
+                    .workers()
+                    .is_some_and(|it| it < cores.saturating_sub(1).max(2))
+        });
+        // Two engines cannot share a setup, count together or mix the files of each other.
+        let shares = waits
+            || self.seed.is_some()
+            || !self.global_setup.is_empty()
+            || self.coverage
+            || settings.coverage
+            || settings.shard.is_some()
+            || settings.bail.unwrap_or(self.bail) > 0;
+        let (left, mine): (Vec<_>, Vec<_>) = std::mem::take(&mut self.projects)
+            .into_iter()
+            .partition(|it| it.blocker.is_some());
+        // Vitest starts projects by name, and reads some characters as a pattern.
+        let names: Option<Vec<_>> = left
+            .into_iter()
+            .map(|it| it.name.filter(|name| !name.contains(['*', '!'])))
+            .collect();
+        match names {
+            Some(projects) if !shares && !mine.is_empty() => {
+                self.projects = mine;
+                Ok(Some(Left { projects, reason }))
+            }
+            _ => Err(reason),
+        }
+    }
+
+    /// Errors outside the tests do not fail the run.
+    pub fn ignores_errors(&self) -> bool {
+        self.projects.iter().any(|it| it.ignore_unhandled)
+    }
+
     pub fn major(&self) -> u32 {
         self.version
             .split('.')
@@ -42,17 +115,29 @@ impl Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub name: Option<String>,
+    /// Why only Vitest can run it.
+    pub blocker: Option<String>,
     pub root: PathBuf,
     pub dir: PathBuf,
     pub include: Vec<String>,
     pub exclude: Vec<String>,
+    /// Files that hold tests when they mention `import.meta.vitest`.
+    pub include_source: Vec<String>,
     pub environment: String,
     pub setup_files: Vec<PathBuf>,
     pub max_workers: Option<usize>,
     pub file_parallelism: bool,
+    /// Projects with a lower number run first.
+    pub group_order: i64,
+    /// Tests run in a thread of the worker, where some of Node.js behaves differently.
+    pub threads: bool,
     pub inline: Vec<Pattern>,
     pub inline_all: bool,
     pub alias: Vec<Alias>,
+    /// An expression for the files that the plugins of the project compile. Rust does the rest.
+    pub vite: Option<String>,
+    /// What they compile depends only on files that milon can see.
+    pub keeps_vite: bool,
     pub ssr: ResolveOptions,
     pub client: ResolveOptions,
     pub jsx: Jsx,
@@ -104,6 +189,26 @@ pub struct Alias {
 pub enum Pattern {
     Regex { source: String, flags: String },
     Text { text: String },
+}
+
+impl Project {
+    /// Files of one group run at the same time, and a group waits for the one before. As in
+    /// Vitest, projects that want a single worker come last when they name no order.
+    pub fn group(&self) -> i64 {
+        if self.group_order == 0 && self.workers() == Some(1) {
+            i64::MAX
+        } else {
+            self.group_order
+        }
+    }
+
+    pub fn workers(&self) -> Option<usize> {
+        if self.file_parallelism {
+            self.max_workers
+        } else {
+            Some(1)
+        }
+    }
 }
 
 impl Pattern {

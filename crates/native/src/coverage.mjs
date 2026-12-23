@@ -24,9 +24,9 @@ const next = async () => {
 }
 
 try {
-  const { vitest: folder } = await next()
+  const { vitest: folder, options } = await next()
   const { createVitest } = await import(pathToFileURL(`${folder}/dist/node.js`).href)
-  const vitest = await createVitest('test', { root: process.cwd(), watch: false, coverage: { enabled: true } }, { plugins: [replaceReporters({})] })
+  const vitest = await createVitest('test', { root: process.cwd(), watch: false, ...options, coverage: { enabled: true } }, { plugins: [replaceReporters({})] })
   await vitest.initCoverageProvider()
   const provider = vitest.coverageProvider
   await provider.clean(vitest.config.coverage.clean)

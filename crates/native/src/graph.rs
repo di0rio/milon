@@ -2,21 +2,23 @@
 
 use std::{
     collections::BTreeMap,
+    hash::Hasher,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
 };
 
-use rayon::prelude::*;
+use rayon::{iter::Either, prelude::*};
 use regex::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{Project, ResolveOptions},
+    config::Project,
     expand,
     glob::slashes,
     resolve::{PackageResolver, SourceResolver, Target, Tsconfigs, is_builtin},
     transform::{self, Package, Request},
+    vite::{Compiled, Vite},
 };
 
 /// One file of the project, as a worker needs it.
@@ -31,6 +33,8 @@ pub struct Module {
     pub error: Option<String>,
     /// The line and column of `error`.
     pub error_at: Option<(u32, u32)>,
+    /// What kind of error, when it is no `SyntaxError`.
+    pub error_name: Option<String>,
     #[serde(skip)]
     pub sources: Vec<String>,
     #[serde(skip)]
@@ -38,6 +42,50 @@ pub struct Module {
     /// Some import was not found, so a new file can fix it.
     #[serde(skip)]
     pub incomplete: bool,
+    /// Files that a plugin may have read to compile this one.
+    #[serde(skip)]
+    pub reads: Vec<String>,
+}
+
+impl Module {
+    /// Whether one of `files` decides what this module is.
+    pub fn depends_on(&self, files: &FxHashSet<&str>) -> bool {
+        let file = self.id.split('?').next().unwrap_or(&self.id);
+        files.contains(file)
+            || files.contains(self.id.as_str())
+            || self.reads.iter().any(|file| files.contains(file.as_str()))
+    }
+}
+
+/// Helpers without a file, which stay the same until the lockfile changes.
+fn same_everywhere(id: &str) -> bool {
+    [
+        "\0plugin-vue:",
+        "\0/plugin-vue",
+        "\0vite/",
+        "\0@oxc-project+runtime",
+    ]
+    .iter()
+    .any(|it| id.starts_with(it))
+}
+
+/// See [`Graph::reads`].
+#[derive(Default)]
+struct Reads {
+    /// Of all the files. `None` when something else can decide too.
+    hash: Option<u64>,
+    /// The files besides the one that Vite compiles.
+    files: Vec<String>,
+    /// It lists files with `import.meta.glob`.
+    globs: bool,
+}
+
+/// What Vite compiled earlier, by id.
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    /// Of the config that compiled them.
+    fingerprint: String,
+    modules: BTreeMap<String, (u64, Compiled)>,
 }
 
 pub struct Graph {
@@ -45,6 +93,12 @@ pub struct Graph {
     resolver: SourceResolver,
     tsconfigs: Tsconfigs,
     modules: FxHashMap<String, Arc<Module>>,
+    environment: &'static str,
+    /// The files that Vite compiles in any case.
+    vite: Option<Regex>,
+    kept: Kept,
+    /// Where `kept` goes, when it may be kept.
+    store: Option<PathBuf>,
 }
 
 const ASSETS: [&str; 39] = [
@@ -106,8 +160,33 @@ fn special(query: &str) -> bool {
 }
 
 impl Graph {
-    pub fn new(project: Arc<Project>, options: &ResolveOptions) -> Result<Self, String> {
+    /// `store` is the file for what Vite compiles, and the fingerprint of the config.
+    pub fn new(
+        project: Arc<Project>,
+        dom: bool,
+        store: Option<(PathBuf, String)>,
+    ) -> Result<Self, String> {
+        let options = if dom { &project.client } else { &project.ssr };
+        let (store, fingerprint) = store.unzip();
+        let fingerprint = fingerprint.unwrap_or_default();
+        let kept = store
+            .as_ref()
+            .and_then(|path| std::fs::read(path).ok())
+            .and_then(|text| serde_json::from_slice(&text).ok())
+            .filter(|kept: &Kept| kept.fingerprint == fingerprint)
+            .unwrap_or_else(|| Kept {
+                fingerprint,
+                modules: BTreeMap::new(),
+            });
         Ok(Self {
+            environment: if dom { "client" } else { "ssr" },
+            vite: project
+                .vite
+                .as_deref()
+                .map(|files| Regex::new(files).map_err(|error| error.to_string()))
+                .transpose()?,
+            kept,
+            store,
             resolver: SourceResolver::new(&project, options)
                 .map_err(|pattern| format!("the pattern {pattern} in the config"))?,
             tsconfigs: Tsconfigs::default(),
@@ -118,7 +197,12 @@ impl Graph {
 
     /// Compiles whatever these files need and is not known yet. `Err` says what this
     /// engine cannot do.
-    pub fn load(&mut self, entries: impl IntoIterator<Item = String>) -> Result<(), String> {
+    pub fn load(
+        &mut self,
+        entries: impl IntoIterator<Item = String>,
+        vite: &mut Vite,
+    ) -> Result<(), String> {
+        let mut added = false;
         let mut seen: FxHashSet<String> = FxHashSet::default();
         let mut level: Vec<String> = entries
             .into_iter()
@@ -129,12 +213,16 @@ impl Graph {
                 .iter()
                 .filter(|id| !self.modules.contains_key(*id))
                 .collect();
-            let loaded = missing
-                .into_par_iter()
-                .map(|id| self.compile(id).map(Arc::new))
-                .collect::<Result<Vec<_>, _>>()?;
-            for module in loaded {
-                self.modules.insert(module.id.clone(), module);
+            let (loaded, foreign): (Vec<_>, Vec<_>) =
+                missing
+                    .into_par_iter()
+                    .partition_map(|id| match self.compile(id) {
+                        Some(module) => Either::Left(module),
+                        None => Either::Right(id.clone()),
+                    });
+            let foreign = self.compile_with(vite, &foreign, &mut added)?;
+            for module in loaded.into_iter().chain(foreign) {
+                self.modules.insert(module.id.clone(), Arc::new(module));
             }
             level = level
                 .iter()
@@ -143,7 +231,145 @@ impl Graph {
                 .cloned()
                 .collect();
         }
+        if added && let Some(store) = &self.store {
+            self.kept.modules.retain(|id, _| {
+                same_everywhere(id)
+                    || id
+                        .split('?')
+                        .next()
+                        .is_some_and(|it| Path::new(it).exists())
+            });
+            let text = serde_json::to_vec(&self.kept).expect("text is always valid JSON");
+            // A read-only home only costs time.
+            let _ = crate::pack::write(store, &text);
+        }
         Ok(())
+    }
+
+    /// Takes these files from the cache, or lets Vite compile them.
+    fn compile_with(
+        &mut self,
+        vite: &mut Vite,
+        ids: &[String],
+        added: &mut bool,
+    ) -> Result<Vec<Module>, String> {
+        let mut reads: FxHashMap<&str, Reads> = ids
+            .par_iter()
+            .map(|id| (id.as_str(), self.reads(id)))
+            .collect();
+        let mut found = Vec::new();
+        let mut missing = Vec::new();
+        for id in ids {
+            let now = reads.get(id.as_str()).and_then(|it| it.hash);
+            match self.kept.modules.get(id) {
+                Some((hash, compiled)) if Some(*hash) == now => found.push(compiled.clone()),
+                _ => missing.push(id.as_str()),
+            }
+        }
+        if !missing.is_empty() {
+            let name = self.project.name.as_deref().unwrap_or("");
+            for compiled in vite.compile(name, self.environment, &missing)? {
+                if self.store.is_some()
+                    && compiled.error.is_none()
+                    && let Some(hash) = reads.get(compiled.id.as_str()).and_then(|it| it.hash)
+                {
+                    let entry = (hash, compiled.clone());
+                    self.kept.modules.insert(compiled.id.clone(), entry);
+                    *added = true;
+                }
+                found.push(compiled);
+            }
+        }
+        let modules = found.into_iter().map(|compiled| {
+            let reads = reads.remove(compiled.id.as_str());
+            self.adopt(compiled, reads.unwrap_or_default())
+        });
+        Ok(modules.collect())
+    }
+
+    fn adopt(&self, compiled: Compiled, reads: Reads) -> Module {
+        let mut module = Module {
+            // So that a new or deleted file compiles it again while watching.
+            incomplete: compiled.error.is_some() || reads.globs,
+            id: compiled.id,
+            code: compiled.code,
+            map: compiled.map,
+            error: compiled.error,
+            error_at: compiled.error_at,
+            error_name: compiled.error_name,
+            reads: reads.files,
+            ..Module::default()
+        };
+        for (text, id) in compiled.resolved {
+            let id = slashes(Path::new(&id));
+            // The test runtime must exist only once, see `link`.
+            if id.contains("/node_modules/vitest/") || id.contains("/node_modules/@vitest/") {
+                let id = format!("/@fs/{}", id.trim_start_matches('/'));
+                module.resolved.insert(text, id);
+                continue;
+            }
+            match self.resolver.target(id.clone()) {
+                Target::Source(id) => module.sources.push(id),
+                Target::Package(id) => module.packages.push(id),
+                Target::Builtin => {}
+            }
+            module.resolved.insert(text, id);
+        }
+        module
+    }
+
+    /// What decides the code of a file that Vite compiles. A component can take its types from
+    /// other files, which are gone from the result.
+    fn reads(&self, id: &str) -> Reads {
+        // These name files in ways that only the preprocessor or Vite can follow.
+        static HIDDEN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"import\.meta\.(?:glob|env)|\bprocess\.env|@(?:import|use|forward|config|plugin|reference)\b|<(?:style|template)[^>]*\blang\s*="#).unwrap()
+        });
+        static TEXT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"\b(?:from|import|src|require)\s*[(=]?\s*['"]([^'"\n]+)['"]"#).unwrap()
+        });
+        if same_everywhere(id) {
+            return Reads {
+                hash: Some(0),
+                ..Reads::default()
+            };
+        }
+        let file = id.split('?').next().unwrap_or(id);
+        let extension = file.rsplit('.').next().unwrap_or("");
+        let mut hidden = STYLES.contains(&extension);
+        let mut globs = false;
+        let mut seen = FxHashSet::from_iter([file.to_owned()]);
+        let mut files = vec![file.to_owned()];
+        let mut hasher = rustc_hash::FxHasher::default();
+        let mut next = 0;
+        while let Some(file) = files.get(next).cloned() {
+            next += 1;
+            let text = match std::fs::read(&file) {
+                Ok(text) => text,
+                // Without a file, only the plugin knows what decides the code.
+                Err(_) if next == 1 => return Reads::default(),
+                Err(_) => continue,
+            };
+            let text = String::from_utf8_lossy(&text);
+            hidden |= HIDDEN.is_match(&text);
+            globs |= next == 1 && text.contains("import.meta.glob");
+            hasher.write(file.as_bytes());
+            hasher.write(text.as_bytes());
+            for found in TEXT.captures_iter(&text) {
+                if let Some(Target::Source(id)) = self.resolver.resolve(Path::new(&file), &found[1])
+                    && let Some(file) = id.split('?').next()
+                    && seen.insert(file.to_owned())
+                {
+                    files.push(file.to_owned());
+                }
+            }
+        }
+        files.remove(0);
+        Reads {
+            hash: (!hidden).then(|| hasher.finish()),
+            files,
+            globs,
+        }
     }
 
     pub fn get(&self, id: &str) -> Option<&Arc<Module>> {
@@ -199,21 +425,20 @@ impl Graph {
     pub fn folders(&self) -> FxHashSet<PathBuf> {
         self.modules
             .keys()
+            // Plugins make up names for files that do not exist.
+            .filter(|id| Path::new(id).is_absolute())
             .filter_map(|id| Some(Path::new(id.split('?').next()?).parent()?.to_owned()))
             .collect()
     }
 
     /// Returns the forgotten ids.
     pub fn forget(&mut self, files: &FxHashSet<String>) -> Vec<String> {
+        let files = files.iter().map(String::as_str).collect();
         let ids: Vec<_> = self
             .modules
-            .keys()
-            .filter(|id| {
-                id.split('?')
-                    .next()
-                    .is_some_and(|file| files.contains(file))
-            })
-            .cloned()
+            .values()
+            .filter(|module| module.depends_on(&files))
+            .map(|module| module.id.clone())
             .collect();
         for id in &ids {
             self.modules.remove(id);
@@ -227,11 +452,28 @@ impl Graph {
         self.modules.drain().map(|(id, _)| id).collect()
     }
 
-    pub fn resolve(&self, importer: &str, specifier: &str) -> Option<Target> {
-        self.resolver.resolve(Path::new(importer), specifier)
+    pub fn resolve(&self, importer: &str, specifier: &str, vite: &mut Vite) -> Option<Target> {
+        let everything = self.vite.as_ref().is_some_and(|it| it.as_str().is_empty());
+        let found = if everything {
+            None
+        } else {
+            self.resolver.resolve(Path::new(importer), specifier)
+        };
+        if found.is_some() || self.vite.is_none() {
+            return found;
+        }
+        let name = self.project.name.as_deref().unwrap_or("");
+        let id = vite.resolve(name, self.environment, importer, specifier)?;
+        Some(self.resolver.target(slashes(Path::new(&id))))
     }
 
-    fn compile(&self, id: &str) -> Result<Module, String> {
+    /// `None` when only Vite can do it.
+    fn compile(&self, id: &str) -> Option<Module> {
+        // Plugins make up names that are no paths.
+        let made_up = id.contains('\0') || !Path::new(id).is_absolute();
+        if made_up || self.vite.as_ref().is_some_and(|files| files.is_match(id)) {
+            return None;
+        }
         let (file, query) = id.split_once('?').unwrap_or((id, ""));
         let path = Path::new(file);
         let extension = path
@@ -256,49 +498,49 @@ impl Graph {
         };
         let text = match query {
             "raw" if !STYLES.contains(&extension.as_str()) => match read() {
-                Ok(text) => return Ok(value(quote(&text))),
-                Err(failed) => return Ok(*failed),
+                Ok(text) => return Some(value(quote(&text))),
+                Err(failed) => return Some(*failed),
             },
             "url" if extension != "svg" && !STYLES.contains(&extension.as_str()) => {
-                return Ok(value(quote(&self.url(file))));
+                return Some(value(quote(&self.url(file))));
             }
             // Vitest empties stylesheets it does not compile, whatever the suffix.
             _ if STYLES.contains(&extension.as_str()) => {
                 if self.project.css {
-                    return Err("compiled stylesheets (test.css)".into());
+                    return None;
                 }
-                return Ok(value(self.style(id, &extension)));
+                return Some(value(self.style(id, &extension)));
             }
             // Any other suffix makes a second copy of a script, as in Vite.
             _ if SCRIPTS.contains(&extension.as_str()) && !special(query) => match read() {
                 Ok(text) => text,
-                Err(failed) => return Ok(*failed),
+                Err(failed) => return Some(*failed),
             },
             "" | "url" => match extension.as_str() {
                 "svg" => match std::fs::read_to_string(path) {
                     Ok(text) if text.len() < self.project.assets_inline_limit => {
-                        return Ok(value(inline_svg(&text)));
+                        return Some(value(inline_svg(&text)));
                     }
-                    _ => return Ok(value(quote(&self.url(file)))),
+                    _ => return Some(value(quote(&self.url(file)))),
                 },
-                kind if ASSETS.contains(&kind) => return Ok(value(quote(&self.url(file)))),
+                kind if ASSETS.contains(&kind) => return Some(value(quote(&self.url(file)))),
                 "json" => match read() {
                     Ok(text) => {
-                        return Ok(Module {
+                        return Some(Module {
                             id: id.to_owned(),
                             code: json(&text),
                             ..Module::default()
                         });
                     }
-                    Err(failed) => return Ok(*failed),
+                    Err(failed) => return Some(*failed),
                 },
                 kind if SCRIPTS.contains(&kind) => match read() {
                     Ok(text) => text,
-                    Err(failed) => return Ok(*failed),
+                    Err(failed) => return Some(*failed),
                 },
-                _ => return Err(format!("importing {file}")),
+                _ => return None,
             },
-            _ => return Err(format!("the import suffix ?{query}")),
+            _ => return None,
         };
 
         let mut module = Module {
@@ -341,11 +583,9 @@ impl Graph {
                 module.error = Some(message);
                 module.error_at = Some((line, column));
             }
-            Err(transform::Error::Unsupported(what)) => {
-                return Err(format!("{what}, in {file}"));
-            }
+            Err(transform::Error::Unsupported) => return None,
         }
-        Ok(module)
+        Some(module)
     }
 
     fn link(&self, module: &mut Module, path: &Path, specifier: &str) -> Option<String> {

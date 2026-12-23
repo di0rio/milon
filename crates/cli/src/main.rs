@@ -12,7 +12,7 @@ use std::{
 
 use clap::Parser;
 use milon_core::{
-    engine::{Engine, Kind, terminated},
+    engine::{self, Engine, Kind, terminated},
     state::{Phase, RunState},
 };
 use milon_protocol::{Command, Event, Outcome, Settings, Shard};
@@ -42,11 +42,13 @@ struct Args {
 enum Mode {
     /// Run once, print plain text and exit
     Run(Options),
+    /// Run once, only the tests that load one of these files
+    Related(Options),
 }
 
 #[derive(clap::Args)]
 struct Options {
-    /// Run only files whose path contains one of these
+    /// Run only files whose path contains one of these. `a.test.ts:12` runs the test on that line
     filters: Vec<String>,
 
     /// Run only tests whose full name matches this regular expression
@@ -82,6 +84,47 @@ struct Options {
     #[arg(long, value_enum, default_value_t, value_name = "NAME")]
     engine: EngineName,
 
+    /// Use this config file
+    #[arg(short, long, value_name = "FILE")]
+    config: Option<String>,
+
+    /// Run only the projects with this name. `*` stands for any text, and `!` in front leaves
+    /// the project out
+    #[arg(long, value_name = "NAME")]
+    project: Vec<String>,
+
+    /// Leave out test files that match this glob too
+    #[arg(long, value_name = "GLOB")]
+    exclude: Vec<String>,
+
+    /// Run only tests with these tags, such as `db && !slow`
+    #[arg(long, alias = "tagsFilter", value_name = "TAGS")]
+    tags_filter: Vec<String>,
+
+    /// How many files run at the same time, as a number or a percentage
+    #[arg(long, alias = "maxWorkers", value_name = "NUMBER")]
+    max_workers: Option<String>,
+
+    /// How long a test can take, in milliseconds. 0 is no limit
+    #[arg(long, alias = "testTimeout", value_name = "MS")]
+    test_timeout: Option<u64>,
+
+    /// Run a failed test again, up to this many times
+    #[arg(long, value_name = "NUMBER")]
+    retry: Option<u32>,
+
+    /// Hide what the tests print. With `passed-only`, show it for the ones that fail
+    #[arg(long, value_name = "WHICH", num_args = 0..=1, require_equals = true, default_missing_value = "all")]
+    silent: Option<Silent>,
+
+    /// Pass when there is no test file
+    #[arg(long, alias = "passWithNoTests")]
+    pass_with_no_tests: bool,
+
+    /// Run once, one file at a time and without time limits, and wait for a debugger
+    #[arg(long, alias = "inspectBrk", value_name = "HOST:PORT", num_args = 0..=1, require_equals = true)]
+    inspect_brk: Option<Option<String>>,
+
     /// Run once and measure coverage
     #[arg(long)]
     coverage: bool,
@@ -99,7 +142,54 @@ impl Options {
             || self.junit.is_some()
             || self.shard.is_some()
             || self.changed.is_some()
+            || self.inspect_brk.is_some()
     }
+
+    /// What Vitest calls these options.
+    fn for_vitest(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut options = serde_json::Map::new();
+        let mut set = |name: &str, value: serde_json::Value| {
+            let unset = value.is_null() || value.as_array().is_some_and(Vec::is_empty);
+            if !unset {
+                options.insert(name.into(), value);
+            }
+        };
+        set("config", self.config.clone().into());
+        set("project", self.project.clone().into());
+        set("cliExclude", self.exclude.clone().into());
+        set("tagsFilter", self.tags_filter.clone().into());
+        set("maxWorkers", self.max_workers.clone().into());
+        set("testTimeout", self.test_timeout.into());
+        set("retry", self.retry.into());
+        set(
+            "silent",
+            match self.silent {
+                None => serde_json::Value::Null,
+                Some(Silent::All) => true.into(),
+                Some(Silent::PassedOnly) => "passed-only".into(),
+            },
+        );
+        set(
+            "passWithNoTests",
+            self.pass_with_no_tests.then_some(true).into(),
+        );
+        if let Some(address) = &self.inspect_brk {
+            set(
+                "inspectBrk",
+                address.clone().map_or(true.into(), Into::into),
+            );
+            set("fileParallelism", false.into());
+            set("testTimeout", 0.into());
+            set("hookTimeout", 0.into());
+        }
+        options
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Silent {
+    All,
+    PassedOnly,
 }
 
 #[derive(Clone, Copy, Default, clap::ValueEnum)]
@@ -126,8 +216,9 @@ fn main() -> ExitCode {
         .expect("the system can start an async runtime");
     let result = runtime.block_on(async {
         match args.command {
-            Some(Mode::Run(options)) => run(options).await,
-            None if args.options.runs_once() || !is_interactive() => run(args.options).await,
+            Some(Mode::Run(options)) => run(options, false).await,
+            Some(Mode::Related(options)) => run(options, true).await,
+            None if args.options.runs_once() || !is_interactive() => run(args.options, false).await,
             None => open(args.options).await,
         }
     });
@@ -164,6 +255,7 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         coverage: options.coverage,
         bail: options.bail,
         shard: options.shard,
+        options: options.for_vitest(),
     };
     Engine::start(kind, root, settings).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "Node.js was not found in PATH".to_owned(),
@@ -177,10 +269,23 @@ async fn open(options: Options) -> Result<u8, String> {
     Ok(0)
 }
 
-async fn run(args: Options) -> Result<u8, String> {
+/// With `related`, the filters are files, and the tests that load one of them run.
+async fn run(mut args: Options, related: bool) -> Result<u8, String> {
+    let chosen = if related {
+        let files = std::mem::take(&mut args.filters);
+        if files.is_empty() {
+            return Err("name the files: milon related src/cart.ts".into());
+        }
+        Some(git::named(&args.root, &files)?)
+    } else {
+        match &args.changed {
+            Some(since) => Some(git::changed(&args.root, since.as_deref())?),
+            None => None,
+        }
+    };
     let mut engine = start(&args, false)?;
-    let changed = match &args.changed {
-        Some(since) => match git::changed(&args.root, since.as_deref())? {
+    let changed = match chosen {
+        Some(chosen) => match chosen {
             Changed::Files(files) => Some(files),
             Changed::Everything(file) => {
                 report::note(&format!("{file} changed, so every test runs."));
@@ -246,6 +351,10 @@ async fn run(args: Options) -> Result<u8, String> {
         {
             if !args.json && !state.files.is_empty() {
                 report::summary(&state, duration_ms);
+                if std::env::var_os("GITHUB_ACTIONS").is_some_and(|on| on == "true") {
+                    let root = engine::real_path(&args.root).unwrap_or(args.root.clone());
+                    report::github(&state, &root);
+                }
             }
             break outcome;
         }
@@ -291,7 +400,7 @@ async fn run(args: Options) -> Result<u8, String> {
             None => "no test files found".to_owned(),
         });
     }
-    if state.files.is_empty() && args.changed.is_some() {
+    if state.files.is_empty() && (related || args.changed.is_some()) {
         // An empty run must not look like tests that passed.
         report::note("Nothing ran: no test file here is affected by the changes.");
     }

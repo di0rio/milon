@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-use milon_protocol::{Event, FileId, Stream, UnhandledError};
+use milon_protocol::{Event, FileId, Stream, TestError, UnhandledError};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use tokio::{
@@ -19,7 +19,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{graph::Module, pack};
+use crate::{config::Silent, graph::Module, pack};
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -39,6 +39,7 @@ pub enum Order<'a> {
         /// What `inject` returns.
         provided: &'a str,
         bail: usize,
+        silent: Silent,
         /// Where the coverage of each file goes, when it is measured.
         coverage: Option<&'a Path>,
     },
@@ -48,6 +49,8 @@ pub enum Order<'a> {
         modules: Vec<&'a Module>,
         environment_options: Option<serde_json::Value>,
         pattern: Option<&'a str>,
+        /// Only the tests on these lines, or all of them.
+        lines: Vec<u32>,
         update: bool,
     },
     Answer {
@@ -66,9 +69,15 @@ pub enum Order<'a> {
     },
     Cancel,
     SavePackages,
-    /// These two are for the process of `coverage.mjs`.
+    /// For the processes that read the config again, `coverage.mjs` and `logs.mjs`.
     Prepare {
         vitest: String,
+        options: &'a serde_json::Map<String, serde_json::Value>,
+    },
+    /// Asks `logs.mjs` about one log.
+    Log {
+        stream: Stream,
+        text: String,
     },
     Report {
         measured: &'a [serde_json::Value],
@@ -110,6 +119,13 @@ pub enum Reply {
     /// The coverage report is done. A missed threshold does not pass.
     Covered {
         passed: bool,
+    },
+    /// Whether to show the log that waits the longest.
+    Shown {
+        shown: bool,
+        /// `onConsoleLog` failed.
+        #[serde(default)]
+        error: Option<TestError>,
     },
     /// The file was cut short, so it has no result.
     Cut,
@@ -173,6 +189,12 @@ pub const RUNNER: &str = include_str!("worker.mjs");
 /// What makes the coverage report.
 pub const COVERAGE: &str = concat!(include_str!("reports.mjs"), include_str!("coverage.mjs"));
 
+/// What decides which logs are shown.
+pub const LOGS: &str = concat!(include_str!("reports.mjs"), include_str!("logs.mjs"));
+
+/// What compiles the files that Rust cannot.
+pub const VITE: &str = concat!(include_str!("reports.mjs"), include_str!("vite.mjs"));
+
 /// Puts the code of a worker in a file. As an argument it would not fit: Windows allows
 /// 32767 characters.
 pub fn script(cache: &Path, code: &str) -> io::Result<PathBuf> {
@@ -194,12 +216,16 @@ impl Worker {
         kind: (usize, String),
         root: &Path,
         exec_argv: &[String],
+        thread: bool,
         script: &Path,
         replies: &mpsc::UnboundedSender<(usize, Reply)>,
     ) -> io::Result<Self> {
         let mut command = Command::new("node");
+        command.args(exec_argv);
+        if thread {
+            command.args(["--input-type=module", "--eval", include_str!("thread.mjs")]);
+        }
         command
-            .args(exec_argv)
             .arg(script)
             .current_dir(root)
             .env("TEST", "true")

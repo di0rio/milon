@@ -1,6 +1,6 @@
 //! Wording shared by the plain output and the interface.
 
-use milon_protocol::FileId;
+use milon_protocol::{FileId, Kind, TestReport};
 
 pub fn duration(ms: f64) -> String {
     if ms < 1000.0 {
@@ -15,6 +15,15 @@ pub fn duration(ms: f64) -> String {
 
 pub fn plural(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+}
+
+/// What a test wants the reader to know besides its status.
+pub fn remark(test: &TestReport) -> Option<&str> {
+    match test.kind {
+        Kind::Usual => test.note.as_deref(),
+        Kind::Todo => Some("todo"),
+        Kind::ExpectedFailure => Some("failed, as expected"),
+    }
 }
 
 pub fn file_name(file: &FileId) -> String {

@@ -123,6 +123,7 @@ impl App {
                     stack: vec![],
                 }],
                 timings: Timings::default(),
+                obsolete: vec![],
             });
         }
         self.run.apply(&Event::RunFinished {
@@ -441,7 +442,9 @@ pub fn summary(counts: Counts) -> String {
     let parts: Vec<_> = [
         (counts.failed, "failed"),
         (counts.passed, "passed"),
+        (counts.expected_failures, "expected failure"),
         (counts.skipped, "skipped"),
+        (counts.todo, "todo"),
         (counts.flaky, "flaky"),
     ]
     .into_iter()
@@ -489,8 +492,7 @@ mod tests {
                     path: vec![(*name).into()],
                     status: *status,
                     duration_ms: 1.0,
-                    flaky: false,
-                    errors: vec![],
+                    ..TestReport::default()
                 },
             });
         }
@@ -504,6 +506,7 @@ mod tests {
             },
             errors: vec![],
             timings: Timings::default(),
+            obsolete: vec![],
         });
     }
 
@@ -511,6 +514,7 @@ mod tests {
         app.on_event(Event::RunStarted {
             files: paths.iter().map(|path| id(path)).collect(),
             complete: false,
+            joins: false,
         });
     }
 

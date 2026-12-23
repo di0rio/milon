@@ -88,25 +88,44 @@ pub fn to_regex(glob: &str, dot: bool) -> Result<String, String> {
     Ok(out)
 }
 
+fn set(globs: &[String]) -> Result<RegexSet, String> {
+    let patterns = globs
+        .iter()
+        .map(|glob| to_regex(glob, true))
+        .collect::<Result<Vec<_>, _>>()?;
+    RegexSet::new(patterns).map_err(|_| globs.join(", "))
+}
+
 pub struct Matcher {
     include: RegexSet,
     exclude: RegexSet,
+    sources: RegexSet,
 }
 
 impl Matcher {
     /// `Err` holds a glob that is not supported.
     pub fn new(include: &[String], exclude: &[String]) -> Result<Self, String> {
-        let set = |globs: &[String]| {
-            let patterns = globs
-                .iter()
-                .map(|glob| to_regex(glob, true))
-                .collect::<Result<Vec<_>, _>>()?;
-            RegexSet::new(patterns).map_err(|_| globs.join(", "))
-        };
         Ok(Self {
             include: set(include)?,
             exclude: set(exclude)?,
+            sources: RegexSet::empty(),
         })
+    }
+
+    /// Files of `globs` count when they have tests of their own.
+    pub fn with_sources(self, globs: &[String]) -> Result<Self, String> {
+        let sources = set(globs)?;
+        Ok(Self { sources, ..self })
+    }
+
+    /// Whether `file`, somewhere below `dir`, holds tests.
+    pub fn has_tests(&self, dir: &Path, file: &Path) -> bool {
+        let path = relative(dir, file);
+        self.is_test(&path)
+            || (self.sources.is_match(&path)
+                && !self.exclude.is_match(&path)
+                && std::fs::read_to_string(file)
+                    .is_ok_and(|text| text.contains("import.meta.vitest")))
     }
 
     /// `path` is relative to the project folder, with `/`.
@@ -135,7 +154,7 @@ impl Matcher {
             Box::new(move |entry| {
                 if let Ok(entry) = entry
                     && entry.file_type().is_some_and(|kind| !kind.is_dir())
-                    && self.is_test(&relative(dir, entry.path()))
+                    && self.has_tests(dir, entry.path())
                 {
                     let _ = sender.send(entry.into_path());
                 }

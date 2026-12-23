@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use milon_protocol::{
-    Event, FileId, Outcome, Status, TestError, TestReport, Timings, UnhandledError,
+    Event, FileId, Kind, Outcome, Status, TestError, TestReport, Timings, UnhandledError,
 };
 
 #[derive(Debug, Default)]
@@ -39,6 +39,8 @@ pub struct FileState {
     /// Errors outside any test, such as a failed import.
     pub errors: Vec<TestError>,
     pub timings: Timings,
+    /// Snapshots that no test uses any more.
+    pub obsolete: Vec<String>,
     pub logs: Vec<String>,
 }
 
@@ -55,13 +57,25 @@ pub struct Counts {
     pub passed: usize,
     pub failed: usize,
     pub skipped: usize,
+    pub todo: usize,
+    pub expected_failures: usize,
     pub flaky: usize,
 }
 
 impl RunState {
     pub fn apply(&mut self, event: &Event) {
         match event {
-            Event::RunStarted { files, complete } => {
+            Event::RunStarted {
+                files, joins: true, ..
+            } => {
+                self.run_total += files.len();
+                for file in files {
+                    self.files.insert(file.clone(), FileState::default());
+                }
+            }
+            Event::RunStarted {
+                files, complete, ..
+            } => {
                 if *complete {
                     self.files.clear();
                 }
@@ -85,12 +99,14 @@ impl RunState {
                 status,
                 errors,
                 timings,
+                obsolete,
             } => {
                 self.run_done += 1;
                 let state = self.file(file);
                 state.phase = FilePhase::Finished(*status);
                 state.errors = errors.clone();
                 state.timings = *timings;
+                state.obsolete.clone_from(obsolete);
             }
             Event::RunFinished {
                 outcome,
@@ -126,10 +142,20 @@ impl RunState {
     pub fn test_counts(&self) -> Counts {
         let mut counts = Counts::default();
         for test in self.files.values().flat_map(|file| &file.tests) {
-            counts.add(test.status);
+            match test.kind {
+                Kind::Usual => counts.add(test.status),
+                Kind::Todo => counts.todo += 1,
+                Kind::ExpectedFailure => counts.expected_failures += 1,
+            }
             counts.flaky += usize::from(test.flaky);
         }
         counts
+    }
+
+    pub fn obsolete(&self) -> impl Iterator<Item = (&FileId, &String)> {
+        self.files
+            .iter()
+            .flat_map(|(id, file)| file.obsolete.iter().map(move |name| (id, name)))
     }
 
     /// Files that did not finish are in no bucket.
@@ -198,8 +224,7 @@ mod tests {
                 path: vec!["works".into()],
                 status,
                 duration_ms: 1.0,
-                flaky: false,
-                errors: vec![],
+                ..TestReport::default()
             },
         }
     }
@@ -211,12 +236,14 @@ mod tests {
             Event::RunStarted {
                 files: vec![id("a"), id("b")],
                 complete: true,
+                joins: false,
             },
             finished("a", Status::Failed),
             finished("b", Status::Passed),
             Event::RunStarted {
                 files: vec![id("a")],
                 complete: false,
+                joins: false,
             },
             finished("a", Status::Passed),
         ] {
@@ -237,6 +264,7 @@ mod tests {
         let run = |path| Event::RunStarted {
             files: vec![id(path)],
             complete: false,
+            joins: false,
         };
         let mut state = RunState::default();
         state.apply(&Event::RunFinished {

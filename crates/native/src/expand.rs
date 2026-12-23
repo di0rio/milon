@@ -59,10 +59,10 @@ pub fn expand(text: &str, kind: SourceType, files: &Files<'_>) -> Result<Option<
             Found::Glob(span) => {
                 let expression = reread(&allocator, text, span, kind)?;
                 let Expression::CallExpression(call) = &expression else {
-                    return Err(Error::Unsupported("this import.meta.glob".into()));
+                    return Err(Error::Unsupported);
                 };
                 if call.optional {
-                    return Err(Error::Unsupported("import.meta.glob?.()".into()));
+                    return Err(Error::Unsupported);
                 }
                 let (patterns, options) =
                     arguments(call).map_err(|failed| failed.at(text, span))?;
@@ -94,7 +94,7 @@ pub fn expand(text: &str, kind: SourceType, files: &Files<'_>) -> Result<Option<
             }
         };
         if edits.last().is_some_and(|(last, _)| span.start < last.end) {
-            return Err(Error::Unsupported("a glob inside another one".into()));
+            return Err(Error::Unsupported);
         }
         edits.push((span, code));
     }
@@ -144,7 +144,7 @@ fn reread<'a>(
         kind,
     )
     .parse_expression()
-    .map_err(|_| Error::Unsupported("this glob".into()))
+    .map_err(|_| Error::Unsupported)
 }
 
 struct Calls(Vec<Found>);
@@ -175,14 +175,14 @@ impl<'a> Visit<'a> for Calls {
 enum Failed {
     /// Vite's own error for this file.
     Invalid(String),
-    Unsupported(String),
+    Unsupported,
 }
 
 impl Failed {
     fn at(self, text: &str, span: Span) -> Error {
         match self {
             Self::Invalid(message) => transform::syntax_at(message, span.start as usize, text),
-            Self::Unsupported(what) => Error::Unsupported(what),
+            Self::Unsupported => Error::Unsupported,
         }
     }
 }
@@ -280,9 +280,7 @@ fn value(expression: &Expression) -> Result<(String, &'static str), Failed> {
         Expression::NumericLiteral(it) => Ok((it.value.to_string(), "number")),
         Expression::ObjectExpression(_) => Ok((String::new(), "object")),
         Expression::Identifier(it) if it.name != "undefined" => Err(not_static()),
-        _ => Err(Failed::Unsupported(
-            "computed import.meta.glob options".into(),
-        )),
+        _ => Err(Failed::Unsupported),
     }
 }
 
@@ -324,9 +322,7 @@ fn read_options(object: &ObjectExpression, options: &mut Options) -> Result<(), 
                                 .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
                         };
                         if !plain(&key) || !plain(&text) {
-                            return Err(Failed::Unsupported(
-                                "special characters in a glob query".into(),
-                            ));
+                            return Err(Failed::Unsupported);
                         }
                         pairs.push(if text.is_empty() {
                             key
@@ -415,15 +411,15 @@ impl Pattern {
 
     /// Matches paths below `folder`, or whole paths with `whole`.
     fn regex(&self, options: &Options, whole: bool) -> Result<Regex, Failed> {
-        let unsupported = || Failed::Unsupported(format!("the glob \"{}\"", self.rest));
-        let body = glob::to_regex(&self.rest, options.exhaustive).map_err(|_| unsupported())?;
+        let body =
+            glob::to_regex(&self.rest, options.exhaustive).map_err(|_| Failed::Unsupported)?;
         let folder = if whole {
             regex::escape(&format!("{}/", self.folder))
         } else {
             String::new()
         };
         let case = if options.ignore_case { "(?i)" } else { "" };
-        Regex::new(&format!("{case}^{folder}{}", &body[1..])).map_err(|_| unsupported())
+        Regex::new(&format!("{case}^{folder}{}", &body[1..])).map_err(|_| Failed::Unsupported)
     }
 }
 
@@ -450,7 +446,7 @@ fn search(files: &Files, patterns: &[String], options: &Options) -> Result<Vec<S
             None => (false, pattern.as_str()),
         };
         if glob.contains(['(', ')']) {
-            return Err(Failed::Unsupported("parentheses in a glob".into()));
+            return Err(Failed::Unsupported);
         }
         let parsed = if let Some(rest) = glob.strip_prefix('/') {
             Pattern::new(files.root, rest)
@@ -458,7 +454,7 @@ fn search(files: &Files, patterns: &[String], options: &Options) -> Result<Vec<S
             Pattern::new(&here, glob)
         } else if glob.starts_with("**") {
             if !negated {
-                return Err(Failed::Unsupported("a glob that starts with **".into()));
+                return Err(Failed::Unsupported);
             }
             // Matched below the folder that all the other patterns share.
             unwanted.push((Pattern::new("", glob), false));
@@ -474,7 +470,7 @@ fn search(files: &Files, patterns: &[String], options: &Options) -> Result<Vec<S
                 _ => Pattern::new(folder, to),
             }
         } else if files.tsconfig_paths || glob.starts_with('#') {
-            return Err(Failed::Unsupported(format!("the glob \"{glob}\"")));
+            return Err(Failed::Unsupported);
         } else {
             return Err(Failed::Invalid(format!(
                 "Invalid glob: \"{glob}\" (resolved: \"{glob}\"). It must start with '/' or './'"
