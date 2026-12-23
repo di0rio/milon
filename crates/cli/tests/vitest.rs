@@ -154,6 +154,23 @@ fn junit_report_has_every_result() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// The teardown can have containers to stop.
+#[test]
+fn a_report_that_cannot_be_written_does_not_skip_the_teardown() {
+    for engine in ENGINES {
+        let output = command("global-setup")
+            // A folder is no place for a file.
+            .args([engine, "--junit", FIXTURES])
+            .env("DELETE_ME", "1")
+            .output()
+            .unwrap();
+        let errors = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{engine} {errors}");
+        assert!(errors.contains("could not write"), "{engine} {errors}");
+        assert!(errors.contains("global teardown ran"), "{engine} {errors}");
+    }
+}
+
 #[test]
 fn unhandled_error_fails_a_run_whose_tests_passed() {
     for engine in ENGINES {
