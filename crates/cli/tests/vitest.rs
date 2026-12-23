@@ -704,6 +704,23 @@ fn failing_teardown_fails_the_run() {
 }
 
 #[test]
+fn a_plain_group_in_a_glob_finds_the_same_files() {
+    let config = "export default { test: { include: ['src/**/(*.)+(spec|test).+(ts|js)'] } }";
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let files = [
+        ("vitest.config.mjs", config),
+        ("src/a.test.ts", test),
+        ("src/x/b.c.spec.js", test),
+        ("src/test.ts", test),
+    ];
+    for engine in ENGINES {
+        let it = project(&format!("group{engine}"), &files);
+        let text = stdout(&milon(&it.0, &[engine]));
+        assert!(text.contains("Files  2 passed"), "{engine} {text}");
+    }
+}
+
+#[test]
 fn classic_jsx_uses_the_factory_of_the_project() {
     for engine in ENGINES {
         let output = milon("classic-jsx", &[engine]);

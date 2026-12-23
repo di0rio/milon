@@ -11,28 +11,41 @@ use regex::RegexSet;
 pub fn to_regex(glob: &str, dot: bool) -> Result<String, String> {
     let glob = glob.strip_prefix("./").unwrap_or(glob);
     let chars: Vec<char> = glob.chars().collect();
-    let mut out = String::from("^");
-    // What closes each open group, innermost last.
-    let mut groups: Vec<&str> = Vec::new();
-    let mut braces = 0;
+    let mut out = String::new();
+    // What closes each open group, innermost last, and whether a `+` can repeat it.
+    let mut groups: Vec<(&str, bool)> = Vec::new();
+    // For each open brace, whether it has a comma. Without one it is not a list.
+    let mut braces: Vec<bool> = Vec::new();
+    // Where `out` ended after the last group or class. A `+` right there repeats it.
+    let mut closed = usize::MAX;
     let mut i = 0;
     while i < chars.len() {
         let next = chars.get(i + 1);
         let starts_name = i == 0 || matches!(chars[i - 1], '/' | '{' | ',');
         match chars[i] {
-            '!' if next == Some(&'(') => return Err(glob.to_owned()),
+            // At the start it takes files away from the other globs.
+            '!' if i == 0 || next == Some(&'(') => return Err(glob.to_owned()),
             c @ ('?' | '*' | '+' | '@') if next == Some(&'(') => {
                 out.push_str("(?:");
-                groups.push(match c {
+                let close = match c {
                     '?' => ")?",
                     '*' => ")*",
                     '+' => ")+",
                     _ => ")",
-                });
+                };
+                groups.push((close, c == '@'));
                 i += 1;
             }
+            '(' if next == Some(&'?') => return Err(glob.to_owned()),
+            '(' => {
+                out.push_str("(?:");
+                groups.push((")", true));
+            }
+            '+' if out.len() == closed || !groups.is_empty() => out.push('+'),
+            '?' if out.len() == closed && chars[i - 1] == ')' => out.push('?'),
             '*' if next == Some(&'*') => {
-                let whole_segment = i == 0 || chars[i - 1] == '/';
+                let whole_segment = i == 0 || matches!(chars[i - 1], '/' | '{' | ',' | '(' | '|');
+                let ends = matches!(chars.get(i + 2), None | Some('}' | ',' | ')' | '|'));
                 if !dot && whole_segment && chars.get(i + 2) == Some(&'/') {
                     out.push_str("(?:[^/.][^/]*/)*");
                     i += 2;
@@ -45,8 +58,12 @@ pub fn to_regex(glob: &str, dot: bool) -> Result<String, String> {
                 } else if whole_segment && chars.get(i + 2) == Some(&'/') {
                     out.push_str("(?:[^/]+/)*");
                     i += 2;
-                } else {
+                } else if whole_segment && ends {
                     out.push_str(".*");
+                    i += 1;
+                } else {
+                    // Next to other text it is a plain `*`.
+                    out.push_str("[^/]*");
                     i += 1;
                 }
             }
@@ -55,25 +72,46 @@ pub fn to_regex(glob: &str, dot: bool) -> Result<String, String> {
             '?' if !dot && starts_name => out.push_str("[^/.]"),
             '?' => out.push_str("[^/]"),
             '|' if !groups.is_empty() => out.push('|'),
-            ')' if !groups.is_empty() => out.push_str(groups.pop().unwrap()),
+            ')' if !groups.is_empty() => {
+                let (close, repeats) = groups.pop().unwrap();
+                out.push_str(close);
+                closed = out.len();
+                // JavaScript does not allow a second `+` there, so nothing would match.
+                if !repeats && chars.get(i + 1) == Some(&'+') && chars.get(i + 2) != Some(&'(') {
+                    return Err(glob.to_owned());
+                }
+            }
             '{' => {
                 out.push_str("(?:");
-                braces += 1;
+                braces.push(false);
             }
-            '}' if braces > 0 => {
+            '}' if !braces.is_empty() => {
+                // `{a}` means these characters, and `{1..3}` a range.
+                if braces.pop() == Some(false) {
+                    return Err(glob.to_owned());
+                }
                 out.push(')');
-                braces -= 1;
+                closed = out.len();
             }
-            ',' if braces > 0 => out.push('|'),
+            ',' if !braces.is_empty() => {
+                *braces.last_mut().unwrap() = true;
+                out.push('|');
+            }
+            '[' if next == Some(&'[') => return Err(glob.to_owned()),
             '[' => {
                 let end = chars[i..].iter().position(|&c| c == ']').map(|n| n + i);
                 let Some(end) = end else {
                     return Err(glob.to_owned());
                 };
                 let class: String = chars[i + 1..end].iter().collect();
-                out.push('[');
-                out.push_str(&class.replacen('!', "^", usize::from(class.starts_with('!'))));
-                out.push(']');
+                let plain = !class.contains(|c: char| "-*+?.^${}(|)[]!\\".contains(c));
+                match class.strip_prefix(['!', '^']) {
+                    Some(rest) => out.push_str(&format!("[^/{rest}]")),
+                    // It also means these characters, for folders such as `[id]`.
+                    None if plain => out.push_str(&format!(r"(?:\[{class}\]|[{class}])")),
+                    None => out.push_str(&format!("[{class}]")),
+                }
+                closed = out.len();
                 i = end;
             }
             '\\' if next.is_some() => {
@@ -84,8 +122,12 @@ pub fn to_regex(glob: &str, dot: bool) -> Result<String, String> {
         }
         i += 1;
     }
-    out.push('$');
-    Ok(out)
+    // Also the path as it is written, for folders such as `(group)` and `[id]`.
+    Ok(if glob.contains(['(', '[']) {
+        format!("^(?:{out}|{})$", regex::escape(glob))
+    } else {
+        format!("^(?:{out})$")
+    })
 }
 
 fn set(globs: &[String]) -> Result<RegexSet, String> {
@@ -232,6 +274,57 @@ mod tests {
         }
         for path in ["a.ts", "a.test.json", "atest.ts", "a.test.ts.snap"] {
             assert!(!matches(glob, path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_plain_group_is_not_text() {
+        let glob = "src/**/(*.)+(spec|test).+(ts|tsx|js)";
+        for path in ["src/a.test.ts", "src/x/a.b.spec.tsx"] {
+            assert!(matches(glob, path), "{path}");
+        }
+        assert!(!matches(glob, "src/test.ts"));
+        assert!(matches("src/(a|b)/*.ts", "src/b/x.ts"));
+        assert!(!matches("app/(group)/*.ts", "app/(group)/x.ts"));
+        assert!(matches(r"app/\(group\)/*.ts", "app/(group)/x.ts"));
+        assert!(matches("(a)+.ts", "aa.ts") && !matches("(a)+.ts", "a+.ts"));
+        assert!(matches("(a)?.ts", ".ts") && !matches("(a)?.ts", "ab.ts"));
+        assert!(matches("@(a|b)+.ts", "ab.ts") && matches("@(a|b)?.ts", ".ts"));
+        assert!(matches("[a-c]+.ts", "ab.ts") && matches("a+.ts", "a+.ts"));
+    }
+
+    #[test]
+    fn a_path_matches_itself() {
+        for path in ["app/(group)/a.ts", "app/[id]/a.ts"] {
+            assert!(matches(path, path), "{path}");
+        }
+        assert!(matches("app/[id]/**/*.ts", "app/[id]/x/a.ts"));
+        assert!(matches("app/[id]/*.ts", "app/i/a.ts"));
+        let matcher = Matcher::new(&[], &["app/(group)".into()]).unwrap();
+        assert!(matcher.skips_folder("app/(group)"));
+    }
+
+    #[test]
+    fn two_stars_next_to_text_stop_at_folders() {
+        assert!(matches("src/**.test.ts", "src/a.test.ts"));
+        assert!(!matches("src/**.test.ts", "src/x/a.test.ts"));
+        assert!(matches("{src/**,lib/**}", "src/x/a.ts"));
+        assert!(matches("{**/a.ts,b.ts}", "x/y/a.ts"));
+        assert!(!matches("a[!b]c.ts", "a/c.ts"));
+    }
+
+    #[test]
+    fn what_would_match_other_files_is_refused() {
+        for glob in [
+            "a{1..3}.ts",
+            "{a}.ts",
+            "[[:alpha:]].ts",
+            "!(a).ts",
+            "+(a)+.ts",
+            "!a.ts",
+            "(?:a).ts",
+        ] {
+            assert!(to_regex(glob, true).is_err(), "{glob}");
         }
     }
 
