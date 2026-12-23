@@ -112,7 +112,16 @@ fn bail_stops_after_enough_failures() {
 fn a_file_that_bail_cuts_short_did_not_pass() {
     for engine in ENGINES {
         let started = Instant::now();
-        let text = stdout(&milon("bail-slow", &[engine]));
+        // Without the durations of an earlier run, the file that fails always starts first,
+        // also where only one fits at a time.
+        let cache = std::env::temp_dir().join(format!("milon-bail-{}", std::process::id()));
+        let output = command("bail-slow")
+            .arg(engine)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&cache);
+        let text = stdout(&output);
         assert!(
             text.contains("Files  1 failed, 1 not run"),
             "{engine} {text}"
