@@ -1,6 +1,7 @@
 /target
 node_modules
 fixtures/*/coverage
+fixtures/tmp-*
 npm/dist
 
 # Packages that the tests import.

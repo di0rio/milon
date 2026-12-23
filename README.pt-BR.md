@@ -23,7 +23,7 @@ Motor em Rust · 2x a 3x mais rápido que o `vitest run` na maioria dos projetos
 
 O milon mostra os seus testes no painel de terminal do Cursor, do VS Code ou do Zed. Ele ocupa poucas linhas embaixo, coloca o que quebrou no topo da lista e abre o diff quando você aperta Enter.
 
-O motor é escrito em Rust e roda seus testes com o `vi`, o `expect` e os snapshots do Vitest do seu projeto, então seus testes e sua config ficam como estão. Precisa do Vitest 3 ou mais novo e do Node.js 20 ou mais novo.
+O motor é escrito em Rust e roda seus testes com o `vi`, o `expect` e os snapshots do Vitest do seu projeto, então seus testes e sua config ficam como estão. Precisa do Vitest 3 ou mais novo e do Node.js 22.12 ou mais novo.
 
 Projeto pessoal e open source (MIT, veja [LICENSE](LICENSE)). O milon não tem ligação com o time do Vitest.
 
@@ -155,7 +155,7 @@ Medianas de 2 a 5 rodadas alternadas com o cache quente, num computador com 16 t
 
 ### O que ainda roda no Vitest
 
-O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa coverage, modo browser, testes de tipo, benchmarks, um ambiente próprio, plugins que compilam código (como Vue ou Svelte, ou plugins de Babel e SWC colocados no do React), configurações do compilador do Vite que ele não lê (`define`, `jsxInject`, `target` antigo e afins), `server.deps.external` ou Vitest 3. O `--engine vitest` força isso.
+O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa coverage, modo browser, testes de tipo, benchmarks, um ambiente próprio, plugins que compilam código (como Vue ou Svelte, ou plugins de Babel e SWC colocados no do React), configurações do compilador do Vite que ele não lê (`define`, `jsxInject`, `target` antigo e afins), `server.deps.external` ou um Vitest anterior ao 4.1. O `--engine vitest` força isso.
 
 Os reporters do Vitest não rodam no milon. Se a sua config tem `outputFile` (um relatório JUnit, por exemplo), o milon avisa que não grava esse arquivo.
 

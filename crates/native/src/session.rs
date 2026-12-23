@@ -19,7 +19,8 @@ use crate::{
     config::{Config, Project},
     glob::{Matcher, relative, slashes},
     graph::{Graph, Module},
-    pack, probe,
+    pack,
+    probe::{self, Failure},
     resolve::{PackageResolver, Target},
     setup::{HOST, Host, Setup},
     transform::Request,
@@ -80,6 +81,16 @@ struct Selection {
     pattern: Option<String>,
 }
 
+impl Selection {
+    fn includes(&self, shown: &str) -> bool {
+        self.filters.is_empty()
+            || self
+                .filters
+                .iter()
+                .any(|filter| shown.contains(filter.trim_start_matches("./")))
+    }
+}
+
 pub struct Session {
     root: PathBuf,
     cache: PathBuf,
@@ -103,6 +114,10 @@ pub struct Session {
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
     watcher: Option<Watcher>,
+    /// The config on disk does not load, so `config` is an older one.
+    broken: bool,
+    /// The packages that V8 compiled are on disk, for the Node.js in use.
+    compiled: bool,
     /// The worker that is saving the compiled packages.
     saving: Option<usize>,
     /// Runs `globalSetup`, and its teardown at the end.
@@ -116,6 +131,15 @@ pub struct Session {
 
 fn has_dom(environment: &str) -> bool {
     matches!(environment, "jsdom" | "happy-dom")
+}
+
+fn matchers(config: &Config) -> Result<Vec<Arc<Matcher>>, String> {
+    config
+        .projects
+        .iter()
+        .map(|project| Matcher::new(&project.include, &project.exclude).map(Arc::new))
+        .collect::<Result<_, _>>()
+        .map_err(|glob| format!("the file pattern {glob}"))
 }
 
 /// The file's own `@vitest-environment` comment wins over the config.
@@ -149,16 +173,13 @@ impl Session {
         outputs: mpsc::UnboundedSender<Output>,
     ) -> Result<Self, String> {
         let cache = probe::cache_folder(&root);
-        let config = probe::read(&root, &cache).await?;
+        let config = probe::read(&root, &cache)
+            .await
+            .map_err(|(Failure::Unsupported(reason) | Failure::Broken(reason))| reason)?;
         if config.coverage && !watch {
             return Err("coverage".into());
         }
-        let matchers = config
-            .projects
-            .iter()
-            .map(|project| Matcher::new(&project.include, &project.exclude).map(Arc::new))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|glob| format!("the file pattern {glob}"))?;
+        let matchers = matchers(&config)?;
         let durations = fs::read(cache.join("durations.json"))
             .ok()
             .and_then(|text| serde_json::from_slice(&text).ok())
@@ -187,6 +208,8 @@ impl Session {
             dynamic: BTreeMap::new(),
             unused: FxHashSet::default(),
             durations,
+            broken: false,
+            compiled: false,
             saving: None,
             host: None,
             setup: None,
@@ -275,13 +298,7 @@ impl Session {
             };
             for path in paths {
                 let shown = relative(&self.root, &path);
-                let filters = &self.selection.filters;
-                if files.is_empty()
-                    && !filters.is_empty()
-                    && !filters
-                        .iter()
-                        .any(|filter| shown.contains(filter.trim_start_matches("./")))
-                {
+                if files.is_empty() && !self.selection.includes(&shown) {
                     continue;
                 }
                 plan.push(Self::planned(index, project, &path, shown)?);
@@ -387,26 +404,7 @@ impl Session {
         } else {
             plan.clone()
         };
-        let kinds: BTreeSet<_> = everything
-            .iter()
-            .map(|it| (it.kind.0, has_dom(&it.kind.1)))
-            .collect();
-        for (index, dom) in kinds {
-            let entries: Vec<_> = everything
-                .iter()
-                .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (index, dom))
-                .flat_map(|it| self.entries(it))
-                .collect();
-            let project = &self.config.projects[index];
-            let graph = match self.graphs.entry((index, dom)) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Graph::new(
-                    Arc::new(project.clone()),
-                    if dom { &project.client } else { &project.ssr },
-                )?),
-            };
-            graph.load(entries)?;
-        }
+        self.load_graphs(&everything)?;
         self.prepare_packages()?;
         if let Some(watcher) = &mut self.watcher {
             for (index, project) in self.config.projects.iter().enumerate() {
@@ -433,6 +431,31 @@ impl Session {
         self.assign()
     }
 
+    /// Compiles what these files load, except what is already known.
+    fn load_graphs(&mut self, files: &[Planned]) -> Result<(), String> {
+        let kinds: BTreeSet<_> = files
+            .iter()
+            .map(|it| (it.kind.0, has_dom(&it.kind.1)))
+            .collect();
+        for (index, dom) in kinds {
+            let entries: Vec<_> = files
+                .iter()
+                .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (index, dom))
+                .flat_map(|it| self.entries(it))
+                .collect();
+            let project = &self.config.projects[index];
+            let graph = match self.graphs.entry((index, dom)) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Graph::new(
+                    Arc::new(project.clone()),
+                    if dom { &project.client } else { &project.ssr },
+                )?),
+            };
+            graph.load(entries)?;
+        }
+        Ok(())
+    }
+
     fn prepare_packages(&mut self) -> Result<(), String> {
         let mut entries: Vec<_> = self.graphs.values().flat_map(Graph::packages).collect();
         if self.known.values().any(|it| it.kind.1 == JSDOM) {
@@ -452,6 +475,7 @@ impl Session {
                 self.workers.clear();
             }
             self.packages = packages;
+            self.compiled = false;
             self.init_workers();
         }
         Ok(())
@@ -630,8 +654,7 @@ impl Session {
         if let Ok(text) = serde_json::to_vec(&self.durations) {
             let _ = pack::write(&self.cache.join("durations.json"), &text);
         }
-        let compiled = self.packages.with_extension("js.v8");
-        if !compiled.is_file()
+        if !self.compiled
             && !self.workers.iter().any(|it| self.saving == Some(it.id))
             && let Some(worker) = self.workers.iter().find(|it| it.ready)
         {
@@ -801,8 +824,9 @@ impl Session {
         };
         let worker = &mut self.workers[index];
         match reply {
-            Reply::Ready => {
+            Reply::Ready { compiled } => {
                 worker.ready = true;
+                self.compiled |= compiled;
                 return self.assign();
             }
             Reply::Event { event } => self.report(index, event),
@@ -823,7 +847,10 @@ impl Session {
                 }
                 return self.assign();
             }
-            Reply::Saved => self.saving = None,
+            Reply::Saved => {
+                self.saving = None;
+                self.compiled = true;
+            }
             Reply::Output { stream, text } => {
                 let file = worker.job.as_ref().map(|job| job.file.clone());
                 self.emit(Event::Log { stream, text, file });
@@ -958,31 +985,63 @@ impl Session {
         Ok(())
     }
 
+    /// Runs everything again with another config.
+    async fn reconfigure(
+        &mut self,
+        config: Config,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+    ) -> Result<(), String> {
+        self.broken = false;
+        self.matchers = matchers(&config)?;
+        self.config = config;
+        self.jsdom = None;
+        self.graphs.clear();
+        self.abandon();
+        // They point at projects by position, and those can be others now.
+        let known = std::mem::take(&mut self.known);
+        if !self.stop_setup(commands).await {
+            return Ok(());
+        }
+        let plan = self.plan(&[])?;
+        let paths: BTreeSet<_> = plan.iter().map(|it| &it.file.path).collect();
+        for file in known.keys().filter(|file| !paths.contains(&file.path)) {
+            self.emit(Event::FileRemoved {
+                path: file.path.clone(),
+            });
+        }
+        self.start(plan, self.selection.filters.is_empty(), false)
+    }
+
     async fn changed(
         &mut self,
         paths: BTreeSet<PathBuf>,
         commands: &mut mpsc::UnboundedReceiver<Command>,
     ) -> Result<(), String> {
-        if self.known.is_empty() && self.run.is_none() {
-            return Ok(());
-        }
-        if paths.iter().any(|path| {
-            self.config.files.contains(path)
-                || self.config.global_setup.contains(path)
-                || path
-                    .file_name()
-                    .is_some_and(|name| name.to_string_lossy().starts_with(".env"))
-                || path.ends_with("tsconfig.json")
-        }) {
-            self.config = probe::read(&self.root, &self.cache).await?;
-            self.jsdom = None;
-            self.graphs.clear();
-            self.abandon();
-            if !self.stop_setup(commands).await {
-                return Ok(());
+        // A broken config can also be fixed by a file that it could not import.
+        if self.broken
+            || paths.iter().any(|path| {
+                self.config.files.contains(path)
+                    || self.config.global_setup.contains(path)
+                    || path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with(".env"))
+                    || path.ends_with("tsconfig.json")
+            })
+        {
+            match probe::read(&self.root, &self.cache).await {
+                Ok(config) => return self.reconfigure(config, commands).await,
+                Err(Failure::Unsupported(reason)) => return Err(reason),
+                // Often a file saved halfway. Other files can have changed with it.
+                Err(Failure::Broken(reason)) => {
+                    if !self.broken {
+                        let reason = reason.lines().next().unwrap_or_default();
+                        self.emit(Event::Warning {
+                            message: format!("milon keeps the old config, because of {reason}"),
+                        });
+                    }
+                    self.broken = true;
+                }
             }
-            let plan = self.plan(&[])?;
-            return self.start(plan, self.selection.filters.is_empty(), false);
         }
 
         // A new folder can bring files with it, and only the folder is reported.
@@ -1067,12 +1126,7 @@ impl Session {
                         });
                     }
                 } else if self.matchers[index].is_test(&relative(&project.dir, path))
-                    && (self.selection.filters.is_empty()
-                        || self
-                            .selection
-                            .filters
-                            .iter()
-                            .any(|it| shown.contains(it.as_str())))
+                    && self.selection.includes(&shown)
                 {
                     // Again even when known, because its environment comment can be new.
                     let planned = Self::planned(index, project, path, shown.clone())?;
@@ -1082,7 +1136,9 @@ impl Session {
             }
         }
         if run.is_empty() {
-            return Ok(());
+            // The next change is only noticed in files that the graphs know.
+            let known: Vec<_> = self.known.values().cloned().collect();
+            return self.load_graphs(&known);
         }
         // What was cut short has no result yet, so it runs again too.
         if let Some(current) = &self.run {

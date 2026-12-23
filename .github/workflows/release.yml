@@ -1,10 +1,20 @@
-# Builds the npm package with the binary of every system. Publishing stays a manual step.
+# To release, change `version` in Cargo.toml and merge it to main. A version without a tag is
+# tested, built, tried on every system, published to npm and tagged.
+# Started by hand on another branch, it does everything except publishing.
+# Versions such as 1.0.0-rc.1 are not supported: npm wants a dist-tag for them.
+#
+# npm trusts this file by its name, so there is no token to keep:
+# npmjs.com > milon-cli > Settings > Trusted publisher.
 name: Release package
 
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
   workflow_dispatch:
+
+# Two releases must not publish at once, and none may be cut in half.
+concurrency:
+  group: release-${{ github.ref }}
 
 permissions:
   contents: read
@@ -14,14 +24,26 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.read.outputs.matrix }}
+      version: ${{ steps.read.outputs.version }}
+      new: ${{ steps.read.outputs.new }}
     steps:
       - uses: actions/checkout@v7
       - id: read
         run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "milon").version')
+          tag=$(git ls-remote --tags origin "refs/tags/v$version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "new=$([ -z "$tag" ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
           echo "matrix=$(jq -c '{include: (to_entries | map({target: .key} + .value))}' npm/targets.json)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: targets
+    if: needs.targets.outputs.new == 'true' || github.event_name == 'workflow_dispatch'
+    uses: ./.github/workflows/ci.yml
 
   build:
     needs: targets
+    if: needs.targets.outputs.new == 'true' || github.event_name == 'workflow_dispatch'
     strategy:
       matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
@@ -90,3 +112,36 @@ jobs:
           npm install --no-fund --no-audit vitest ../tarball/milon.tgz
           npx milon --version
           npx milon run
+
+  publish:
+    needs: [targets, test, try]
+    if: needs.targets.outputs.new == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.targets.outputs.version }}
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@v8
+        with:
+          name: npm-tarball
+      # A second attempt must still reach the tag when only that part failed, but the tag must
+      # never name other code than what npm has. Then re-run the failed job of the first run.
+      - run: |
+          published=$(npm view "milon-cli@$VERSION" dist.integrity || true)
+          if [ -z "$published" ]; then
+            npm publish ./milon.tgz
+          elif [ "$published" != "sha512-$(openssl dgst -sha512 -binary milon.tgz | base64 -w0)" ]; then
+            echo "::error::npm already has another build of $VERSION"
+            exit 1
+          fi
+      - run: gh release create "v$VERSION" --target "$GITHUB_SHA" --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

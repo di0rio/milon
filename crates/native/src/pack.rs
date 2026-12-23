@@ -8,7 +8,7 @@ use std::{
     hash::{BuildHasher, Hasher},
     io,
     path::{Path, PathBuf},
-    time::UNIX_EPOCH,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rayon::prelude::*;
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     graph::{self, PackageModule},
+    resolve::PackageResolver,
     transform::{Package, Request},
 };
 
@@ -27,7 +28,12 @@ struct Manifest {
     entries: Vec<String>,
     /// Size and modification time of each file.
     files: Vec<(String, u64, u64)>,
+    /// What these files ask for and was not installed.
+    missing: Vec<(String, Request, String)>,
 }
+
+/// Longer than any run between two calls of [`prepare`].
+const UNUSED: Duration = Duration::from_hours(24);
 
 fn stamp(path: &str) -> Option<(u64, u64)> {
     let data = fs::metadata(path).ok()?;
@@ -67,7 +73,20 @@ pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
             .files
             .par_iter()
             .all(|(path, size, time)| stamp(path) == Some((*size, *time)))
+        && {
+            let resolver = PackageResolver::default();
+            old.missing.par_iter().all(|(id, request, specifier)| {
+                resolver
+                    .resolve(Path::new(id), *request, specifier)
+                    .is_none()
+            })
+        }
     {
+        // Shows `remove_unused` that it is in use. Without this it only goes sooner.
+        let _ = fs::File::options()
+            .append(true)
+            .open(&old.script)
+            .and_then(|file| file.set_modified(SystemTime::now()));
         return Ok(old.script.clone());
     }
 
@@ -90,12 +109,7 @@ pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
     fs::create_dir_all(cache)?;
     let path = cache.join(format!("packages-{:016x}.js", hasher.finish()));
     write(&path, code.as_bytes())?;
-    if let Some(old) = old
-        && old.script != path
-    {
-        let _ = fs::remove_file(old.script.with_extension("js.v8"));
-        let _ = fs::remove_file(old.script);
-    }
+    remove_unused(cache, &path);
     let manifest = Manifest {
         milon: build(),
         script: path.clone(),
@@ -106,9 +120,38 @@ pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
                 stamp(&module.id).map(|(size, time)| (module.id.clone(), size, time))
             })
             .collect(),
+        missing: modules
+            .iter()
+            .flat_map(|module| {
+                module
+                    .missing
+                    .iter()
+                    .map(|(request, specifier)| (module.id.clone(), *request, specifier.clone()))
+            })
+            .collect(),
     };
     write(&manifest_path, &serde_json::to_vec(&manifest)?)?;
     Ok(path)
+}
+
+/// Another milon in the same project can still start workers with an earlier script, so only
+/// those that nobody used for a while go.
+fn remove_unused(cache: &Path, current: &Path) {
+    let current = current.file_name().unwrap_or_default().to_string_lossy();
+    for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let unused = || {
+            let modified = entry.metadata().and_then(|data| data.modified()).ok()?;
+            Some(modified.elapsed().ok()? > UNUSED)
+        };
+        if name.starts_with("packages-")
+            && !name.starts_with(&*current)
+            && unused().unwrap_or(false)
+        {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Two milon processes can write the same file, and a reader must never see half of it.
@@ -173,4 +216,77 @@ fn preload(modules: &[PackageModule]) -> Vec<&str> {
     ids.sort_unstable();
     ids.dedup();
     ids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let folder = std::env::temp_dir().join(format!("milon-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&folder);
+            fs::create_dir_all(&folder).unwrap();
+            Self(folder)
+        }
+
+        /// Returns the id of the package's only file.
+        fn package(&self, name: &str, code: &str) -> String {
+            let folder = self.0.join("node_modules").join(name);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("package.json"),
+                format!(r#"{{"name":"{name}","type":"module","main":"index.js"}}"#),
+            )
+            .unwrap();
+            fs::write(folder.join("index.js"), code).unwrap();
+            crate::glob::slashes(&folder.join("index.js"))
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_package_installed_later_is_found() {
+        let folder = Folder::new("later");
+        let cache = folder.0.join("cache");
+        let host = folder.package("host", "export { default } from 'peer'\n");
+        let before = prepare(&cache, std::slice::from_ref(&host)).unwrap();
+        assert_eq!(
+            prepare(&cache, std::slice::from_ref(&host)).unwrap(),
+            before
+        );
+        folder.package("peer", "export default 'the peer'\n");
+        let after = prepare(&cache, &[host]).unwrap();
+        assert!(fs::read_to_string(after).unwrap().contains("the peer"));
+    }
+
+    #[test]
+    fn a_script_stays_while_another_milon_can_use_it() {
+        let folder = Folder::new("shared");
+        let cache = folder.0.join("cache");
+        let long_ago = |path: &Path| {
+            let file = fs::File::options().append(true).open(path).unwrap();
+            file.set_modified(SystemTime::now() - UNUSED * 2).unwrap();
+        };
+        let one = [folder.package("one", "export default 1\n")];
+        let first = prepare(&cache, &one).unwrap();
+        long_ago(&first);
+        // Using it again counts, however old it is.
+        assert_eq!(prepare(&cache, &one).unwrap(), first);
+        let second = prepare(&cache, &[folder.package("two", "export default 2\n")]).unwrap();
+        assert_ne!(second, first);
+        assert!(first.is_file());
+
+        long_ago(&first);
+        prepare(&cache, &[folder.package("three", "export default 3\n")]).unwrap();
+        assert!(!first.is_file());
+        assert!(second.is_file());
+    }
 }

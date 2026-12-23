@@ -123,20 +123,21 @@ function jsxOptions({ oxc, esbuild }) {
 
 try {
   const { createVitest, version } = await import('vitest/node')
-  const major = Number.parseInt(version)
-  if (major < 4) {
+  const [major, minor] = version.split('.').map(Number)
+  // The worker of 4.0 keeps mocks and state between files in another way.
+  if (major < 4 || (major === 4 && minor < 1)) {
     write({ unsupported: `Vitest ${version}` })
   } else {
     const vitest = await createVitest('test', { root, watch: false, reporters: [{}] }, {})
     const projects = []
     let unsupported
-    const files = new Set()
+    // Before Vitest 5, projects inside the root config do not name its file.
+    const files = new Set([vitest.vite, ...vitest.projects.map(({ vite }) => vite)].flatMap(({ config }) => [config.configFile, ...config.configFileDependencies]).filter(Boolean))
     for (const project of vitest.projects) {
       const { vite, config: test } = project
       const { config } = vite
       unsupported ??= blockers({ config: { vite: config, test } })
       unsupported ??= await customCompiler({ config })
-      for (const file of [config.configFile, ...config.configFileDependencies]) if (file) files.add(file)
       for (const alias of config.resolve.alias) if (alias.customResolver) unsupported ??= 'an alias with customResolver'
       projects.push({
         name: project.name || null,
@@ -174,8 +175,8 @@ try {
     const listed = vitest.vite.config.test?.projects ?? []
     // A new folder can match a pattern, and only Vitest knows which ones do.
     const cacheable = !listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
-    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, output_file: !!vitest.config.outputFile, vitest: vitestRoot, node: process.version, files: [...files], global_setup, pass_with_no_tests, projects, unsupported: unsupported ?? null })
+    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, output_file: !!vitest.config.outputFile, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
-  write({ unsupported: `a config that Vitest could not load here (${error.message})` })
+  write({ broken: `a config that Vitest could not load here (${error.message})` })
 }

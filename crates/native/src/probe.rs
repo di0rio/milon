@@ -12,7 +12,10 @@ use std::{
 use regex::Regex;
 use rustc_hash::FxBuildHasher;
 use serde::{Deserialize, Serialize};
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+};
 
 use crate::{config::Config, pack::write};
 
@@ -20,7 +23,16 @@ use crate::{config::Config, pack::write};
 #[serde(untagged)]
 enum Answer {
     Unsupported { unsupported: String },
+    Broken { broken: String },
     Config(Box<Config>),
+}
+
+/// Why there is no config to work with.
+pub enum Failure {
+    /// The project needs Vitest itself.
+    Unsupported(String),
+    /// The config does not load.
+    Broken(String),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,13 +114,17 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
         "vite.config.mjs",
         "package.json",
     ];
-    const LOCKS: [&str; 6] = [
+    const LOCKS: [&str; 9] = [
         "package-lock.json",
         "pnpm-lock.yaml",
         "yarn.lock",
         "bun.lock",
         "bun.lockb",
         "tsconfig.json",
+        // Written by each install, which can come long after a new lockfile.
+        "node_modules/.package-lock.json",
+        "node_modules/.modules.yaml",
+        "node_modules/.yarn-state.yml",
     ];
     let mut parts = BTreeMap::new();
     let mut add = |path: PathBuf| {
@@ -137,6 +153,13 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
             }
         }
     }
+
+    // Not every package manager leaves such a file, and the config is only good for the
+    // Vitest that wrote it.
+    let vitest = root.ancestors().find_map(|folder| {
+        fs::read_to_string(folder.join("node_modules/vitest/package.json")).ok()
+    });
+    parts.insert("vitest".into(), vitest.unwrap_or_default());
 
     let mut names = BTreeSet::from(
         [
@@ -179,8 +202,7 @@ fn roots(config: &Config) -> Vec<PathBuf> {
     config.projects.iter().map(|it| it.root.clone()).collect()
 }
 
-/// `Err` says why the project needs Vitest itself.
-pub async fn read(root: &Path, cache: &Path) -> Result<Config, String> {
+pub async fn read(root: &Path, cache: &Path) -> Result<Config, Failure> {
     let path = cache.join("config.json");
     if let Some(cached) = fs::read(&path)
         .ok()
@@ -190,23 +212,32 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, String> {
         return Ok(cached.config);
     }
 
-    let output = Command::new("node")
+    let mut node = Command::new("node")
         .args(["--input-type=module", "--eval", include_str!("probe.mjs")])
         .current_dir(root)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| format!("Node.js did not start ({error})"))?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let answer = text
-        .lines()
-        .find_map(|line| line.strip_prefix('\u{1e}'))
-        .ok_or("a config that stopped Node.js")?;
+        .spawn()
+        .map_err(|error| Failure::Unsupported(format!("Node.js did not start ({error})")))?;
+    let mut output = BufReader::new(node.stdout.take().expect("stdout is piped"));
+    let mut line = Vec::new();
+    // Only until the answer: Node 24 sometimes hangs while it exits, after Vite's native
+    // code was loaded.
+    let answer = loop {
+        line.clear();
+        if !matches!(output.read_until(b'\n', &mut line).await, Ok(1..)) {
+            return Err(Failure::Broken("a config that stopped Node.js".into()));
+        }
+        if let Some(answer) = line.strip_prefix(b"\x1e") {
+            break answer;
+        }
+    };
     // The full answer has `unsupported: null`, which does not match the first variant.
-    match serde_json::from_str(answer) {
-        Ok(Answer::Unsupported { unsupported }) => Err(unsupported),
+    match serde_json::from_slice(answer) {
+        Ok(Answer::Unsupported { unsupported }) => Err(Failure::Unsupported(unsupported)),
+        Ok(Answer::Broken { broken }) => Err(Failure::Broken(broken)),
         Ok(Answer::Config(config)) => {
             let files = config.files.clone();
             let certain = files.iter().all(|file| {
@@ -232,13 +263,34 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, String> {
             drop(saved);
             Ok(cached.config)
         }
-        Err(error) => Err(format!("a config that milon could not read ({error})")),
+        Err(error) => Err(Failure::Unsupported(format!(
+            "a config that milon could not read ({error})"
+        ))),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_vitest_needs_another_answer() {
+        let root = std::env::temp_dir().join(format!("milon-upgrade-{}", std::process::id()));
+        let vitest = root.join("node_modules/vitest");
+        fs::create_dir_all(&vitest).unwrap();
+        let fingerprint_of = |version: &str| {
+            fs::write(vitest.join("package.json"), version).unwrap();
+            fingerprint(&root, &[], &[])
+        };
+        let (old, new, again) = (
+            fingerprint_of("5.1.2"),
+            fingerprint_of("5.1.3"),
+            fingerprint_of("5.1.2"),
+        );
+        fs::remove_dir_all(&root).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(old, again);
+    }
 
     #[test]
     fn finds_what_a_config_reads() {

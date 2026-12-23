@@ -4,9 +4,12 @@ on:
   push:
     branches: [main, 'feat/**']
   pull_request:
+  # Releases run the same checks.
+  workflow_call:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A release must not cancel the CI of the same branch.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -18,15 +21,25 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [24]
+        # The one in the lockfile. Without a value here, the last row would replace the first.
+        vitest: [locked]
+        include:
+          # The oldest Node.js line and the oldest Vitest that the native engine supports.
+          - { os: ubuntu-latest, node: 22, vitest: locked }
+          - { os: ubuntu-latest, node: 24, vitest: 4.1.0 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
       - uses: Swatinem/rust-cache@v2
       - run: npm ci --prefix fixtures
+      - if: matrix.vitest != 'locked'
+        run: npm install --prefix fixtures --no-save vitest@${{ matrix.vitest }} @vitest/coverage-v8@${{ matrix.vitest }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
+      # Only Vitest 5 fails a run for its setup or teardown in the way that these two check.
+      - run: cargo test -- ${{ matrix.vitest != 'locked' && '--skip failing_setup --skip failing_teardown' || '' }}

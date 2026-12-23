@@ -458,6 +458,8 @@ pub struct PackageModule {
     pub id: String,
     pub code: Package,
     pub requests: Vec<(Request, String, String)>,
+    /// What was not found, often an optional package.
+    pub missing: Vec<(Request, String)>,
 }
 
 /// Compiles the packages that `entries` load. Broken files stay out, and Node reports them
@@ -505,21 +507,21 @@ fn package(resolver: &PackageResolver, id: &str) -> Option<PackageModule> {
         }
         _ => Package::Native,
     };
-    let requests = match code {
-        // Node loads what they need.
-        Package::Native => Vec::new(),
-        _ => found
-            .into_iter()
-            .filter(|(_, specifier)| !is_builtin(specifier))
-            .filter_map(|(request, specifier)| {
-                let to = resolver.resolve(&path, request, &specifier)?;
-                Some((request, specifier, to))
-            })
-            .collect(),
-    };
+    let (mut requests, mut missing) = (Vec::new(), Vec::new());
+    // Node loads what native ones need.
+    if code != Package::Native {
+        for (request, specifier) in found {
+            match resolver.resolve(&path, request, &specifier) {
+                Some(to) => requests.push((request, specifier, to)),
+                None if is_builtin(&specifier) => {}
+                None => missing.push((request, specifier)),
+            }
+        }
+    }
     Some(PackageModule {
         id: id.to_owned(),
         code,
         requests,
+        missing,
     })
 }
