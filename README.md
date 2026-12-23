@@ -105,7 +105,7 @@ milon -u              # writes new and changed snapshots, then exits
 milon --coverage      # runs once and measures coverage
 ```
 
-If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milon-cli button`, `pnpm milon button`, `bunx milon-cli button`. With `npx` and `bunx`, write `milon-cli`: where it is not installed, they download the package with the name you type, and `milon` is not this project.
+If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milon-cli button`, `pnpm milon button`, `bunx milon-cli button`. `npx` and `bunx` look for a package with the name you type, so there it is `milon-cli`.
 
 | Key | What it does |
 |---|---|
@@ -174,7 +174,7 @@ Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 thre
 
 ### What still runs in Vitest
 
-milon switches to Vitest's own engine and says why when a project uses browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte, or Babel and SWC plugins added to the React one), Vite compiler settings it does not read (`define`, `jsxInject`, old `target`s and the like), `server.deps.external`, coverage with a provider other than V8, or a Vitest older than 4.1. `--engine vitest` forces it.
+milon switches to Vitest's own engine and says why when a project uses browser mode, type tests, benchmarks, `isolate: false`, a pool other than `forks` and `threads`, a custom environment, plugins that compile code (such as Vue or Svelte, or Babel and SWC plugins added to the React one), Vite compiler settings it does not read (`define`, `jsxInject`, old `target`s and the like), `server.deps.external`, coverage with a provider other than V8, or a Vitest older than 4.1. `--engine vitest` forces it.
 
 Vitest's reporters do not run in milon. A JUnit report is written by milon itself, and it names any other reporter that your config asks for.
 
@@ -192,7 +192,7 @@ Vitest's reporters do not run in milon. A JUnit report is written by milon itsel
 
 Milo of Croton was a wrestler in ancient Greece. He is said to have carried a calf every day until it was a bull. The logo is that bull standing in a discus, and its horns, legs and head form an M.
 
-## Run from source
+## Contributing
 
 ```sh
 npm ci --prefix fixtures
@@ -204,6 +204,8 @@ Before committing (CI runs the same):
 ```sh
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
+
+[AGENTS.md](AGENTS.md) maps the code, for people and for coding agents, and says how a release works. Report a vulnerability as [SECURITY.md](SECURITY.md) says, not in an issue.
 
 ## License
 

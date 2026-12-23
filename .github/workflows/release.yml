@@ -4,7 +4,8 @@
 # Versions such as 1.0.0-rc.1 are not supported: npm wants a dist-tag for them.
 #
 # npm trusts this file by its name, so there is no token to keep:
-# npmjs.com > milon-cli > Settings > Trusted publisher.
+# npmjs.com > milon-cli > Settings > Trusted publisher, with the environment `npm` and direct
+# publishing allowed.
 name: Release package
 
 on:
