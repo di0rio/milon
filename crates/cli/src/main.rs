@@ -251,10 +251,11 @@ async fn run(args: Options) -> Result<u8, String> {
         }
     };
 
-    if let Some(path) = junit {
+    // An error waits for the teardown, which can have containers to stop.
+    let written = junit.map_or(Ok(()), |path| {
         junit::write(&path, &state)
-            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
-    }
+            .map_err(|error| format!("could not write {}: {error}", path.display()))
+    });
 
     engine.request_shutdown().await;
     let mut slow = pin!(tokio::time::sleep(SLOW_TEARDOWN));
@@ -281,6 +282,7 @@ async fn run(args: Options) -> Result<u8, String> {
         }
     }
 
+    written?;
     if state.files.is_empty() && outcome == Outcome::Failed {
         return Err(match args.shard {
             Some(_) => {
