@@ -387,16 +387,15 @@ impl Graph {
         if !module || query.split('&').any(|it| it == "inline") {
             return "\"\"".into();
         }
-        let name = if self.project.plain_class_names {
-            "style".to_owned()
-        } else {
-            let path = crate::glob::relative(&self.project.root, Path::new(id));
-            format!(
-                "`_${{style}}_${{process.getBuiltinModule('crypto').createHash('sha1').update({}).digest('hex').slice(0, 6)}}`",
-                quote(&path)
-            )
-        };
-        format!("new Proxy(Object.create(null), {{ get(_, style) {{ return {name} }} }})")
+        if self.project.plain_class_names {
+            return "new Proxy(Object.create(null), { get(_, style) { return style } })".into();
+        }
+        let path = crate::glob::relative(&self.project.root, Path::new(id));
+        // Once and early, because tests can replace `createHash`.
+        format!(
+            "(hash => new Proxy(Object.create(null), {{ get(_, style) {{ return `_${{style}}_${{hash}}` }} }}))(process.getBuiltinModule('crypto').createHash('sha1').update({}).digest('hex').slice(0, 6))",
+            quote(&path)
+        )
     }
 
     /// Where Vite's server would serve a file.

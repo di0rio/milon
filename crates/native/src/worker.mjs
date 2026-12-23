@@ -51,8 +51,6 @@ function nodeRequire(id) {
   return nodeRequires.get(id)
 }
 
-const isVitest = specifier => /^@?vitest(\/|$)/.test(specifier)
-
 /** Node never drops an ES module, so only a new process forgets it. Vitest is meant to stay. */
 function fromNode(id) {
   if (!isBuiltin(id) && !id.endsWith('.node') && !/[\\/]node_modules[\\/]@?vitest[\\/]/.test(id)) dirty = true
