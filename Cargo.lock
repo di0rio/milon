@@ -1210,6 +1210,7 @@ dependencies = [
  "notify",
  "oxc",
  "oxc_resolver",
+ "oxc_sourcemap",
  "oxc_transformer_plugins",
  "rayon",
  "regex",

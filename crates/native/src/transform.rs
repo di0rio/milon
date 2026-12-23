@@ -17,6 +17,7 @@ use oxc::{
     transformer::{HelperLoaderMode, JsxRuntime, TransformOptions, Transformer},
 };
 use oxc_resolver::CompilerOptions;
+use oxc_sourcemap::SourceMap;
 use oxc_transformer_plugins::ModuleRunnerTransform;
 use serde::{Deserialize, Serialize};
 
@@ -124,8 +125,10 @@ pub fn source(
         .build(&program)
         .semantic
         .into_scoping();
+    keep_export_comments(&program);
     ModuleRunnerTransform::new().transform(&allocator, &mut program, scoping);
     protect_exports(&mut program, &ast);
+    Imported.visit_program(&mut program);
     if text.contains("mock") || text.contains("hoisted") {
         hoist_mocks(&mut program, &allocator, &ast)?;
     }
@@ -393,6 +396,96 @@ fn protect_exports<'a>(program: &mut Program<'a>, ast: &AstBuilder<'a>) {
         {
             object.name = ast.allocator().alloc_str("globalThis.Object").into();
         }
+    }
+}
+
+/// The source map as Vite has it, for a coverage report: positions that belong to no code of
+/// the project would show up as code of the project.
+pub fn map_of_own_code(code: &str, map: &str) -> String {
+    // Data and assets have no map, because none of their code is the project's.
+    const NOTHING: &str = r#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
+    let Ok(map) = SourceMap::from_json_string(map) else {
+        return NOTHING.into();
+    };
+    // The exports, which get the position of what they export.
+    let mut inside = false;
+    let exports: Vec<_> = code
+        .split('\n')
+        .map(|line| {
+            inside |= line.starts_with("globalThis.Object.defineProperty(__vite_ssr_exports__");
+            let export = inside || line.starts_with("__vite_ssr_exportAll__(");
+            inside &= line != "});";
+            export
+        })
+        .collect();
+    let mut last = None;
+    let mut parts = map.into_parts();
+    parts.tokens = parts
+        .tokens
+        .iter()
+        .filter(|token| {
+            let source = Some((token.get_src_line(), token.get_src_col()));
+            // Oxc fills a line that has no position with the one before.
+            let filled = token.get_dst_col() == 0 && source == last;
+            last = source;
+            !filled && !exports.get(token.get_dst_line() as usize).unwrap_or(&false)
+        })
+        .copied()
+        .collect();
+    parts.token_chunks = None;
+    // Relative to the module, because `new URL('D:/x.ts', base)` takes `D:` for a protocol.
+    for source in parts.sources.iter_mut().flatten() {
+        if let Some(name) = Path::new(&**source).file_name() {
+            *source = name.to_string_lossy().into_owned().into();
+        }
+    }
+    SourceMap::from_parts(parts).to_json_string()
+}
+
+/// A comment before `export` belongs to a statement that is about to go. Coverage reads the
+/// ones that say what to ignore.
+fn keep_export_comments(program: &Program) {
+    for statement in &program.body {
+        let (export, declaration) = match statement {
+            Statement::ExportDeclaration(it) => (it.node_id(), it.declaration.node_id()),
+            Statement::ExportDefaultDeclaration(it) => (it.node_id(), it.declaration.node_id()),
+            _ => continue,
+        };
+        for comment in &program.comments {
+            if comment.node_id.get() == Some(export) {
+                comment.node_id.set(Some(declaration));
+            }
+        }
+    }
+}
+
+/// `name` became `module.name`, and `name()` became `(0, module.name)()`. The new code says that
+/// it comes from the project but prints no position at its start. There, a coverage report and a
+/// stack trace would show the code before it.
+struct Imported;
+
+impl<'a> VisitMut<'a> for Imported {
+    fn visit_call_expression(&mut self, call: &mut CallExpression<'a>) {
+        if let Expression::SequenceExpression(callee) = &mut call.callee
+            && callee
+                .expressions
+                .first()
+                .is_some_and(|it| it.span().is_empty())
+        {
+            // Without a place of its own, the call prints one.
+            callee.span = SPAN;
+        }
+        walk_mut::walk_call_expression(self, call);
+    }
+
+    fn visit_static_member_expression(&mut self, member: &mut StaticMemberExpression<'a>) {
+        if let Expression::Identifier(module) = &mut member.object
+            && module.span.is_empty()
+            && module.name.starts_with("__vite_ssr_import_")
+        {
+            module.span = member.span;
+        }
+        walk_mut::walk_static_member_expression(self, member);
     }
 }
 

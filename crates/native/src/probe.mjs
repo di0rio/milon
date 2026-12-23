@@ -61,6 +61,13 @@ function blockers({ config }) {
   if (test.experimental?.viteModuleRunner === false) return 'viteModuleRunner: false'
 }
 
+function coverageBlocker({ provider, autoAttachSubprocess }) {
+  // Istanbul puts its counters in the code while Vite compiles it.
+  if (provider !== 'v8') return `coverage with ${provider}`
+  if (autoAttachSubprocess) return 'coverage.autoAttachSubprocess'
+  return null
+}
+
 // Settings of Vite's compiler that the Rust one does not read. JSX runtime and import
 // source are read, and Vitest itself sets the target.
 function compilerSetting(vite) {
@@ -176,7 +183,7 @@ try {
     const listed = vitest.vite.config.test?.projects ?? []
     // A new folder can match a pattern, and only Vitest knows which ones do.
     const cacheable = !listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
-    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, projects, unsupported: unsupported ?? null })
+    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, coverage_blocker: coverageBlocker(vitest.config.coverage), reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
   write({ broken: `a config that Vitest could not load here (${error.message})` })

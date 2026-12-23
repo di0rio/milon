@@ -246,6 +246,8 @@ function savePackages(path) {
 globalThis.babelHelpers = {
   decorate(decorators, target, key, descriptor) {
     const isMember = arguments.length >= 3
+    // `decorateMetadata` gives nothing without the `reflect-metadata` package.
+    decorators = decorators.filter(Boolean)
     let result = isMember ? (descriptor === null ? (descriptor = Object.getOwnPropertyDescriptor(target, key)) : descriptor) : target
     if (typeof Reflect.decorate === 'function') result = Reflect.decorate(decorators, target, key, descriptor)
     else for (const decorator of [...decorators].reverse()) result = (isMember ? decorator(target, key, result) : decorator(result)) || result
@@ -376,6 +378,13 @@ const server = {
     return failures + untold.length - 1
   },
   onCancel: () => send({ type: 'bail' }),
+  onAfterSuiteRun({ coverage, ...rest }) {
+    // Vitest 5 writes the file by itself.
+    const inline = typeof coverage !== 'string'
+    const path = inline ? `${setup.coverage}/${setup.worker}-${++lastQuestion}.json` : coverage
+    if (inline) writeFileSync(path, JSON.stringify(coverage))
+    send({ type: 'measured', measured: { ...rest, coverage: path, inline } })
+  },
   resolveSnapshotPath: path => `${dirname(path)}${sep}__snapshots__${sep}${path.slice(dirname(path).length + 1)}.snap`,
 }
 
@@ -391,8 +400,8 @@ function toStack(error) {
     const found = /^\s*at (?:async )?(?:.*\()?((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^()]*?):(\d+):(\d+)\)?$/.exec(line)
     if (!found) continue
     const path = found[1].startsWith('file:') ? fileURLToPath(found[1]) : found[1]
-    // Neither packages nor the engine can be fixed by the reader.
-    if (/[\\/]node_modules[\\/]/.test(path) || path === setup.packages || path === import.meta.filename) continue
+    // Neither packages nor the engine, which is in such a folder too, can be fixed by the reader.
+    if (/[\\/]node_modules[\\/]/.test(path)) continue
     frames.push({ path: toPath(path.split('?')[0]), line: Number(found[2]), column: Number(found[3]) })
   }
   return frames
@@ -742,6 +751,19 @@ function interop(namespace) {
   })
 }
 
+/**
+ * Vitest starts and stops counting for each file, because each one gets a new process. When it
+ * stops, V8 forgets the branches of all code that it compiled, and this process uses that code
+ * again. Without a stop, every result still begins at zero.
+ */
+async function countAllTheTime() {
+  const path = createRequire(`${vitestRoot}/dist/x.js`).resolve('@vitest/coverage-v8')
+  const { default: provider } = await import(pathToFileURL(path).href)
+  const start = provider.startCoverage.bind(provider)
+  provider.startCoverage = options => start({ ...options, isolate: false })
+  provider.stopCoverage = () => {}
+}
+
 async function init(message) {
   setup = message
   root = message.root
@@ -749,6 +771,7 @@ async function init(message) {
   const config = deserialize(Buffer.from(message.config, 'base64'))
   config.isolate = true
   config.bail = message.bail
+  config.coverage = { ...config.coverage, enabled: Boolean(message.coverage), coverageFilesDirectory: message.coverage }
   // Before anything loads and reads them.
   for (const [name, value] of Object.entries(message.env)) {
     if (value === null) delete process.env[name]
@@ -761,6 +784,7 @@ async function init(message) {
     : undefined
   ;[vitestWorker, vitestIndex] = await Promise.all([import(url('worker.js')), import(url('index.js')), warm])
   natives.set('vitest', vitestIndex)
+  if (message.coverage) await countAllTheTime()
   await loadPackages(message.packages)
   if (message.environment_package) loadEnvironment(message.environment_package)
   vitestWorker.init({

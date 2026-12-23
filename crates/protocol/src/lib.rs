@@ -84,6 +84,8 @@ pub struct Reports {
 pub struct Settings {
     /// Also run the affected tests when a file changes.
     pub watch: bool,
+    /// Measure coverage, also when the config does not ask for it.
+    pub coverage: bool,
     /// Stop after this many failed tests. `None` leaves it to the config, 0 never stops.
     pub bail: Option<usize>,
     /// Run only one part of the files, after everything else chose them.

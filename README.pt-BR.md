@@ -162,7 +162,7 @@ Medianas de 2 a 5 rodadas alternadas com o cache quente, num computador com 16 t
 
 ### O que ainda roda no Vitest
 
-O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa coverage, modo browser, testes de tipo, benchmarks, um ambiente próprio, plugins que compilam código (como Vue ou Svelte, ou plugins de Babel e SWC colocados no do React), configurações do compilador do Vite que ele não lê (`define`, `jsxInject`, `target` antigo e afins), `server.deps.external` ou um Vitest anterior ao 4.1. O `--engine vitest` força isso.
+O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa modo browser, testes de tipo, benchmarks, um ambiente próprio, plugins que compilam código (como Vue ou Svelte, ou plugins de Babel e SWC colocados no do React), configurações do compilador do Vite que ele não lê (`define`, `jsxInject`, `target` antigo e afins), `server.deps.external`, coverage com um provider que não seja o V8, ou um Vitest anterior ao 4.1. O `--engine vitest` força isso.
 
 Os reporters do Vitest não rodam no milon. O relatório JUnit é o próprio milon que grava, e ele diz o nome de qualquer outro reporter que a sua config pede.
 
