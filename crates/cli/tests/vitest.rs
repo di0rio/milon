@@ -179,6 +179,101 @@ fn native_engine_steps_aside_when_it_lacks_something() {
     assert!(stderr(&output).contains("because of onUnhandledError"));
 }
 
+/// Its worker mocks modules in another way, so results would be wrong.
+#[test]
+fn vitest_4_0_runs_in_its_own_engine() {
+    let name = "tmp-vitest-4-0";
+    let package = format!("{FIXTURES}{name}/node_modules/vitest");
+    std::fs::create_dir_all(&package).unwrap();
+    std::fs::write(
+        format!("{package}/package.json"),
+        r#"{ "name": "vitest", "type": "module", "exports": { "./node": "./node.js" } }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{package}/node.js"),
+        "export const version = '4.0.18'\nexport const createVitest = () => { throw new Error('not real') }\n",
+    )
+    .unwrap();
+    let output = milon(name, &["--engine=native"]);
+    std::fs::remove_dir_all(format!("{FIXTURES}{name}")).unwrap();
+    let errors = stderr(&output);
+    assert!(errors.contains("because of Vitest 4.0.18"), "{errors}");
+}
+
+/// V8 refuses what another version compiled, and nothing would replace it.
+#[test]
+fn each_node_version_keeps_its_own_compiled_packages() {
+    let cache = std::env::temp_dir().join(format!("milon-compiled-{}", std::process::id()));
+    let compiled = || {
+        let project = std::fs::read_dir(cache.join("milon"))
+            .unwrap()
+            .next()
+            .unwrap();
+        std::fs::read_dir(project.unwrap().path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|it| it == "v8"))
+            .expect("the run leaves the compiled packages")
+    };
+    let run = || {
+        let output = command("basic")
+            .args(["--engine=native", "pass"])
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    };
+    run();
+    let node = Command::new("node").arg("--version").output().unwrap();
+    let path = compiled();
+    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(name.contains(stdout(&node).trim()), "{name}");
+    std::fs::write(&path, "written by something else").unwrap();
+    run();
+    let size = std::fs::metadata(&path).unwrap().len();
+    std::fs::remove_dir_all(&cache).unwrap();
+    assert!(size > 100, "{size}");
+}
+
+/// Node 24 does this by itself now and then, after it loaded Vite's native code.
+#[test]
+fn a_config_whose_process_never_exits_does_not_hang_milon() {
+    let name = "tmp-endless-exit";
+    let folder = format!("{FIXTURES}{name}");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(
+        format!("{folder}/vitest.config.mjs"),
+        "process.on('exit', () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0))\nexport default {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{folder}/a.test.ts"),
+        "import { it } from 'vitest'\nit('passes', () => {})\n",
+    )
+    .unwrap();
+    let cache = std::env::temp_dir().join(format!("milon-exit-{}", std::process::id()));
+    let mut child = command(name)
+        .arg("--engine=native")
+        .env("XDG_CACHE_HOME", &cache)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        let status = child.try_wait().unwrap();
+        if status.is_some() || started.elapsed() > Duration::from_secs(30) {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&cache);
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(status.and_then(|status| status.code()), Some(0));
+}
+
 /// Also `test.provide` and `test.execArgv`.
 #[test]
 fn global_setup_reaches_the_tests() {

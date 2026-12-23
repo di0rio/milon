@@ -63,7 +63,10 @@ pub enum Order<'a> {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
-    Ready,
+    Ready {
+        /// It found the packages already compiled by V8.
+        compiled: bool,
+    },
     Event {
         event: Event,
     },

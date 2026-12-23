@@ -23,7 +23,7 @@ Rust engine · 2x to 3x faster than `vitest run` on most projects we measured ·
 
 milon shows your tests in the terminal panel of Cursor, VS Code or Zed. It takes a few lines at the bottom, puts what broke at the top of the list, and opens the diff when you press Enter.
 
-Its engine is written in Rust and runs your tests with the `vi`, `expect` and snapshots of the Vitest in your project, so your tests and config stay as they are. It needs Vitest 3 or newer and Node.js 20 or newer.
+Its engine is written in Rust and runs your tests with the `vi`, `expect` and snapshots of the Vitest in your project, so your tests and config stay as they are. It needs Vitest 3 or newer and Node.js 22.12 or newer.
 
 Personal, open-source project (MIT, see [LICENSE](LICENSE)). milon is not affiliated with the Vitest team.
 
@@ -155,7 +155,7 @@ Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 thre
 
 ### What still runs in Vitest
 
-milon switches to Vitest's own engine and says why when a project uses coverage, browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte, or Babel and SWC plugins added to the React one), Vite compiler settings it does not read (`define`, `jsxInject`, old `target`s and the like), `server.deps.external`, or Vitest 3. `--engine vitest` forces it.
+milon switches to Vitest's own engine and says why when a project uses coverage, browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte, or Babel and SWC plugins added to the React one), Vite compiler settings it does not read (`define`, `jsxInject`, old `target`s and the like), `server.deps.external`, or a Vitest older than 4.1. `--engine vitest` forces it.
 
 Vitest's reporters do not run in milon. If your config has `outputFile` (a JUnit report, for example), milon says that it does not write it.
 

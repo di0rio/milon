@@ -15,7 +15,6 @@ pub struct Config {
     pub output_file: bool,
     /// The folder of the installed `vitest` package.
     pub vitest: PathBuf,
-    pub node: String,
     /// The config file and everything it imports.
     pub files: Vec<PathBuf>,
     /// The `globalSetup` files of the root and of every project.

@@ -205,8 +205,10 @@ const importer = (id, imports, modules) => async specifier => {
 }
 
 let packageScript
+/** V8 only reads what the same version wrote. */
+const compiledPackages = path => `${path}.${process.version}.v8`
 async function loadPackages(path) {
-  const cache = `${path}.v8`
+  const cache = compiledPackages(path)
   packageScript = new vm.Script(readFileSync(path, 'utf8'), {
     filename: path,
     cachedData: existsSync(cache) ? readFileSync(cache) : undefined,
@@ -235,9 +237,9 @@ function loadEnvironment(id) {
 
 /** Keeps the functions that V8 already compiled. */
 function savePackages(path) {
-  const temporary = `${path}.v8.${process.pid}`
+  const temporary = `${compiledPackages(path)}.${process.pid}`
   writeFileSync(temporary, packageScript.createCachedData())
-  renameSync(temporary, `${path}.v8`)
+  renameSync(temporary, compiledPackages(path))
 }
 
 // Compiled decorators call these.
@@ -764,7 +766,7 @@ async function init(message) {
     options: { reportMemory: false },
     context: { environment: { name: environment, options: null }, config, pool: 'forks' },
   })
-  send({ type: 'ready' })
+  send({ type: 'ready', compiled: packageScript.cachedDataRejected === false })
 }
 
 async function run(message) {

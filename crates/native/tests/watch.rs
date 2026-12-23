@@ -1,24 +1,79 @@
 //! Watches a real project. Needs `npm ci` in `fixtures`.
 
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use milon_native::{Handle, Output};
 use milon_protocol::{Command, Event, Outcome};
 
-async fn outcome(engine: &mut Handle) -> Outcome {
+/// The next run: how it ended and the files in it.
+async fn next(engine: &mut Handle) -> (Outcome, Vec<String>) {
+    let mut files = vec![];
     let finished = async {
         loop {
             match engine.outputs.recv().await.expect("the engine is alive") {
                 Output::Event(Event::RunFinished { outcome, .. }) => return outcome,
+                Output::Event(Event::FileFinished { file, .. }) => files.push(file.path),
                 Output::Unsupported(reason) => panic!("{reason}"),
                 _ => {}
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(30), finished)
+    let outcome = tokio::time::timeout(Duration::from_secs(30), finished)
         .await
-        .expect("the change starts a run")
+        .expect("the change starts a run");
+    files.sort();
+    (outcome, files)
 }
+
+async fn outcome(engine: &mut Handle) -> Outcome {
+    next(engine).await.0
+}
+
+fn run(filters: &[&str]) -> Command {
+    Command::Run {
+        files: vec![],
+        filters: filters.iter().map(|&it| it.to_owned()).collect(),
+        name_pattern: None,
+        update: false,
+    }
+}
+
+/// A project that lives as long as its test. In `fixtures`, where Vitest is installed.
+struct Project(PathBuf);
+
+impl Project {
+    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let project = Self(root.join(format!("tmp-{name}")));
+        let _ = fs::remove_dir_all(&project.0);
+        for (path, text) in files {
+            project.write(path, text);
+        }
+        project
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        let path = self.0.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+}
+
+impl Drop for Project {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+const PASSES: &str = "import { it } from 'vitest'\nit('passes', () => {})\n";
+const READS_N: &str = "import { expect, it } from 'vitest'\nimport { n } from './n'\nit('is one', () => expect(n).toBe(1))\n";
+
+/// Long enough for a change to be noticed, when nothing is expected to run.
+const NOTICED: Duration = Duration::from_millis(500);
 
 /// Nothing imports the new file by name, so only the glob connects it to the test.
 #[tokio::test]
@@ -35,16 +90,112 @@ async fn a_new_file_runs_the_tests_whose_glob_lists_it() {
     let _ = fs::remove_file(&path);
 
     let mut engine = milon_native::start(&root, true);
-    let run = Command::Run {
-        files: vec![],
-        filters: vec![],
-        name_pattern: None,
-        update: false,
-    };
-    engine.commands.send(run).unwrap();
+    engine.commands.send(run(&[])).unwrap();
     assert_eq!(outcome(&mut engine).await, Outcome::Passed);
     fs::write(&path, "export default 2\n").unwrap();
     assert_eq!(outcome(&mut engine).await, Outcome::Failed);
     drop(page);
     assert_eq!(outcome(&mut engine).await, Outcome::Passed);
+}
+
+#[tokio::test]
+async fn a_file_that_no_test_loads_does_not_end_the_watch() {
+    let project = Project::new(
+        "unrelated",
+        &[
+            ("vitest.config.mjs", "export default {}\n"),
+            ("a.test.ts", READS_N),
+            ("n.ts", "export const n = 1\n"),
+        ],
+    );
+    let mut engine = milon_native::start(&project.0, true);
+    engine.commands.send(run(&[])).unwrap();
+    assert_eq!(outcome(&mut engine).await, Outcome::Passed);
+    project.write("notes.txt", "hi\n");
+    tokio::time::sleep(NOTICED).await;
+    project.write("n.ts", "export const n = 2\n");
+    assert_eq!(outcome(&mut engine).await, Outcome::Failed);
+}
+
+#[tokio::test]
+async fn a_changed_config_decides_what_runs() {
+    let config =
+        |projects: &str| format!("export default {{ test: {{ projects: [{projects}] }} }}\n");
+    let project_of =
+        |name: &str| format!("{{ test: {{ name: '{name}', include: ['{name}.test.ts'] }} }},");
+    let (a, b) = (project_of("a"), project_of("b"));
+    let project = Project::new(
+        "config",
+        &[
+            ("vitest.config.mjs", &config(&a)),
+            ("a.test.ts", PASSES),
+            ("b.test.ts", PASSES),
+        ],
+    );
+    let mut engine = milon_native::start(&project.0, true);
+    // A filter keeps the files of earlier runs.
+    engine.commands.send(run(&["test"])).unwrap();
+    assert_eq!(next(&mut engine).await.1, ["a.test.ts"]);
+    project.write("vitest.config.mjs", &config(&format!("{a}{b}")));
+    assert_eq!(next(&mut engine).await.1, ["a.test.ts", "b.test.ts"]);
+    project.write("vitest.config.mjs", &config(&b));
+    assert_eq!(next(&mut engine).await.1, ["b.test.ts"]);
+}
+
+#[tokio::test]
+async fn a_config_saved_halfway_waits_for_the_next_save() {
+    let project = Project::new(
+        "halfway",
+        &[
+            ("vitest.config.mjs", "export default {}\n"),
+            ("a.test.ts", READS_N),
+            ("n.ts", "export const n = 1\n"),
+        ],
+    );
+    let mut engine = milon_native::start(&project.0, true);
+    engine.commands.send(run(&[])).unwrap();
+    assert_eq!(outcome(&mut engine).await, Outcome::Passed);
+    project.write("vitest.config.mjs", "export default { test: {\n");
+    let warned = async {
+        while !matches!(
+            engine.outputs.recv().await.expect("the engine is alive"),
+            Output::Event(Event::Warning { message }) if message.contains("keeps the old config")
+        ) {}
+    };
+    tokio::time::timeout(Duration::from_secs(30), warned)
+        .await
+        .expect("milon says that the config is broken");
+    // Both at once, as when an editor saves everything.
+    project.write(
+        "vitest.config.mjs",
+        "export { default } from './shared.mjs'\n",
+    );
+    project.write("n.ts", "export const n = 2\n");
+    assert_eq!(outcome(&mut engine).await, Outcome::Failed);
+    project.write("n.ts", "export const n = 1\n");
+    assert_eq!(outcome(&mut engine).await, Outcome::Passed);
+    project.write(
+        "shared.mjs",
+        "export default { test: { include: ['none'] } }\n",
+    );
+    assert_eq!(next(&mut engine).await, (Outcome::Failed, vec![]));
+    // No test is known now, and the config must still count.
+    project.write("shared.mjs", "export default {}\n");
+    assert_eq!(next(&mut engine).await.1, ["a.test.ts"]);
+}
+
+#[tokio::test]
+async fn a_new_test_runs_under_a_filter_with_a_dot() {
+    let project = Project::new(
+        "filter",
+        &[
+            ("vitest.config.mjs", "export default {}\n"),
+            ("src/a.test.ts", PASSES),
+        ],
+    );
+    let mut engine = milon_native::start(&project.0, true);
+    engine.commands.send(run(&["./src"])).unwrap();
+    assert_eq!(next(&mut engine).await.1, ["src/a.test.ts"]);
+    project.write("src/b.test.ts", PASSES);
+    assert_eq!(next(&mut engine).await.1, ["src/b.test.ts"]);
 }
