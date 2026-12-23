@@ -1014,6 +1014,12 @@ it('keeps', () => expect('y').toMatchSnapshot())
     ];
     let runs = ENGINES.map(|engine| {
         let it = project(&format!("details{engine}"), &files);
+        // In a CI, an obsolete snapshot fails the run.
+        let milon = |name: &str, args: &[&str]| {
+            let mut command = command(name);
+            command.env_remove("CI").env_remove("GITHUB_ACTIONS");
+            command.args(args).output().unwrap()
+        };
         let output = milon(&it.0, &[engine, "--json"]);
         assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
         let mut said = BTreeSet::new();
@@ -1241,7 +1247,7 @@ export default { test: { projects: [project('mine', {}), project('shared', { iso
         let output = milon(&it.0, &[&["--engine=native"], args].concat());
         (
             output.status.code(),
-            stdout(&output) + &stderr(&output).replace('\\', "/"),
+            (stdout(&output) + &stderr(&output)).replace('\\', "/"),
         )
     };
     let (code, text) = run(&[]);
