@@ -122,6 +122,30 @@ fn a_file_that_bail_cuts_short_did_not_pass() {
 }
 
 #[test]
+fn junit_report_has_every_result() {
+    let folder = std::env::temp_dir().join(format!("milon-junit-{}", std::process::id()));
+    let path = folder.join("made/on the way/report.xml");
+    for engine in ENGINES {
+        let output = milon("basic", &[engine, "--junit", path.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+        let report = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        for part in [
+            r#"<testsuites name="milon" tests="5" failures="2" errors="0""#,
+            r#"<testsuite name="src/pass.test.ts" tests="3" failures="0" errors="0" skipped="1""#,
+            r#"name="math &gt; adds two numbers""#,
+            // It has no test, because an import failed.
+            r#"<testcase classname="src/broken-import.test.ts" name="src/broken-import.test.ts""#,
+            r#"<failure message="Cannot find module"#,
+            r#"type="AssertionError""#,
+        ] {
+            assert!(report.contains(part), "{engine} {part}\n{report}");
+        }
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn unhandled_error_fails_a_run_whose_tests_passed() {
     for engine in ENGINES {
         let output = milon("unhandled-error", &[engine]);
@@ -380,8 +404,13 @@ fn an_empty_run_passes_when_the_config_allows_it() {
             "{engine} {}",
             stderr(&output)
         );
-        // The same project asks for a report, which must not go missing in silence.
-        assert!(stderr(&output).contains("test.outputFile"), "{engine}");
+        // The same project asks for reports. None must go missing in silence.
+        let path = format!("{FIXTURES}no-tests/report.xml");
+        let report = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(report.contains(r#"tests="0""#), "{engine} {report}");
+        assert!(stderr(&output).contains("the json reporter"), "{engine}");
+        assert!(!stderr(&output).contains("junit"), "{engine}");
     }
 }
 

@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use milon_protocol::Reports;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -11,8 +12,7 @@ pub struct Config {
     /// The answer depends only on what the fingerprint covers.
     pub cacheable: bool,
     pub coverage: bool,
-    /// It asks for a report file, such as JUnit.
-    pub output_file: bool,
+    pub reports: Reports,
     /// The folder of the installed `vitest` package.
     pub vitest: PathBuf,
     /// The config file and everything it imports.

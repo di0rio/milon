@@ -275,15 +275,13 @@ try {
   // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
   vitest = await createVitest(
     'test',
-    { root, watch, reporters: [reporter], ...(bail !== null && { bail }), ...(process.argv.includes('coverage') && { coverage: { enabled: true } }) },
-    {},
+    { root, watch, ...(bail !== null && { bail }), ...(process.argv.includes('coverage') && { coverage: { enabled: true } }) },
+    { plugins: [replaceReporters(reporter)] },
     { stdout: logStream('stdout'), stderr: logStream('stderr') },
   )
   await prepareCoverage()
-  emit({ type: 'ready', protocol: PROTOCOL_VERSION, engine: 'vitest', engine_version: version })
-  if (vitest.config.outputFile && !watch) {
-    emit({ type: 'warning', message: 'milon does not write the report in `test.outputFile`.' })
-  }
+  if (reports.junit) reports.junit = resolve(vitest.config.root, reports.junit)
+  emit({ type: 'ready', protocol: PROTOCOL_VERSION, engine: 'vitest', engine_version: version, reports })
 
   // A change in the config file replaces the Vite server and forgets the tests.
   vitest.onAfterSetServer(async () => {

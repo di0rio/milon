@@ -467,7 +467,7 @@ fn neighbour(at: Option<usize>, step: isize, count: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use milon_protocol::UnhandledError;
+    use milon_protocol::{Reports, UnhandledError};
 
     use super::*;
 
@@ -656,6 +656,7 @@ mod tests {
             protocol: 1,
             engine: String::new(),
             engine_version: String::new(),
+            reports: Reports::default(),
         };
         assert_eq!(reruns(app.on_event(ready)), ["a.test.ts"]);
     }

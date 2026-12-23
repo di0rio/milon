@@ -16,7 +16,10 @@ use tokio::{
 };
 
 /// Embedded so milon stays a single binary with nothing to install in the project.
-const VITEST_ADAPTER: &str = include_str!("vitest_adapter.mjs");
+const VITEST_ADAPTER: &str = concat!(
+    include_str!("../../native/src/reports.mjs"),
+    include_str!("vitest_adapter.mjs")
+);
 
 /// Results must never be dropped. When the reader falls behind, this bound makes the
 /// engine wait instead of letting memory grow.

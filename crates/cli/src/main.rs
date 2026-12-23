@@ -1,3 +1,4 @@
+mod junit;
 mod report;
 
 use std::{
@@ -57,6 +58,10 @@ struct Options {
     #[arg(long, value_name = "NUMBER")]
     bail: Option<usize>,
 
+    /// Run once and write a JUnit report. Without it, `test.outputFile` decides
+    #[arg(long, value_name = "FILE")]
+    junit: Option<PathBuf>,
+
     /// Project folder
     #[arg(long, default_value = ".", value_name = "DIR")]
     root: PathBuf,
@@ -76,7 +81,7 @@ struct Options {
 
 impl Options {
     fn runs_once(&self) -> bool {
-        self.json || self.coverage || self.update
+        self.json || self.coverage || self.update || self.junit.is_some()
     }
 }
 
@@ -157,6 +162,7 @@ async fn open(options: Options) -> Result<u8, String> {
 async fn run(args: Options) -> Result<u8, String> {
     let mut engine = start(&args, false)?;
 
+    let mut junit = args.junit.clone();
     let mut state = RunState::default();
     let mut cancelling = false;
     let mut terminated = pin!(terminated());
@@ -186,7 +192,13 @@ async fn run(args: Options) -> Result<u8, String> {
         }
 
         match event {
-            Event::Ready { .. } => {
+            Event::Ready { reports, .. } => {
+                for name in &reports.ignored {
+                    if name != "junit" || junit.is_none() {
+                        report::ignored(name);
+                    }
+                }
+                junit = junit.or(reports.junit.map(PathBuf::from));
                 let command = Command::Run {
                     files: vec![],
                     filters: args.filters.clone(),
@@ -209,6 +221,11 @@ async fn run(args: Options) -> Result<u8, String> {
             break outcome;
         }
     };
+
+    if let Some(path) = junit {
+        junit::write(&path, &state)
+            .map_err(|error| format!("could not write {}: {error}", path.display()))?;
+    }
 
     engine.request_shutdown().await;
     let mut slow = pin!(tokio::time::sleep(SLOW_TEARDOWN));

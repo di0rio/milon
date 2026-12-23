@@ -27,6 +27,8 @@ enum Answer {
     Config(Box<Config>),
 }
 
+const PROBE: &str = concat!(include_str!("reports.mjs"), include_str!("probe.mjs"));
+
 /// Why there is no config to work with.
 pub enum Failure {
     /// The project needs Vitest itself.
@@ -194,7 +196,7 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
     }
     let mut hasher = FxBuildHasher.build_hasher();
     hasher.write(format!("{} {parts:?}", env!("CARGO_PKG_VERSION")).as_bytes());
-    hasher.write(include_bytes!("probe.mjs"));
+    hasher.write(PROBE.as_bytes());
     format!("{:016x}", hasher.finish())
 }
 
@@ -213,7 +215,7 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, Failure> {
     }
 
     let mut node = Command::new("node")
-        .args(["--input-type=module", "--eval", include_str!("probe.mjs")])
+        .args(["--input-type=module", "--eval", PROBE])
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

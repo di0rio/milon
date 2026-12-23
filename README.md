@@ -123,6 +123,8 @@ A test that never ends does not lock milon. `/stop` replaces the engine after 3 
 
 In CI and in pipes, milon runs once and prints plain text. `milon run` does the same anywhere, and `--json` prints one event per line.
 
+For the test page of your CI, `milon run --junit report.xml` writes a JUnit report. Without the flag, it goes where your config says: the `outputFile` of the `junit` reporter, or `test.outputFile`. The other options of that reporter are not read.
+
 | Exit code | Meaning |
 |---|---|
 | `0` | passed |
@@ -158,7 +160,7 @@ Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 thre
 
 milon switches to Vitest's own engine and says why when a project uses coverage, browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte, or Babel and SWC plugins added to the React one), Vite compiler settings it does not read (`define`, `jsxInject`, old `target`s and the like), `server.deps.external`, or a Vitest older than 4.1. `--engine vitest` forces it.
 
-Vitest's reporters do not run in milon. If your config has `outputFile` (a JUnit report, for example), milon says that it does not write it.
+Vitest's reporters do not run in milon. A JUnit report is written by milon itself, and it names any other reporter that your config asks for.
 
 ### The code
 

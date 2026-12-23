@@ -1,1 +1,1 @@
-export default { test: { passWithNoTests: true, reporters: ['junit'], outputFile: 'report.xml' } }
+export default { test: { passWithNoTests: true, reporters: ['junit', 'json'], outputFile: 'report.xml' } }

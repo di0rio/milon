@@ -19,6 +19,8 @@ pub enum Event {
         protocol: u32,
         engine: String,
         engine_version: String,
+        #[serde(default)]
+        reports: Reports,
     },
     RunStarted {
         files: Vec<FileId>,
@@ -66,6 +68,15 @@ pub enum Event {
     Fatal {
         message: String,
     },
+}
+
+/// What the reporters in the config leave behind. milon writes these files, not the engine.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Reports {
+    /// Where the JUnit report goes, as an absolute path.
+    pub junit: Option<String>,
+    /// Reporters that only Vitest can run.
+    pub ignored: Vec<String>,
 }
 
 /// What an engine knows from its start, whichever one runs the tests.

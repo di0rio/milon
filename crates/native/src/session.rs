@@ -236,15 +236,11 @@ impl Session {
             protocol: PROTOCOL_VERSION,
             engine: "milon".into(),
             engine_version: env!("CARGO_PKG_VERSION").into(),
+            reports: self.config.reports.clone(),
         });
         if self.config.coverage {
             self.emit(Event::Warning {
                 message: "Coverage is measured only by `milon run`.".into(),
-            });
-        }
-        if self.config.output_file && self.watcher.is_none() {
-            self.emit(Event::Warning {
-                message: "milon does not write the report in `test.outputFile`.".into(),
             });
         }
         loop {

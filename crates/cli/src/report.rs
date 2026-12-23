@@ -22,6 +22,16 @@ pub fn note(message: &str) {
     eprintln!("{DIM}{message}{DIM:#}");
 }
 
+/// A reporter of the config that leaves nothing behind.
+pub fn ignored(reporter: &str) {
+    let instead = match reporter {
+        "junit" => " without a file. Set `test.outputFile` or use --junit",
+        "json" => ". `milon run --json` prints its own events",
+        _ => "",
+    };
+    eprintln!("{WARN}warning:{WARN:#} milon does not run the {reporter} reporter{instead}.");
+}
+
 pub fn json(event: &Event) {
     println!(
         "{}",

@@ -123,6 +123,8 @@ Um teste que nunca termina não trava o milon. O `/stop` troca o motor depois de
 
 No CI e em pipe, o milon roda uma vez e imprime texto puro. O `milon run` faz o mesmo em qualquer lugar, e o `--json` imprime um evento por linha.
 
+Para a página de testes do seu CI, o `milon run --junit report.xml` grava um relatório JUnit. Sem a opção, ele vai pra onde a sua config diz: o `outputFile` do reporter `junit`, ou o `test.outputFile`. As outras opções desse reporter não são lidas.
+
 | Código de saída | Significado |
 |---|---|
 | `0` | passou |
@@ -158,7 +160,7 @@ Medianas de 2 a 5 rodadas alternadas com o cache quente, num computador com 16 t
 
 O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa coverage, modo browser, testes de tipo, benchmarks, um ambiente próprio, plugins que compilam código (como Vue ou Svelte, ou plugins de Babel e SWC colocados no do React), configurações do compilador do Vite que ele não lê (`define`, `jsxInject`, `target` antigo e afins), `server.deps.external` ou um Vitest anterior ao 4.1. O `--engine vitest` força isso.
 
-Os reporters do Vitest não rodam no milon. Se a sua config tem `outputFile` (um relatório JUnit, por exemplo), o milon avisa que não grava esse arquivo.
+Os reporters do Vitest não rodam no milon. O relatório JUnit é o próprio milon que grava, e ele diz o nome de qualquer outro reporter que a sua config pede.
 
 ### O código
 
