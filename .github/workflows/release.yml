@@ -108,10 +108,12 @@ jobs:
       - run: |
           mkdir project && cd project
           echo '{"type":"module","private":true}' > package.json
-          cp ../fixtures/coverage/pass.test.ts .
+          # Written here, so that no change of a fixture can stop a release.
+          echo "import { expect, it } from 'vitest'; it('adds', () => { const two: number = 1 + 1; expect(two).toBe(2) })" > a.test.ts
           npm install --no-fund --no-audit vitest ../tarball/milon.tgz
           npx milon --version
-          npx milon run
+          npx milon run --junit report.xml
+          grep 'tests="1" failures="0"' report.xml
 
   publish:
     needs: [targets, test, try]
