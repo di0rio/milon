@@ -164,7 +164,10 @@ fn preload(modules: &[PackageModule]) -> Vec<&str> {
     let mut ids: Vec<_> = modules
         .iter()
         .flat_map(|module| &module.requests)
-        .filter(|(request, _, to)| *request == Request::Import && native.contains(to.as_str()))
+        .filter(|(request, specifier, to)| {
+            // The worker has its own `vitest`, and another copy cannot start before a test.
+            *request == Request::Import && specifier != "vitest" && native.contains(to.as_str())
+        })
         .map(|(_, _, to)| to.as_str())
         .collect();
     ids.sort_unstable();

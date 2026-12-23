@@ -23,7 +23,7 @@ use crate::{
     resolve::Target,
     setup::{HOST, Host, Setup, TEARDOWN_GRACE},
     watch::Watcher,
-    worker::{Job, Order, Reply, Worker},
+    worker::{self, Job, Order, Reply, Worker},
 };
 
 pub enum Output {
@@ -470,7 +470,9 @@ impl Session {
         let id = self.next_worker;
         self.next_worker += 1;
         let exec_argv = &self.config.projects[kind.0].exec_argv;
-        let worker = Worker::start(id, kind, &self.root, exec_argv, &self.sender)
+        let script = worker::script(&self.cache)
+            .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
+        let worker = Worker::start(id, kind, &self.root, exec_argv, &script, &self.sender)
             .map_err(|error| format!("Node.js did not start ({error})"))?;
         self.workers.push(worker);
         self.init_workers();

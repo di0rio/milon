@@ -1,9 +1,17 @@
 //! One Node process that runs test files.
 
-use std::{collections::BTreeMap, io, path::Path, process::Stdio, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    hash::{BuildHasher, Hasher},
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Instant,
+};
 
 use milon_protocol::{Event, FileId, Stream, UnhandledError};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
@@ -11,7 +19,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::graph::Module;
+use crate::{graph::Module, pack};
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -120,18 +128,34 @@ pub struct Worker {
     group: Option<nix::unistd::Pid>,
 }
 
+/// Puts the code of the workers in a file. As an argument it would not fit: Windows allows
+/// 32767 characters.
+pub fn script(cache: &Path) -> io::Result<PathBuf> {
+    let code = include_str!("worker.mjs");
+    let mut hasher = FxBuildHasher.build_hasher();
+    hasher.write(code.as_bytes());
+    // Another version of milon can be running in the same project.
+    let path = cache.join(format!("worker-{:016x}.mjs", hasher.finish()));
+    if !path.is_file() {
+        std::fs::create_dir_all(cache)?;
+        pack::write(&path, code.as_bytes())?;
+    }
+    Ok(path)
+}
+
 impl Worker {
     pub fn start(
         id: usize,
         kind: (usize, String),
         root: &Path,
         exec_argv: &[String],
+        script: &Path,
         replies: &mpsc::UnboundedSender<(usize, Reply)>,
     ) -> io::Result<Self> {
         let mut command = Command::new("node");
         command
             .args(exec_argv)
-            .args(["--input-type=module", "--eval", include_str!("worker.mjs")])
+            .arg(script)
             .current_dir(root)
             .env("TEST", "true")
             .env("VITEST", "true")

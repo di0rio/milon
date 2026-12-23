@@ -162,6 +162,16 @@ fn native_engine_agrees_with_vitest() {
     assert_eq!(vitest.0, native.0);
 }
 
+/// Files run one after another in the same process, and each one leaves everything it can
+/// changed.
+#[test]
+fn files_do_not_see_what_others_changed() {
+    for fixture in ["isolation", "isolation-vitest"] {
+        let output = milon(fixture, &["--engine=native"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    }
+}
+
 #[test]
 fn native_engine_steps_aside_when_it_lacks_something() {
     let output = milon("blocker", &["--engine=native"]);

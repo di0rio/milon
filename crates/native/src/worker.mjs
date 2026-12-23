@@ -5,6 +5,7 @@
 // and gives every test file a clean process without starting a new one.
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createRequire, isBuiltin, Module, syncBuiltinESMExports } from 'node:module'
+import { Socket } from 'node:net'
 import { dirname, relative, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -17,6 +18,13 @@ const { setTimeout, setInterval, setImmediate, clearTimeout, clearImmediate } = 
 const exitProcess = process.exit.bind(process)
 const writeStdout = process.stdout.write.bind(process.stdout)
 const startFolder = process.cwd()
+// Orders come through the real one, which a test could read or pause. Tests get one that
+// never says anything, as in Vitest.
+const orders = process.stdin
+{
+  const silent = Object.assign(new Socket(), { fd: 0 })
+  Object.defineProperty(process, 'stdin', { configurable: true, enumerable: true, get: () => silent })
+}
 
 // The leading newline ends any partial line that other code left on stdout.
 const send = message => writeStdout(`\n\x1e${JSON.stringify(message)}\n`)
@@ -44,6 +52,11 @@ function nodeRequire(id) {
 }
 
 const isVitest = specifier => /^@?vitest(\/|$)/.test(specifier)
+
+/** Node never drops an ES module, so only a new process forgets it. Vitest is meant to stay. */
+function fromNode(id) {
+  if (!isBuiltin(id) && !id.endsWith('.node') && !/[\\/]node_modules[\\/]@?vitest[\\/]/.test(id)) dirty = true
+}
 
 function requireNative(id, specifier = id) {
   // The test runtime was loaded with `import`, and must stay the only copy.
@@ -97,7 +110,10 @@ function load(id) {
     if (kind === 'native') {
       const value = requireNative(id)
       record.module = { exports: value }
-      if (natives.has(id) || value?.[Symbol.toStringTag] === 'Module') record.namespace = value
+      if (natives.has(id) || value?.[Symbol.toStringTag] === 'Module') {
+        record.namespace = value
+        fromNode(id)
+      }
     } else if (kind === 'cjs') {
       runCommonJs(id, record, run, requires)
     } else {
@@ -127,7 +143,11 @@ function runCommonJs(id, record, run, requires) {
     // The path was built at run time, so Rust could not know it.
     const file = nodeRequire(id).resolve(specifier)
     if (packages[file]) return exportsOf(load(file))
-    if (!/\.c?js$/.test(file)) return nodeRequire(id)(specifier)
+    if (!/\.c?js$/.test(file)) {
+      const value = nodeRequire(id)(specifier)
+      if (value?.[Symbol.toStringTag] === 'Module') fromNode(file)
+      return value
+    }
     if (loaded.has(file)) return loaded.get(file).module.exports
     const extra = { kind: 'cjs' }
     loaded.set(file, extra)
@@ -153,9 +173,10 @@ const exportsOf = record => {
 const namespaceOf = record => (record.namespace ??= toNamespace(record.module.exports))
 
 function importNow(id, specifier, imports) {
+  // First, because a package can find a second copy of the test runtime.
+  if (natives.has(specifier)) return natives.get(specifier)
   const to = imports[specifier]
   if (to) return namespaceOf(load(to))
-  if (natives.has(specifier)) return natives.get(specifier)
   if (isBuiltin(specifier)) return builtinNamespace(specifier)
   const error = new Error(`Cannot find package '${specifier}' imported from ${id}`)
   throw Object.assign(error, { code: 'ERR_MODULE_NOT_FOUND' })
@@ -165,12 +186,14 @@ function importNow(id, specifier, imports) {
 const importer = (id, imports) => async specifier => {
   specifier = String(specifier)
   if (specifier.startsWith('file:')) specifier = fileURLToPath(specifier)
-  const to = imports[specifier] ?? (packages[specifier] && specifier)
-  if (to) return packages[to][0] === 'native' ? import(pathToFileURL(to).href) : namespaceOf(load(to))
-  if (isBuiltin(specifier)) return builtinNamespace(specifier)
   if (natives.has(specifier)) return natives.get(specifier)
-  const file = nodeRequire(id).resolve(specifier)
-  return packages[file] ? namespaceOf(load(file)) : import(pathToFileURL(file).href)
+  const to = imports[specifier] ?? (packages[specifier] && specifier)
+  if (to && packages[to][0] !== 'native') return namespaceOf(load(to))
+  if (!to && isBuiltin(specifier)) return builtinNamespace(specifier)
+  const file = to ?? nodeRequire(id).resolve(specifier)
+  if (!to && packages[file]) return namespaceOf(load(file))
+  fromNode(file)
+  return import(pathToFileURL(file).href)
 }
 
 let packageScript
@@ -339,7 +362,7 @@ function toStack(error) {
     if (!found) continue
     const path = found[1].startsWith('file:') ? fileURLToPath(found[1]) : found[1]
     // Neither packages nor the engine can be fixed by the reader.
-    if (/[\\/]node_modules[\\/]/.test(path) || path === setup.packages) continue
+    if (/[\\/]node_modules[\\/]/.test(path) || path === setup.packages || path === import.meta.filename) continue
     frames.push({ path: toPath(path.split('?')[0]), line: Number(found[2]), column: Number(found[3]) })
   }
   return frames
@@ -402,18 +425,56 @@ function reportFile(failure) {
 let keptGlobals
 let keptListeners
 let timers = new Set()
-let keptIntrinsics
+let keptObjects
+let keptCache
+let keptStateKeys
+let keptTesters
 let dirty = false
 
-// A test can change what the language and Node give to everyone.
-const INTRINSICS = [
-  ...Object.getOwnPropertyNames(vm.runInNewContext('globalThis')).map(name => globalThis[name]),
-  process,
-  ...['fs', 'fs/promises', 'path', 'os', 'child_process', 'http', 'https', 'net', 'dns', 'crypto', 'timers', 'util', 'url', 'events', 'stream'].map(name => process.getBuiltinModule(name)),
-  Object.getPrototypeOf([][Symbol.iterator]()),
-  Object.getPrototypeOf(async () => {}),
-  Object.getPrototypeOf(Uint8Array),
-].flatMap(value => (typeof value === 'function' ? [value, value.prototype] : [value])).filter(value => value !== null && (typeof value === 'object' || typeof value === 'function') && value !== globalThis)
+const isObject = value => value !== null && (typeof value === 'object' || typeof value === 'function')
+/** Node changes the data of its streams and emitters by itself. */
+const isEmitter = object => object !== process && Boolean(Object.getOwnPropertyDescriptor(object, '_events')?.value)
+
+function keep(objects, value) {
+  // Restored elsewhere, or changed by Node.
+  const skipped = [globalThis, process.env, process._events, process.moduleLoadList, Module._cache, Module._pathCache]
+  if (!isObject(value) || objects.has(value) || skipped.includes(value) || ArrayBuffer.isView(value)) return
+  objects.add(value)
+  if (typeof value === 'function') keep(objects, Object.getOwnPropertyDescriptor(value, 'prototype')?.value)
+}
+
+// What a test can reach and change, collected before any project code runs.
+const shared = new Set()
+{
+  const builtin = process.getBuiltinModule
+  const roots = [
+    // Reading creates them. Storage prints a warning.
+    ...Reflect.ownKeys(globalThis).filter(key => !/Storage$/.test(String(key))).map(key => globalThis[key]),
+    process, process.stdin, process.stdout, process.stderr,
+    ...['fs', 'fs/promises', 'path', 'os', 'child_process', 'http', 'https', 'net', 'dns', 'dns/promises', 'crypto', 'timers', 'timers/promises', 'util', 'url', 'events', 'stream', 'stream/promises', 'module', 'zlib', 'worker_threads', 'tls', 'buffer', 'perf_hooks', 'readline', 'assert'].map(builtin),
+    // Behind getters, which the walk below does not call.
+    builtin('http').globalAgent, builtin('https').globalAgent, globalThis.crypto.subtle, builtin('util').inspect.defaultOptions,
+    Object.getPrototypeOf([][Symbol.iterator]()),
+    Object.getPrototypeOf(async () => {}),
+    Object.getPrototypeOf(function* () {}),
+    Object.getPrototypeOf(Uint8Array),
+  ]
+  for (const root of roots) {
+    if (!isObject(root) || root === globalThis) continue
+    keep(shared, root)
+    // One level down, through plain values only: a getter can do anything.
+    for (const { value } of Object.values(Object.getOwnPropertyDescriptors(root))) {
+      if (!isEmitter(root) || typeof value === 'function') keep(shared, value)
+    }
+  }
+}
+
+// Vitest keeps this one to batch task updates. Its timer can outlive a file, and is no leak.
+globalThis.setTimeout = Object.assign((callback, ...rest) => {
+  const timer = setTimeout(callback, ...rest)
+  // Versions 4.1, 5.0 and 5.1 each pass a different callback.
+  return callback.name === 'bound call' || /pendingCall|call\.bind\(this\)/.test(callback) ? timer.unref() : timer
+}, { [promisify.custom]: setTimeout[promisify.custom] })
 
 function descriptors(object) {
   const all = Object.getOwnPropertyDescriptors(object)
@@ -427,23 +488,99 @@ const same = (a, b) => a && b && Object.is(a.value, b.value) && a.get === b.get 
 function restore(object, kept) {
   let changed = false
   const now = descriptors(object)
+  const emitter = isEmitter(object)
   for (const key of Reflect.ownKeys(now)) {
-    if (!(Object.hasOwn(kept, key))) {
+    if (!(Object.hasOwn(kept, key)) && (!emitter || typeof now[key].value === 'function')) {
       changed = true
       if (!Reflect.deleteProperty(object, key)) dirty = true
     }
   }
   for (const key of Reflect.ownKeys(kept)) {
-    if (same(now[key], kept[key])) continue
+    if (same(now[key], kept[key]) || (emitter && typeof kept[key].value !== 'function')) continue
     changed = true
     if (!Reflect.defineProperty(object, key, kept[key])) dirty = true
   }
   return changed
 }
 
-const listeners = () => new Map(process.eventNames().map(name => [name, process.rawListeners(name)]))
+// Vitest cannot remove a serializer, so the ones that tests add live here.
+const serializers = []
+const serializerFor = value => serializers.find(serializer => serializer.test(value))
+const fileSerializers = {
+  test: value => serializerFor(value) !== undefined,
+  serialize(value, config, indentation, depth, refs, printer) {
+    const serializer = serializerFor(value)
+    if (serializer.serialize) return serializer.serialize(value, config, indentation, depth, refs, printer)
+    // The older form of a plugin, called the way `pretty-format` calls it.
+    const indent = indentation + config.indent
+    return serializer.print(
+      value,
+      child => printer(child, config, indentation, depth, refs),
+      text => indent + text.replace(/\n/g, `\n${indent}`),
+      { edgeSpacing: config.spacingOuter, min: config.min, spacing: config.spacingInner },
+      config.colors,
+    )
+  },
+}
+
+const matchersObject = () => globalThis[Symbol.for('$$jest-matchers-object')]
+
+/** Runs once, before the first test file: everything shared is as new. */
+function keepShared() {
+  globalThis.setTimeout = setTimeout
+  const { expect, vi, chai } = vitestIndex
+  const addSerializer = expect.addSnapshotSerializer
+  expect.addSnapshotSerializer = chai.expect.addSnapshotSerializer = serializer => {
+    // Added again for each file, to come before the ones from the config.
+    if (serializers.length === 0) addSerializer.call(expect, fileSerializers)
+    serializers.unshift(serializer)
+  }
+  for (const value of [globalThis.console, expect, vi, chai, chai.config, chai.Assertion, chai.util, matchersObject().matchers]) keep(shared, value)
+  keptObjects = [...shared].map(object => [object, descriptors(object), Object.isExtensible(object)])
+  keptCache = new Map(Object.entries(Module._cache))
+  keptStateKeys = new Set(Reflect.ownKeys(expect.getState()))
+  keptTesters = matchersObject().customEqualityTesters.length
+}
+
+function restoreCache() {
+  for (const [id, module] of Object.entries(Module._cache)) {
+    // Addons cannot be loaded twice.
+    if (keptCache.has(id) || id.endsWith('.node')) continue
+    // jsdom and others load parts of themselves late.
+    let parent = module.parent
+    while (parent && keptCache.get(parent.filename) !== parent) parent = parent.parent
+    if (!parent) delete Module._cache[id]
+  }
+  for (const [id, module] of keptCache) Module._cache[id] = module
+  // Their `children` hold the dropped modules.
+  nodeRequires.clear()
+}
+
+/** Remembers the settings that no property shows. Returns how to put them back. */
+function keepSettings() {
+  const events = process.getBuiltinModule('events')
+  const dns = process.getBuiltinModule('dns')
+  const [umask, title, maxListeners, order] = [process.umask(), process.title, events.defaultMaxListeners, dns.getDefaultResultOrder()]
+  return () => {
+    process.umask(umask)
+    if (process.title !== title) process.title = title
+    events.defaultMaxListeners = maxListeners
+    dns.setDefaultResultOrder(order)
+  }
+}
+
+/** Whether there is a new thing that keeps Node busy. */
+function grew(before) {
+  const left = [...before]
+  // Each one in `before` pays for one of now.
+  return process.getActiveResourcesInfo().some(type => !(left.includes(type) && left.splice(left.indexOf(type), 1)))
+}
+
+const listeners = () =>
+  [process, process.stdin, process.stdout, process.stderr].map(on => [on, new Map(on.eventNames().map(name => [name, on.rawListeners(name)]))])
 
 function keepGlobals() {
+  if (!keptObjects) keepShared()
   // `timers` functions stay the real ones. These only remember what to stop later.
   timers = new Set()
   const track = (name, start) => {
@@ -456,7 +593,6 @@ function keepGlobals() {
     globalThis[name] = tracked
   }
   keptGlobals = new Map(Reflect.ownKeys(globalThis).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
-  keptIntrinsics = INTRINSICS.map(object => [object, descriptors(object), Object.isExtensible(object)])
   if (globalThis.setTimeout === setTimeout) track('setTimeout', setTimeout)
   if (globalThis.setInterval === setInterval) track('setInterval', setInterval)
   // React schedules its work with this one.
@@ -469,11 +605,16 @@ function restoreGlobals() {
   vitestIndex.vi.unstubAllGlobals()
   vitestIndex.vi.unstubAllEnvs()
   let changed = false
-  for (const [object, kept, extensible] of keptIntrinsics) {
+  for (const [object, kept, extensible] of keptObjects) {
     changed = restore(object, kept) || changed
     if (extensible !== Object.isExtensible(object)) dirty = true
   }
   if (changed) syncBuiltinESMExports()
+  restoreCache()
+  serializers.length = 0
+  matchersObject().customEqualityTesters.length = keptTesters
+  const state = vitestIndex.expect.getState()
+  for (const key of Reflect.ownKeys(state)) if (!keptStateKeys.has(key)) delete state[key]
   for (const key of Reflect.ownKeys(globalThis)) {
     if (!keptGlobals.has(key)) Reflect.deleteProperty(globalThis, key)
   }
@@ -494,9 +635,10 @@ function restoreProcess(environment) {
   for (const key in environment) if (process.env[key] !== environment[key]) process.env[key] = environment[key]
   if (process.cwd() !== startFolder) process.chdir(startFolder)
   process.exitCode = undefined
-  for (const name of process.eventNames()) {
-    const kept = keptListeners?.get(name) ?? []
-    for (const listener of process.rawListeners(name)) if (!kept.includes(listener)) process.off(name, listener)
+  for (const [emitter, kept] of keptListeners ?? []) {
+    for (const name of emitter.eventNames()) {
+      for (const listener of emitter.rawListeners(name)) if (!kept.get(name)?.includes(listener)) emitter.off(name, listener)
+    }
   }
 }
 
@@ -535,8 +677,10 @@ function useOwnPackages(runner) {
   evaluator.milon = true
   const native = evaluator.runExternalModule.bind(evaluator)
   evaluator.runExternalModule = async id => {
-    if (!packages[id]) return native(id)
-    if (packages[id][0] === 'native') return native(pathToFileURL(id).href)
+    if (!packages[id] || packages[id][0] === 'native') {
+      fromNode(id)
+      return native(packages[id] ? pathToFileURL(id).href : id)
+    }
     const namespace = namespaceOf(load(id))
     if (context.config.deps.interopDefault === false || id.endsWith('.mjs') || !('default' in namespace)) return namespace
     return interop(namespace)
@@ -607,6 +751,8 @@ async function run(message) {
   reported = new Set()
   loaded = new Map()
   const environmentVariables = { ...process.env }
+  const restoreSettings = keepSettings()
+  const resources = process.getActiveResourcesInfo()
   let teardown
   let failure
   emit({ type: 'file_started', file: job.file })
@@ -641,6 +787,10 @@ async function run(message) {
     server.onUnhandledError(error)
   }
   restoreProcess(environmentVariables)
+  restoreSettings()
+  // What is still open can act on the next file. Closing takes a few turns.
+  for (let turn = 0; turn < 3 && grew(resources); turn++) await new Promise(done => setImmediate(done))
+  if (grew(resources)) dirty = true
   send({ type: 'done', memory: process.memoryUsage.rss(), dirty })
 }
 
@@ -659,7 +809,7 @@ const actions = {
   },
 }
 
-const input = createInterface({ input: process.stdin })
+const input = createInterface({ input: orders })
 input.on('line', line => {
   const message = JSON.parse(line)
   Promise.resolve(actions[message.type](message)).catch(error => {
