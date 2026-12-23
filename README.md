@@ -129,6 +129,18 @@ For the test page of your CI, `milon run --junit report.xml` writes a JUnit repo
 
 To split a run between machines, give each one a part: `milon run --shard 1/3`, `2/3` and `3/3`. Together they run every file once. The files are divided like in Vitest, by name and not by how long they take.
 
+The first run in a project compiles the packages and reads the config. Keep the folder between CI runs, and the next ones skip that:
+
+```yaml
+- uses: actions/cache@v6
+  with:
+    path: ~/.cache/milon
+    key: milon-${{ runner.os }}-${{ github.sha }}
+    restore-keys: milon-${{ runner.os }}-
+```
+
+On macOS the folder is `~/Library/Caches/milon`, and on Windows `~/AppData/Local/milon`. In a project with 12 files and React on 4 cores, a run took 1.1 s without the folder, 0.5 s with it, and 3.0 s in Vitest. Where the variable `CI` is set, milon leaves a config that uses other environment variables out of the folder, because they can be secrets, and reads it each time.
+
 | Exit code | Meaning |
 |---|---|
 | `0` | passed |

@@ -611,7 +611,7 @@ impl Session {
         entries.extend(self.dom.values().cloned());
         entries.sort();
         entries.dedup();
-        let packages = pack::prepare(&self.cache, &entries)
+        let packages = pack::prepare(&self.cache, &probe::installed(&self.root), &entries)
             .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
         if self.packages != packages {
             // Only workers that did not start yet can still take another script.

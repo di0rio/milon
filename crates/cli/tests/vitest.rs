@@ -420,6 +420,32 @@ fn settings_the_native_engine_does_not_read_fall_back() {
     );
 }
 
+/// The cache of a CI can be read by others, such as a pull request from a fork.
+#[test]
+fn a_ci_keeps_no_values_of_variables() {
+    let cache = std::env::temp_dir().join(format!("milon-secret-{}", std::process::id()));
+    let kept = |variables: &[(&str, &str)]| {
+        let output = command("basic")
+            .args(["--engine=native", "pass"])
+            .env_remove("CI")
+            .env("XDG_CACHE_HOME", &cache)
+            .envs(variables.iter().copied())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let folder = std::fs::read_dir(cache.join("milon/node_modules"))
+            .unwrap()
+            .next()
+            .unwrap();
+        folder.unwrap().path().join("config.json").is_file()
+    };
+    let token = ("VITE_TOKEN", "secret");
+    assert!(kept(&[("CI", "1")]));
+    assert!(kept(&[token]));
+    assert!(!kept(&[("CI", "1"), token]));
+    std::fs::remove_dir_all(&cache).unwrap();
+}
+
 /// `fixtures/parity` is full of traps: mocks, snapshots, state left behind by another file,
 /// errors of every kind.
 #[test]
