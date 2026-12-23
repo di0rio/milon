@@ -24,12 +24,46 @@ use crate::{
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     milon: String,
+    /// See [`probe::installed`].
+    installed: String,
     script: PathBuf,
     entries: Vec<String>,
-    /// Size and modification time of each file.
-    files: Vec<(String, u64, u64)>,
+    files: Vec<PackageFile>,
     /// What these files ask for and was not installed.
     missing: Vec<(String, Request, String)>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PackageFile {
+    path: String,
+    /// Size and modification time, which are quick to compare.
+    stamp: (u64, u64),
+    /// An install gives new dates to the same files.
+    content: u64,
+}
+
+impl PackageFile {
+    fn new(path: &str) -> Option<Self> {
+        Some(Self {
+            path: path.to_owned(),
+            stamp: stamp(path)?,
+            content: content(Path::new(path)).ok()?,
+        })
+    }
+
+    /// The same file as it is on disk now, or `None` when it says something else.
+    fn again(&self) -> Option<Self> {
+        if stamp(&self.path)? == self.stamp {
+            return Some(self.clone());
+        }
+        Self::new(&self.path).filter(|new| new.content == self.content)
+    }
+}
+
+pub fn content(path: &Path) -> io::Result<u64> {
+    let mut hasher = FxBuildHasher.build_hasher();
+    hasher.write(&fs::read(path)?);
+    Ok(hasher.finish())
 }
 
 /// Longer than any run between two calls of [`prepare`].
@@ -57,22 +91,24 @@ fn build() -> String {
 }
 
 /// Returns the script with these packages, and builds it when something changed.
-pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
+pub fn prepare(cache: &Path, installed: &str, entries: &[String]) -> io::Result<PathBuf> {
     let manifest_path = cache.join("packages.json");
-    let old: Option<Manifest> = fs::read(&manifest_path)
+    let mut old: Option<Manifest> = fs::read(&manifest_path)
         .ok()
         .and_then(|text| serde_json::from_slice(&text).ok());
-    if let Some(old) = &old
+    if let Some(old) = &mut old
         && old.milon == build()
+        && old.installed == installed
         && old.script.is_file()
         && {
-            let known: FxHashSet<_> = old.files.iter().map(|(id, ..)| id.as_str()).collect();
+            let known: FxHashSet<_> = old.files.iter().map(|it| it.path.as_str()).collect();
             entries.iter().all(|id| known.contains(id.as_str()))
         }
-        && old
+        && let Some(files) = old
             .files
             .par_iter()
-            .all(|(path, size, time)| stamp(path) == Some((*size, *time)))
+            .map(PackageFile::again)
+            .collect::<Option<Vec<_>>>()
         && {
             let resolver = PackageResolver::default();
             old.missing.par_iter().all(|(id, request, specifier)| {
@@ -82,6 +118,15 @@ pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
             })
         }
     {
+        let moved = files
+            .iter()
+            .zip(&old.files)
+            .any(|(a, b)| a.stamp != b.stamp);
+        if moved {
+            old.files = files;
+            // Without this, the next run reads them all again.
+            let _ = write(&manifest_path, &serde_json::to_vec(old)?);
+        }
         // Shows `remove_unused` that it is in use. Without this it only goes sooner.
         let _ = fs::File::options()
             .append(true)
@@ -112,13 +157,12 @@ pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
     remove_unused(cache, &path);
     let manifest = Manifest {
         milon: build(),
+        installed: installed.to_owned(),
         script: path.clone(),
         entries: wanted,
         files: modules
-            .iter()
-            .filter_map(|module| {
-                stamp(&module.id).map(|(size, time)| (module.id.clone(), size, time))
-            })
+            .par_iter()
+            .filter_map(|module| PackageFile::new(&module.id))
             .collect(),
         missing: modules
             .iter()
@@ -257,13 +301,13 @@ mod tests {
         let folder = Folder::new("later");
         let cache = folder.0.join("cache");
         let host = folder.package("host", "export { default } from 'peer'\n");
-        let before = prepare(&cache, std::slice::from_ref(&host)).unwrap();
+        let before = prepare(&cache, "", std::slice::from_ref(&host)).unwrap();
         assert_eq!(
-            prepare(&cache, std::slice::from_ref(&host)).unwrap(),
+            prepare(&cache, "", std::slice::from_ref(&host)).unwrap(),
             before
         );
         folder.package("peer", "export default 'the peer'\n");
-        let after = prepare(&cache, &[host]).unwrap();
+        let after = prepare(&cache, "", &[host]).unwrap();
         assert!(fs::read_to_string(after).unwrap().contains("the peer"));
     }
 
@@ -276,17 +320,45 @@ mod tests {
             file.set_modified(SystemTime::now() - UNUSED * 2).unwrap();
         };
         let one = [folder.package("one", "export default 1\n")];
-        let first = prepare(&cache, &one).unwrap();
+        let first = prepare(&cache, "", &one).unwrap();
         long_ago(&first);
         // Using it again counts, however old it is.
-        assert_eq!(prepare(&cache, &one).unwrap(), first);
-        let second = prepare(&cache, &[folder.package("two", "export default 2\n")]).unwrap();
+        assert_eq!(prepare(&cache, "", &one).unwrap(), first);
+        let second = prepare(&cache, "", &[folder.package("two", "export default 2\n")]).unwrap();
         assert_ne!(second, first);
         assert!(first.is_file());
 
         long_ago(&first);
-        prepare(&cache, &[folder.package("three", "export default 3\n")]).unwrap();
+        prepare(&cache, "", &[folder.package("three", "export default 3\n")]).unwrap();
         assert!(!first.is_file());
         assert!(second.is_file());
+    }
+
+    #[test]
+    fn a_new_install_of_the_same_files_changes_nothing() {
+        let folder = Folder::new("dates");
+        let cache = folder.0.join("cache");
+        let one = [folder.package("one", "export default 1\n")];
+        let first = prepare(&cache, "lockfile", &one).unwrap();
+        fs::write(&first, "still here").unwrap();
+        let file = fs::File::options().append(true).open(&one[0]).unwrap();
+        file.set_modified(SystemTime::now() - UNUSED).unwrap();
+        let still_here = |path: &Path| fs::read_to_string(path).unwrap() == "still here";
+        assert!(still_here(&prepare(&cache, "lockfile", &one).unwrap()));
+
+        // Then another copy of a dependency can be the one that is found.
+        assert!(!still_here(&prepare(&cache, "another", &one).unwrap()));
+    }
+
+    #[test]
+    fn a_change_that_keeps_the_size_is_seen() {
+        let folder = Folder::new("size");
+        let cache = folder.0.join("cache");
+        prepare(&cache, "", &[folder.package("one", "export default 1\n")]).unwrap();
+        let two = folder.package("one", "export default 2\n");
+        let file = fs::File::options().append(true).open(&two).unwrap();
+        file.set_modified(SystemTime::now() - UNUSED).unwrap();
+        let script = prepare(&cache, "", &[two]).unwrap();
+        assert!(fs::read_to_string(script).unwrap().contains("= 2"));
     }
 }

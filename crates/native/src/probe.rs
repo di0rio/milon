@@ -17,7 +17,12 @@ use tokio::{
     process::Command,
 };
 
-use crate::{config::Config, pack::write};
+use crate::{
+    config::Config,
+    pack::{self, write},
+    resolve::PackageResolver,
+    transform::Request,
+};
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -98,12 +103,65 @@ impl Reads {
                 None => return Self::AnyVariable,
             }
         }
-        if text.contains("loadEnv") {
+        if text.contains("loadEnv") || text.contains("dotenv") {
             Self::AnyVariable
         } else {
             Self::Variables(names)
         }
     }
+}
+
+/// Variables that never hold a secret.
+const HARMLESS: [&str; 7] = [
+    "CI",
+    "VITEST",
+    "NODE_ENV",
+    "GITHUB_ACTIONS",
+    "NODE_OPTIONS",
+    "NO_COLOR",
+    "FORCE_COLOR",
+];
+
+/// Whether a config uses a package of the same workspace. Its files can change like the config,
+/// and Vite does not name them.
+fn imports_own_package(file: &Path, text: &str) -> bool {
+    static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\b(?:from|import|require)\s*\(?\s*['"]([^'"./][^'"]*)['"]"#).unwrap()
+    });
+    let resolver = PackageResolver::default();
+    IMPORT.captures_iter(text).any(|found| {
+        [Request::Import, Request::Require]
+            .into_iter()
+            .filter_map(|request| resolver.resolve(file, request, &found[1]))
+            .any(|path| !path.contains("/node_modules/"))
+    })
+}
+
+/// Names what the package manager installed, by the content of its files.
+pub fn installed(root: &Path) -> String {
+    const LOCKS: [&str; 8] = [
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "bun.lock",
+        "bun.lockb",
+        // Written by each install, which can come long after a new lockfile.
+        "node_modules/.package-lock.json",
+        "node_modules/.pnpm/lock.yaml",
+        "node_modules/.yarn-state.yml",
+    ];
+    // Of pnpm too, for a store in another place. Only this one has the time of the install.
+    let pnpm = |folder: &Path| {
+        let text = fs::read_to_string(folder.join("node_modules/.modules.yaml")).ok()?;
+        let lines = text.lines().filter(|line| !line.contains("prunedAt"));
+        Some(lines.collect::<String>())
+    };
+    let mut hasher = FxBuildHasher.build_hasher();
+    for folder in root.ancestors() {
+        let found = LOCKS.map(|name| pack::content(&folder.join(name)).ok());
+        hasher.write(format!("{found:?} {:?}", pnpm(folder)).as_bytes());
+    }
+    format!("{:016x}", hasher.finish())
 }
 
 /// Everything that can change what the config says.
@@ -119,29 +177,11 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
         "vite.config.mjs",
         "package.json",
     ];
-    const LOCKS: [&str; 9] = [
-        "package-lock.json",
-        "pnpm-lock.yaml",
-        "yarn.lock",
-        "bun.lock",
-        "bun.lockb",
-        "tsconfig.json",
-        // Written by each install, which can come long after a new lockfile.
-        "node_modules/.package-lock.json",
-        "node_modules/.modules.yaml",
-        "node_modules/.yarn-state.yml",
-    ];
     let mut parts = BTreeMap::new();
     let mut add = |path: PathBuf| {
-        if let Ok(data) = fs::metadata(&path) {
-            let time = data
-                .modified()
-                .ok()
-                .and_then(|it| it.duration_since(std::time::UNIX_EPOCH).ok());
-            parts.insert(
-                path.to_string_lossy().into_owned(),
-                format!("{} {:?}", data.len(), time),
-            );
+        // Not its date, which is new after each checkout and install of a CI.
+        if let Ok(hash) = pack::content(&path) {
+            parts.insert(path.to_string_lossy().into_owned(), hash.to_string());
         }
     };
     for folder in projects.iter().map(PathBuf::as_path).chain([root]) {
@@ -149,7 +189,7 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
     }
     files.iter().cloned().for_each(&mut add);
     for folder in root.ancestors() {
-        LOCKS.iter().for_each(|name| add(folder.join(name)));
+        add(folder.join("tsconfig.json"));
     }
     if let Ok(entries) = fs::read_dir(root) {
         for entry in entries.flatten() {
@@ -165,18 +205,9 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
         fs::read_to_string(folder.join("node_modules/vitest/package.json")).ok()
     });
     parts.insert("vitest".into(), vitest.unwrap_or_default());
+    parts.insert("installed".into(), installed(root));
 
-    let mut names = BTreeSet::from(
-        [
-            "CI",
-            "NODE_ENV",
-            "GITHUB_ACTIONS",
-            "NODE_OPTIONS",
-            "NO_COLOR",
-            "FORCE_COLOR",
-        ]
-        .map(str::to_owned),
-    );
+    let mut names = BTreeSet::from(HARMLESS.map(str::to_owned));
     names.extend(
         std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
@@ -245,10 +276,20 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, Failure> {
         Ok(Answer::Broken { broken }) => Err(Failure::Broken(broken)),
         Ok(Answer::Config(config)) => {
             let files = config.files.clone();
+            // A CI can keep the cache where others can read it.
+            let public = std::env::var_os("CI").is_some();
             let certain = files.iter().all(|file| {
-                Reads::of(&fs::read_to_string(file).unwrap_or_default()) != Reads::Anything
+                let text = fs::read_to_string(file).unwrap_or_default();
+                let known = match Reads::of(&text) {
+                    Reads::Anything => false,
+                    Reads::AnyVariable => !public,
+                    Reads::Variables(names) => {
+                        !public || names.iter().all(|name| HARMLESS.contains(&name.as_str()))
+                    }
+                };
+                known && !imports_own_package(file, &text)
             });
-            if !config.cacheable || !certain {
+            if !config.cacheable || !certain || (public && config.loads_env) {
                 let _ = fs::remove_file(&path);
                 let _ = fs::create_dir_all(cache);
                 return Ok(*config);
@@ -298,6 +339,40 @@ mod tests {
     }
 
     #[test]
+    fn a_checkout_with_new_dates_needs_no_other_answer() {
+        let root = std::env::temp_dir().join(format!("milon-checkout-{}", std::process::id()));
+        let modules = root.join("node_modules");
+        fs::create_dir_all(&modules).unwrap();
+        let fingerprint_at = |seconds: u64, lock: &str| {
+            for (path, text) in [
+                (
+                    root.join("vitest.config.ts"),
+                    "export default {}".to_owned(),
+                ),
+                (root.join("pnpm-lock.yaml"), lock.to_owned()),
+                (
+                    modules.join(".modules.yaml"),
+                    format!("store: v1\nprunedAt: {seconds}\n"),
+                ),
+            ] {
+                fs::write(&path, text).unwrap();
+                let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+                let file = fs::File::options().append(true).open(path).unwrap();
+                file.set_modified(time).unwrap();
+            }
+            fingerprint(&root, &[], &[])
+        };
+        let (old, again, new) = (
+            fingerprint_at(1000, "a"),
+            fingerprint_at(2000, "a"),
+            fingerprint_at(2000, "b"),
+        );
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(old, again);
+        assert_ne!(again, new);
+    }
+
+    #[test]
     fn finds_what_a_config_reads() {
         let names = |text| Reads::of(text);
         assert_eq!(
@@ -306,10 +381,43 @@ mod tests {
         );
         assert_eq!(names("const { FLAG } = process.env"), Reads::AnyVariable);
         assert_eq!(names("process.env[name]"), Reads::AnyVariable);
+        assert_eq!(names("import 'dotenv/config'"), Reads::AnyVariable);
         assert_eq!(
             names("import { readdirSync } from 'node:fs'"),
             Reads::Anything
         );
         assert_eq!(names("test: { globals: true }"), Reads::Variables(vec![]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_of_the_workspace_is_not_an_installed_one() {
+        let root = std::env::temp_dir().join(format!("milon-workspace-{}", std::process::id()));
+        let modules = root.join("node_modules");
+        for (folder, package) in [
+            (root.join("packages/own"), r#"{ "main": "index.js" }"#),
+            (
+                root.join("packages/old"),
+                r#"{ "exports": { "require": "./index.js" } }"#,
+            ),
+            (modules.join("installed"), r#"{ "main": "index.js" }"#),
+        ] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("package.json"), package).unwrap();
+            fs::write(folder.join("index.js"), "").unwrap();
+        }
+        for name in ["own", "old"] {
+            let to = root.join("packages").join(name);
+            std::os::unix::fs::symlink(to, modules.join(name)).unwrap();
+        }
+        let config = root.join("vitest.config.js");
+        let own = |text: &str| imports_own_package(&config, text);
+        let found = [
+            own("import preset from 'own'"),
+            own("const preset = require('old')"),
+            own("import x from 'installed'; import y from './local'; import z from 'missing'"),
+        ];
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(found, [true, true, false]);
     }
 }
