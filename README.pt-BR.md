@@ -125,6 +125,8 @@ No CI e em pipe, o milon roda uma vez e imprime texto puro. O `milon run` faz o 
 
 Para a página de testes do seu CI, o `milon run --junit report.xml` grava um relatório JUnit. Sem a opção, ele vai pra onde a sua config diz: o `outputFile` do reporter `junit`, ou o `test.outputFile`. As outras opções desse reporter não são lidas.
 
+Para dividir uma execução entre máquinas, dê uma parte a cada uma: `milon run --shard 1/3`, `2/3` e `3/3`. Juntas, elas rodam cada arquivo uma vez. A divisão é igual à do Vitest, pelo nome dos arquivos e não pelo tempo que levam.
+
 | Código de saída | Significado |
 |---|---|
 | `0` | passou |

@@ -14,7 +14,7 @@ use milon_core::{
     engine::{Engine, Kind, terminated},
     state::{Phase, RunState},
 };
-use milon_protocol::{Command, Event, Outcome, Settings};
+use milon_protocol::{Command, Event, Outcome, Settings, Shard};
 use milon_tui::app::App;
 
 /// Run the tests of a JavaScript or TypeScript project.
@@ -58,6 +58,10 @@ struct Options {
     #[arg(long, value_name = "NUMBER")]
     bail: Option<usize>,
 
+    /// Run once, only one part of the files, to split them between machines
+    #[arg(long, value_name = "INDEX/COUNT")]
+    shard: Option<Shard>,
+
     /// Run once and write a JUnit report. Without it, `test.outputFile` decides
     #[arg(long, value_name = "FILE")]
     junit: Option<PathBuf>,
@@ -81,7 +85,7 @@ struct Options {
 
 impl Options {
     fn runs_once(&self) -> bool {
-        self.json || self.coverage || self.update || self.junit.is_some()
+        self.json || self.coverage || self.update || self.junit.is_some() || self.shard.is_some()
     }
 }
 
@@ -146,6 +150,7 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
     let settings = Settings {
         watch,
         bail: options.bail,
+        shard: options.shard,
     };
     Engine::start(kind, root, settings).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "Node.js was not found in PATH".to_owned(),
@@ -253,7 +258,12 @@ async fn run(args: Options) -> Result<u8, String> {
     }
 
     if state.files.is_empty() && outcome == Outcome::Failed {
-        return Err("no test files found".to_owned());
+        return Err(match args.shard {
+            Some(_) => {
+                "no test files found in this part. There can be more parts than files".to_owned()
+            }
+            None => "no test files found".to_owned(),
+        });
     }
     Ok(match outcome {
         Outcome::Passed if !engine.exited_cleanly() => {

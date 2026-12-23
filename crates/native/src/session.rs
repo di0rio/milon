@@ -9,11 +9,12 @@ use std::{
 };
 
 use milon_protocol::{
-    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Settings, Status, TestError, Timings,
+    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Settings, Shard, Status, TestError, Timings,
     UnhandledError,
 };
 use regex::Regex;
 use rustc_hash::FxHashSet;
+use sha1::{Digest, Sha1};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -170,6 +171,20 @@ fn environment_of(text: &str, project: &Project) -> (String, Option<serde_json::
     (name, options)
 }
 
+/// Splits like Vitest, by the hash of the path: every machine gets the same answer without
+/// knowing how long the files take. `vitest_adapter.mjs` has the same code, because one part
+/// can need Vitest's own engine while the others do not.
+fn take_shard(plan: &mut Vec<Planned>, Shard { index, count }: Shard) {
+    plan.sort_by_cached_key(|it| {
+        let hash = Sha1::digest(format!("/{}", it.file.path));
+        (hash, it.file.project.clone())
+    });
+    let (size, larger) = (plan.len() / count, plan.len() % count);
+    let start = |index: usize| index * size + index.min(larger);
+    plan.truncate(start(index));
+    plan.drain(..start(index - 1));
+}
+
 impl Session {
     pub async fn new(
         root: PathBuf,
@@ -304,6 +319,9 @@ impl Session {
                 }
                 plan.push(Self::planned(index, project, &path, shown)?);
             }
+        }
+        if let Some(shard) = self.settings.shard {
+            take_shard(&mut plan, shard);
         }
         Ok(plan)
     }

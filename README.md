@@ -125,6 +125,8 @@ In CI and in pipes, milon runs once and prints plain text. `milon run` does the 
 
 For the test page of your CI, `milon run --junit report.xml` writes a JUnit report. Without the flag, it goes where your config says: the `outputFile` of the `junit` reporter, or `test.outputFile`. The other options of that reporter are not read.
 
+To split a run between machines, give each one a part: `milon run --shard 1/3`, `2/3` and `3/3`. Together they run every file once. The files are divided like in Vitest, by name and not by how long they take.
+
 | Exit code | Meaning |
 |---|---|
 | `0` | passed |

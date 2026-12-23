@@ -1,5 +1,6 @@
 // Runs inside Node, started by engine.rs with the project root as the working directory.
 // Translates the Vitest Node API into the milon protocol (crates/protocol).
+import { createHash } from 'node:crypto'
 import { relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
@@ -17,7 +18,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, bail } = JSON.parse(process.argv[1])
+const { watch, bail, shard } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -224,6 +225,19 @@ const cancel = () => {
   return vitest.cancelCurrentRun('keyboard-input')
 }
 
+/** See `take_shard` in the native engine. Both must split in the same way. */
+function takeShard(specifications) {
+  const key = spec => [createHash('sha1').update(`/${toPath(spec.moduleId)}`).digest('hex'), spec.project.name || '']
+  const sorted = specifications
+    .map(spec => ({ spec, key: key(spec).join(' ') }))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .map(({ spec }) => spec)
+  const size = Math.floor(sorted.length / shard.count)
+  const larger = sorted.length % shard.count
+  const start = index => index * size + Math.min(index, larger)
+  return sorted.slice(start(shard.index - 1), start(shard.index))
+}
+
 let lastRun
 
 async function run(command) {
@@ -244,7 +258,7 @@ async function run(command) {
       ? files.flatMap(({ path, project = '' }) =>
           vitest.getModuleSpecifications(resolve(root, path)).filter(spec => (spec.project.name || '') === project),
         )
-      : found
+      : shard ? takeShard(found) : found
   if (specifications.length === 0) {
     // Vitest reports nothing for an empty run, and milon would wait forever.
     emit({ type: 'run_started', files: [], complete: true })

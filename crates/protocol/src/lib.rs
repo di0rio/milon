@@ -86,6 +86,31 @@ pub struct Settings {
     pub watch: bool,
     /// Stop after this many failed tests. `None` leaves it to the config, 0 never stops.
     pub bail: Option<usize>,
+    /// Run only one part of the files.
+    pub shard: Option<Shard>,
+}
+
+/// One of `count` parts of the test files. The first one is 1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Shard {
+    pub index: usize,
+    pub count: usize,
+}
+
+impl std::str::FromStr for Shard {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        text.split_once('/')
+            .and_then(|(index, count)| {
+                Some(Self {
+                    index: index.parse().ok()?,
+                    count: count.parse().ok()?,
+                })
+            })
+            .filter(|shard| (1..=shard.count).contains(&shard.index))
+            .ok_or_else(|| "write it as 1/3, 2/3 and 3/3".to_owned())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,6 +234,14 @@ mod tests {
                 message: "boom".into()
             }
         );
+    }
+
+    #[test]
+    fn a_shard_is_one_of_its_parts() {
+        assert_eq!("2/3".parse(), Ok(Shard { index: 2, count: 3 }));
+        for wrong in ["", "1", "0/3", "4/3", "0/0", "1/", "a/b", "-1/3", "1/2/3"] {
+            assert!(wrong.parse::<Shard>().is_err(), "{wrong}");
+        }
     }
 
     #[test]

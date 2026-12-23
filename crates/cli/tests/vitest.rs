@@ -121,6 +121,37 @@ fn a_file_that_bail_cuts_short_did_not_pass() {
     }
 }
 
+/// One part can run in Vitest and the others in the native engine, so they must agree.
+#[test]
+fn shards_run_every_file_once_in_both_engines() {
+    let files = |args: &[&str]| -> Vec<String> {
+        let output = milon(
+            "parity",
+            &[args, &["--json", "-t", "no such test"]].concat(),
+        );
+        let text = stdout(&output);
+        let started: Value = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .find(|event: &Value| event["type"] == "run_started")
+            .unwrap();
+        let files = started["files"].as_array().unwrap().iter();
+        let mut files: Vec<_> = files.map(|file| file["path"].to_string()).collect();
+        files.sort();
+        files
+    };
+    let all = files(&["--engine=native"]);
+    let mut seen = vec![];
+    for shard in ["--shard=1/3", "--shard=2/3", "--shard=3/3"] {
+        let [vitest, native] = ENGINES.map(|engine| files(&[engine, shard]));
+        assert_eq!(vitest, native, "{shard}");
+        assert!(native.len().abs_diff(all.len() / 3) <= 1, "{shard}");
+        seen.extend(native);
+    }
+    seen.sort();
+    assert_eq!(seen, all);
+}
+
 #[test]
 fn junit_report_has_every_result() {
     let folder = std::env::temp_dir().join(format!("milon-junit-{}", std::process::id()));
