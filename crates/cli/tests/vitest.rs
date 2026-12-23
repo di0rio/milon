@@ -140,10 +140,49 @@ fn native_engine_agrees_with_vitest() {
 
 #[test]
 fn native_engine_steps_aside_when_it_lacks_something() {
-    let output = milon("failing-teardown", &["--engine=native"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("because of globalSetup"));
-    assert!(stderr(&output).contains("teardown failed"));
+    let output = milon("blocker", &["--engine=native"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("because of onUnhandledError"));
+}
+
+/// Also `test.provide` and `test.execArgv`.
+#[test]
+fn global_setup_reaches_the_tests() {
+    for engine in ENGINES {
+        let output = command("global-setup")
+            .arg(engine)
+            .env("DELETE_ME", "1")
+            .output()
+            .unwrap();
+        let (text, errors) = (stdout(&output), stderr(&output));
+        assert_eq!(output.status.code(), Some(0), "{engine} {text} {errors}");
+        assert!(text.contains("Tests  3 passed"), "{engine} {text}");
+        assert!(errors.contains("global teardown ran"), "{engine} {errors}");
+        assert!(!errors.contains("own engine"), "{engine} {errors}");
+    }
+}
+
+#[test]
+fn failing_setup_stops_the_run() {
+    for engine in ENGINES {
+        let output = milon("failing-setup", &[engine]);
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{engine} {text}");
+        assert!(text.contains("setup broke"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn an_empty_run_passes_when_the_config_allows_it() {
+    for engine in ENGINES {
+        let output = milon("no-tests", &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stderr(&output)
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -161,13 +200,12 @@ fn a_test_that_kills_its_process_fails_alone() {
 
 #[test]
 fn failing_teardown_fails_the_run() {
-    let output = milon("failing-teardown", &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).contains("teardown failed"),
-        "{}",
-        stderr(&output)
-    );
+    for engine in ENGINES {
+        let output = milon("failing-teardown", &[engine]);
+        let errors = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{engine} {errors}");
+        assert!(errors.contains("teardown failed"), "{engine} {errors}");
+    }
 }
 
 #[test]

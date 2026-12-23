@@ -200,7 +200,7 @@ async fn run(args: Options) -> Result<u8, String> {
         }
     }
 
-    if state.files.is_empty() && outcome != Outcome::Interrupted {
+    if state.files.is_empty() && outcome == Outcome::Failed {
         return Err("no test files found".to_owned());
     }
     Ok(match outcome {

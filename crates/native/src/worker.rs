@@ -1,6 +1,6 @@
 //! One Node process that runs test files.
 
-use std::{io, path::Path, process::Stdio, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, io, path::Path, process::Stdio, sync::Arc, time::Instant};
 
 use milon_protocol::{Event, FileId, Stream, UnhandledError};
 use rustc_hash::FxHashMap;
@@ -24,6 +24,10 @@ pub enum Order<'a> {
         environment: &'a str,
         config: &'a str,
         packages: &'a Path,
+        /// Variables that `globalSetup` changed.
+        env: &'a BTreeMap<String, Option<String>>,
+        /// What `inject` returns.
+        provided: &'a str,
     },
     Run {
         file: &'a FileId,
@@ -78,6 +82,21 @@ pub enum Reply {
     },
     #[serde(skip)]
     Exited,
+    /// These come from the `globalSetup` process, see `setup.rs`.
+    Setup {
+        env: BTreeMap<String, Option<String>>,
+        provided: BTreeMap<String, String>,
+    },
+    SetupFailed {
+        name: String,
+        message: String,
+    },
+    /// The setup wants to hear about reruns.
+    SetupWatches,
+    #[serde(skip)]
+    HostExited {
+        clean: bool,
+    },
 }
 
 pub struct Job {
@@ -90,6 +109,8 @@ pub struct Worker {
     /// Which project and environment it can run.
     pub kind: (usize, String),
     pub ready: bool,
+    /// Whether it got its `Init`.
+    pub told: bool,
     pub job: Option<Job>,
     /// What it already has. The address changes when a file is compiled again.
     pub sent: FxHashMap<String, Arc<Module>>,
@@ -104,10 +125,12 @@ impl Worker {
         id: usize,
         kind: (usize, String),
         root: &Path,
+        exec_argv: &[String],
         replies: &mpsc::UnboundedSender<(usize, Reply)>,
     ) -> io::Result<Self> {
         let mut command = Command::new("node");
         command
+            .args(exec_argv)
             .args(["--input-type=module", "--eval", include_str!("worker.mjs")])
             .current_dir(root)
             .env("TEST", "true")
@@ -146,6 +169,7 @@ impl Worker {
             id,
             kind,
             ready: false,
+            told: false,
             job: None,
             sent: FxHashMap::default(),
             orders,
@@ -191,7 +215,7 @@ impl Drop for Worker {
     }
 }
 
-async fn read(
+pub(crate) async fn read(
     worker: usize,
     source: impl AsyncRead + Unpin,
     stream: Stream,
@@ -222,7 +246,8 @@ async fn read(
             return;
         }
     }
-    if stream == Stream::Stdout {
+    // The `globalSetup` process reports its exit by itself.
+    if stream == Stream::Stdout && worker != crate::setup::HOST {
         let _ = replies.send((worker, Reply::Exited));
     }
 }

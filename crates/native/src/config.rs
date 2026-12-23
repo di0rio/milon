@@ -15,6 +15,9 @@ pub struct Config {
     pub node: String,
     /// The config file and everything it imports.
     pub files: Vec<PathBuf>,
+    /// The `globalSetup` files of the root and of every project.
+    pub global_setup: Vec<PathBuf>,
+    pub pass_with_no_tests: bool,
     pub projects: Vec<Project>,
 }
 
@@ -53,6 +56,10 @@ pub struct Project {
     pub ignore_unhandled: bool,
     /// Vitest's own config for its workers. Only Node can read it.
     pub config: String,
+    /// `test.provide`, serialized like `config`.
+    pub provided: String,
+    /// Flags for the worker's `node`.
+    pub exec_argv: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

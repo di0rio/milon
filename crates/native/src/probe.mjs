@@ -44,7 +44,7 @@ function blockers({ config }) {
   if (test.typecheck?.enabled) return 'type tests'
   if (test.coverage?.enabled) return 'coverage'
   if (test.benchmark?.enabled) return 'benchmarks'
-  if ([test.globalSetup].flat().filter(Boolean).length > 0) return 'globalSetup'
+  if (typeof test.onUnhandledError === 'function') return 'onUnhandledError'
   if (test.isolate === false) return 'isolate: false'
   if (!['forks', 'threads', undefined].includes(test.pool)) return `the pool "${test.pool}"`
   if (typeof test.resolveSnapshotPath === 'function') return 'resolveSnapshotPath'
@@ -102,18 +102,25 @@ try {
         jsx: jsxOptions(config),
         css: (test.css?.include?.length ?? 0) > 0 || test.css === true,
         tsconfig_paths: !!config.resolve.tsconfigPaths || config.plugins.some(({ name }) => /^(vite-)?tsconfig-paths/.test(name)),
-        pass_with_no_tests: !!test.passWithNoTests,
         assets_inline_limit: typeof config.build.assetsInlineLimit === 'number' ? config.build.assetsInlineLimit : 4096,
         ignore_unhandled: !!test.dangerouslyIgnoreUnhandledErrors,
         // Holds regular expressions and undefined values, so JSON would lose parts of it.
         config: serialize(project.serializedConfig).toString('base64'),
+        provided: serialize(project.getProvidedContext()).toString('base64'),
+        exec_argv: test.execArgv ?? [],
       })
-          }
+    }
+    // With `test.projects`, the root config is not one of the projects.
+    if (vitest.config.bail > 0) unsupported ??= 'bail'
+    if (vitest.config.coverage?.enabled) unsupported ??= 'coverage'
+    if (typeof vitest.config.onUnhandledError === 'function') unsupported ??= 'onUnhandledError'
+    const global_setup = [...new Set([vitest, ...vitest.projects].flatMap(({ config }) => config.globalSetup ?? []).flat())]
+    const pass_with_no_tests = !!vitest.config.passWithNoTests
     const vitestRoot = realpathSync(dirname(createRequire(`${root}/x.js`).resolve('vitest/package.json')))
     const listed = vitest.vite.config.test?.projects ?? []
     // A new folder can match a pattern, and only Vitest knows which ones do.
     const cacheable = !listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
-    write({ version, cacheable, vitest: vitestRoot, node: process.version, files: [...files], projects, unsupported: unsupported ?? null })
+    write({ version, cacheable, vitest: vitestRoot, node: process.version, files: [...files], global_setup, pass_with_no_tests, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
   write({ unsupported: `a config that Vitest could not load here (${error.message})` })

@@ -21,6 +21,7 @@ use crate::{
     graph::{Graph, Module},
     pack, probe,
     resolve::Target,
+    setup::{HOST, Host, Setup, TEARDOWN_GRACE},
     watch::Watcher,
     worker::{Job, Order, Reply, Worker},
 };
@@ -29,6 +30,8 @@ pub enum Output {
     Event(Event),
     /// The project uses something this engine does not have. Nothing ran yet.
     Unsupported(String),
+    /// The teardown of `globalSetup` failed or did not end.
+    ShutdownFailed,
 }
 
 /// How long a cancelled test can take to end by itself.
@@ -63,6 +66,8 @@ struct Run {
     failed: bool,
     errors: Vec<UnhandledError>,
     update: bool,
+    /// There was no file to run.
+    empty: bool,
     /// Set when the user cancelled. Whatever still runs then is killed.
     stop_at: Option<Instant>,
 }
@@ -96,6 +101,11 @@ pub struct Session {
     durations: BTreeMap<String, f64>,
     watcher: Option<Watcher>,
     saving: bool,
+    /// Runs `globalSetup`, and its teardown at the end.
+    host: Option<Host>,
+    setup: Option<Setup>,
+    /// Orders that arrived during a teardown.
+    later: VecDeque<Command>,
 }
 
 fn has_dom(environment: &str) -> bool {
@@ -169,6 +179,9 @@ impl Session {
             unused: FxHashSet::default(),
             durations,
             saving: false,
+            host: None,
+            setup: None,
+            later: VecDeque::new(),
         })
     }
 
@@ -189,7 +202,12 @@ impl Session {
         loop {
             let stop_at = self.run.as_ref().and_then(|run| run.stop_at);
             tokio::select! {
-                command = commands.recv() => match command {
+                command = async {
+                    match self.later.pop_front() {
+                        Some(command) => Some(command),
+                        None => commands.recv().await,
+                    }
+                } => match command {
                     Some(Command::Run { files, filters, name_pattern }) => {
                         self.selection = Selection { filters, pattern: name_pattern };
                         self.abandon();
@@ -203,14 +221,17 @@ impl Session {
                         self.start(plan, false, true)?;
                     }
                     Some(Command::Cancel) => self.cancel(),
-                    Some(Command::Shutdown) | None => {
-                        self.finish_saving().await;
+                    Some(Command::Shutdown) => {
+                        self.finish_saving(commands).await;
+                        self.stop_setup(commands).await;
                         return Ok(());
                     }
+                    // milon is gone, so nothing is worth waiting for.
+                    None => return Ok(()),
                 },
                 Some((worker, reply)) = self.replies.recv() => self.receive(worker, reply)?,
                 changes = async { self.watcher.as_mut().unwrap().changes(SETTLE).await }, if self.watcher.is_some() => {
-                    self.changed(changes).await?;
+                    self.changed(changes, commands).await?;
                 }
                 () = async { tokio::time::sleep_until(stop_at.unwrap().into()).await }, if stop_at.is_some() => {
                     self.abandon();
@@ -300,6 +321,7 @@ impl Session {
         if complete {
             self.known.clear();
         }
+        let empty = plan.is_empty() && !update;
         self.known
             .extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
         // The slowest first, so none is left alone at the end. New files count as slow.
@@ -319,6 +341,25 @@ impl Session {
             for _ in 0..self.limit(plan.iter().map(|it| &it.file)) {
                 self.add_worker(plan[0].kind.clone())?;
             }
+        }
+        // It runs next to the workers, which wait for its answer.
+        if !plan.is_empty()
+            && !self.config.global_setup.is_empty()
+            && self.host.is_none()
+            && self.setup.is_none()
+        {
+            let watch = self.watcher.is_some();
+            // While watching, a change can reach any project.
+            let projects = (!watch).then(|| {
+                let used: BTreeSet<_> = plan.iter().map(|it| it.kind.0).collect();
+                used.iter()
+                    .map(|&index| self.config.projects[index].name.as_deref().unwrap_or(""))
+                    .collect()
+            });
+            self.host = Some(
+                Host::start(&self.root, watch, projects, &self.sender)
+                    .map_err(|error| format!("Node.js did not start ({error})"))?,
+            );
         }
         // While watching, all files stay known, because a change can reach any of them.
         let everything: Vec<_> = if self.watcher.is_some() {
@@ -366,6 +407,7 @@ impl Session {
             failed: false,
             errors: Vec::new(),
             update,
+            empty,
             stop_at: None,
         });
         self.assign()
@@ -383,9 +425,7 @@ impl Session {
                 self.workers.clear();
             }
             self.packages = packages;
-            for worker in &self.workers {
-                self.init(worker);
-            }
+            self.init_workers();
         }
         Ok(())
     }
@@ -420,26 +460,47 @@ impl Session {
     fn add_worker(&mut self, kind: Kind) -> Result<(), String> {
         let id = self.next_worker;
         self.next_worker += 1;
-        let worker = Worker::start(id, kind, &self.config.projects[0].root, &self.sender)
-            .map_err(|error| format!("Node.js did not start ({error})"))?;
-        if !self.packages.as_os_str().is_empty() {
-            self.init(&worker);
-        }
+        let exec_argv = &self.config.projects[kind.0].exec_argv;
+        let worker = Worker::start(
+            id,
+            kind,
+            &self.config.projects[0].root,
+            exec_argv,
+            &self.sender,
+        )
+        .map_err(|error| format!("Node.js did not start ({error})"))?;
         self.workers.push(worker);
+        self.init_workers();
         Ok(())
     }
 
-    fn init(&self, worker: &Worker) {
-        let project = &self.config.projects[worker.kind.0];
-        worker.send(&Order::Init {
-            worker: worker.id,
-            root: slashes(&self.root),
-            vitest: slashes(&self.config.vitest),
-            major: self.config.major(),
-            environment: &worker.kind.1,
-            config: &project.config,
-            packages: &self.packages,
-        });
+    /// Tells the new workers what they need, once all of it is known.
+    fn init_workers(&mut self) {
+        let waiting = !self.config.global_setup.is_empty() && self.setup.is_none();
+        if self.packages.as_os_str().is_empty() || waiting {
+            return;
+        }
+        let none = Setup::default();
+        let setup = self.setup.as_ref().unwrap_or(&none);
+        for worker in self.workers.iter_mut().filter(|it| !it.told) {
+            let project = &self.config.projects[worker.kind.0];
+            let provided = setup
+                .provided
+                .get(project.name.as_deref().unwrap_or(""))
+                .unwrap_or(&project.provided);
+            worker.send(&Order::Init {
+                worker: worker.id,
+                root: slashes(&self.root),
+                vitest: slashes(&self.config.vitest),
+                major: self.config.major(),
+                environment: &worker.kind.1,
+                config: &project.config,
+                packages: &self.packages,
+                env: &setup.env,
+                provided,
+            });
+            worker.told = true;
+        }
     }
 
     /// Gives files to free workers, and ends the run when nothing is left.
@@ -528,7 +589,9 @@ impl Session {
             .projects
             .iter()
             .any(|project| project.ignore_unhandled);
-        let failed = run.failed || (!run.errors.is_empty() && !ignore);
+        let failed = run.failed
+            || (run.empty && !self.config.pass_with_no_tests)
+            || (!run.errors.is_empty() && !ignore);
         self.emit(Event::RunFinished {
             outcome: if run.stop_at.is_some() {
                 Outcome::Interrupted
@@ -559,16 +622,116 @@ impl Session {
     }
 
     /// The first run leaves the compiled packages for the next ones.
-    async fn finish_saving(&mut self) {
+    async fn finish_saving(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) {
         let end = Instant::now() + Duration::from_secs(5);
         while self.saving {
-            match tokio::time::timeout_at(end.into(), self.replies.recv()).await {
-                Ok(Some((_, Reply::Saved | Reply::Exited | Reply::Broken { .. })))
-                | Err(_)
-                | Ok(None) => return,
-                Ok(Some(_)) => {}
+            tokio::select! {
+                biased;
+                command = commands.recv() => if command.is_none() { return },
+                reply = tokio::time::timeout_at(end.into(), self.replies.recv()) => match reply {
+                    Ok(Some((HOST, reply))) => drop(self.host_said(reply)),
+                    Ok(Some((_, Reply::Saved | Reply::Exited | Reply::Broken { .. })))
+                    | Err(_)
+                    | Ok(None) => return,
+                    Ok(Some(_)) => {}
+                },
             }
         }
+    }
+
+    /// No test can run. The next run tries the setup again.
+    fn setup_failed(&mut self, name: String, message: String) {
+        self.host = None;
+        self.workers.clear();
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
+        run.failed = true;
+        run.queue.clear();
+        run.errors.push(UnhandledError {
+            path: None,
+            error: TestError {
+                name,
+                message,
+                diff: None,
+                stack: vec![],
+            },
+        });
+        self.finish(run);
+    }
+
+    /// Ends the workers, then runs the teardown of `globalSetup` and shows what it says.
+    /// Returns `false` when milon is gone, which also ends the wait.
+    pub async fn stop_setup(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) -> bool {
+        self.workers.clear();
+        self.setup = None;
+        let Some(mut host) = self.host.take() else {
+            return true;
+        };
+        host.stdin = None;
+        let end = Instant::now() + TEARDOWN_GRACE;
+        loop {
+            tokio::select! {
+                biased;
+                command = commands.recv() => match command {
+                    Some(command) => self.later.push_back(command),
+                    None => return false,
+                },
+                reply = self.replies.recv() => match reply {
+                    Some((HOST, Reply::Output { stream, text })) => {
+                        self.emit(Event::Log { stream, text, file: None });
+                    }
+                    Some((HOST, Reply::HostExited { clean })) => {
+                        if !clean {
+                            let _ = self.outputs.send(Output::ShutdownFailed);
+                        }
+                        return true;
+                    }
+                    _ => {}
+                },
+                () = tokio::time::sleep_until(end.into()) => {
+                    let _ = self.outputs.send(Output::ShutdownFailed);
+                    return true;
+                }
+            }
+        }
+    }
+
+    fn host_said(&mut self, reply: Reply) -> Result<(), String> {
+        // Late words from a process that was stopped.
+        if self.host.is_none() {
+            return Ok(());
+        }
+        match reply {
+            Reply::Output { stream, text } => self.emit(Event::Log {
+                stream,
+                text,
+                file: None,
+            }),
+            Reply::Setup { env, provided } => {
+                self.setup = Some(Setup { env, provided });
+                self.init_workers();
+            }
+            Reply::SetupWatches => return Err("a globalSetup that uses onTestsRerun".into()),
+            Reply::SetupFailed { name, message } => self.setup_failed(name, message),
+            Reply::HostExited { .. } if self.setup.is_none() => {
+                self.emit(Event::Fatal {
+                    message: "the globalSetup process ended before it finished".into(),
+                });
+                self.host = None;
+                self.workers.clear();
+                self.run = None;
+            }
+            // Its teardown can no longer run.
+            Reply::HostExited { clean } => {
+                self.host = None;
+                if !clean {
+                    let _ = self.outputs.send(Output::ShutdownFailed);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn cancel(&mut self) {
@@ -606,6 +769,9 @@ impl Session {
     }
 
     fn receive(&mut self, id: usize, reply: Reply) -> Result<(), String> {
+        if id == HOST {
+            return self.host_said(reply);
+        }
         // Late words from a worker that was dropped.
         let Some(index) = self.workers.iter().position(|it| it.id == id) else {
             return Ok(());
@@ -646,6 +812,10 @@ impl Session {
                     "The Node.js process ended while this file was running.",
                 );
             }
+            Reply::Setup { .. }
+            | Reply::SetupFailed { .. }
+            | Reply::SetupWatches
+            | Reply::HostExited { .. } => {}
         }
         Ok(())
     }
@@ -765,12 +935,17 @@ impl Session {
         Ok(())
     }
 
-    async fn changed(&mut self, paths: BTreeSet<PathBuf>) -> Result<(), String> {
+    async fn changed(
+        &mut self,
+        paths: BTreeSet<PathBuf>,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+    ) -> Result<(), String> {
         if self.known.is_empty() && self.run.is_none() {
             return Ok(());
         }
         if paths.iter().any(|path| {
             self.config.files.contains(path)
+                || self.config.global_setup.contains(path)
                 || path
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().starts_with(".env"))
@@ -779,7 +954,9 @@ impl Session {
             self.config = probe::read(&self.root, &self.cache).await?;
             self.graphs.clear();
             self.abandon();
-            self.workers.clear();
+            if !self.stop_setup(commands).await {
+                return Ok(());
+            }
             let plan = self.plan(&[])?;
             return self.start(plan, self.selection.filters.is_empty(), false);
         }

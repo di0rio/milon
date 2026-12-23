@@ -569,6 +569,11 @@ async function init(message) {
   vitestRoot = message.vitest
   const config = deserialize(Buffer.from(message.config, 'base64'))
   config.isolate = true
+  // Before anything loads and reads them.
+  for (const [name, value] of Object.entries(message.env)) {
+    if (value === null) delete process.env[name]
+    else process.env[name] = value
+  }
   const url = path => pathToFileURL(`${vitestRoot}/dist/${path}`).href
   const environment = message.environment
   const warm = ['jsdom', 'happy-dom'].includes(environment)
@@ -617,7 +622,7 @@ async function run(message) {
     job.environmentTime = performance.now() - startedAt
     const { error } = await request({
       type: 'run',
-      context: { files: [{ filepath: job.path }], providedContext: {}, environment: context.environment, workerId: setup.worker, invalidates: [] },
+      context: { files: [{ filepath: job.path }], providedContext: deserialize(Buffer.from(setup.provided, 'base64')), environment: context.environment, workerId: setup.worker, invalidates: [] },
     })
     failure = error
   } catch (error) {

@@ -54,6 +54,8 @@ enum Inner {
         sent: Vec<Command>,
         ready: bool,
         done: bool,
+        /// The teardown of `globalSetup` failed.
+        failed: bool,
     },
 }
 
@@ -68,6 +70,7 @@ impl Engine {
                 sent: Vec::new(),
                 ready: false,
                 done: false,
+                failed: false,
             },
         };
         Ok(Self {
@@ -88,16 +91,20 @@ impl Engine {
                 handle,
                 ready,
                 done,
+                failed,
                 ..
-            } => match handle.outputs.recv().await {
-                Some(milon_native::Output::Event(event)) => {
-                    *ready |= matches!(event, Event::Ready { .. });
-                    return Some(event);
-                }
-                Some(milon_native::Output::Unsupported(reason)) => (reason, *ready),
-                None => {
-                    *done = true;
-                    return None;
+            } => loop {
+                match handle.outputs.recv().await {
+                    Some(milon_native::Output::Event(event)) => {
+                        *ready |= matches!(event, Event::Ready { .. });
+                        return Some(event);
+                    }
+                    Some(milon_native::Output::Unsupported(reason)) => break (reason, *ready),
+                    Some(milon_native::Output::ShutdownFailed) => *failed = true,
+                    None => {
+                        *done = true;
+                        return None;
+                    }
                 }
             },
         };
@@ -146,7 +153,7 @@ impl Engine {
     pub fn exited_cleanly(&self) -> bool {
         match &self.inner {
             Inner::Process(process) => process.clean_exit == Some(true),
-            Inner::Native { .. } => true,
+            Inner::Native { failed, .. } => !failed,
         }
     }
 

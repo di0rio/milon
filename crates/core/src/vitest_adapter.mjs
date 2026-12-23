@@ -227,7 +227,8 @@ async function run(command) {
   if (specifications.length === 0) {
     // Vitest reports nothing for an empty run, and milon would wait forever.
     emit({ type: 'run_started', files: [], complete: true })
-    emit({ type: 'run_finished', outcome: 'passed', duration_ms: 0, errors: [] })
+    const outcome = vitest.config.passWithNoTests ? 'passed' : 'failed'
+    emit({ type: 'run_finished', outcome, duration_ms: 0, errors: [] })
     return
   }
   complete = files.length === 0
