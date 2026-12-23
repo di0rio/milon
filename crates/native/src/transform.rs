@@ -433,6 +433,12 @@ pub fn map_of_own_code(code: &str, map: &str) -> String {
         .copied()
         .collect();
     parts.token_chunks = None;
+    // Relative to the module, because `new URL('D:/x.ts', base)` takes `D:` for a protocol.
+    for source in parts.sources.iter_mut().flatten() {
+        if let Some(name) = Path::new(&**source).file_name() {
+            *source = name.to_string_lossy().into_owned().into();
+        }
+    }
     SourceMap::from_parts(parts).to_json_string()
 }
 
