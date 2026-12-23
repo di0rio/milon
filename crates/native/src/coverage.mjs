@@ -1,6 +1,6 @@
 // Makes the coverage report with the project's own provider, in a process of its own that
 // starts together with the tests. `reports.mjs` goes in front of it.
-import { readFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'
@@ -24,15 +24,22 @@ const next = async () => {
 }
 
 try {
-  const { vitest: folder, options } = await next()
+  const { vitest: folder, options, merge } = await next()
+  // Before the folder of the report is cleaned, because they can be in it.
+  const saved = merge?.map(readSaved)
   const { createVitest } = await import(pathToFileURL(`${folder}/dist/node.js`).href)
   const vitest = await createVitest('test', { root: process.cwd(), watch: false, ...options, coverage: { enabled: true } }, { plugins: [replaceReporters({})] })
   await vitest.initCoverageProvider()
   const provider = vitest.coverageProvider
   await provider.clean(vitest.config.coverage.clean)
   await provider.onTestRunStart?.([])
+  if (saved) {
+    await provider.mergeReports(saved)
+    send({ type: 'covered', passed: !process.exitCode })
+    await new Promise(() => {})
+  }
 
-  const { measured, sources, all_files: allTestsRun, failed } = await next()
+  const { measured, sources, all_files: allTestsRun, failed, file } = await next()
   if (failed) await provider.onTestFailure?.()
   if (!failed || vitest.config.coverage.reportOnFailure) {
     useCompiled(vitest, JSON.parse(readFileSync(sources, 'utf8')))
@@ -40,12 +47,21 @@ try {
     for (const { inline, ...result } of measured) {
       provider.onAfterSuiteRun(inline ? { ...result, coverage: JSON.parse(readFileSync(result.coverage, 'utf8')) } : result)
     }
-    await provider.reportCoverage(await provider.generateCoverage({ allTestsRun }), { allTestsRun })
+    const coverage = await provider.generateCoverage({ allTestsRun })
+    if (file) saveCoverage(file, coverage)
+    else await provider.reportCoverage(coverage, { allTestsRun })
   }
   // A missed threshold only sets the exit code.
   send({ type: 'covered', passed: !process.exitCode })
 } catch (error) {
   send({ type: 'broken', message: stripVTControlCharacters(String(error?.message ?? error)) })
+}
+
+/** Each part can run on another machine, with the project in another folder. */
+function readSaved(file) {
+  const { root, coverage } = JSON.parse(readFileSync(file, 'utf8'))
+  const here = path => (path.startsWith(root) ? process.cwd() + path.slice(root.length) : path)
+  return Object.fromEntries(Object.values(coverage).map(it => [here(it.path), { ...it, path: here(it.path) }]))
 }
 
 /**

@@ -1,5 +1,6 @@
 mod git;
 mod junit;
+mod merge;
 mod report;
 
 use std::{
@@ -44,6 +45,8 @@ enum Mode {
     Run(Options),
     /// Run once, only the tests that load one of these files
     Related(Options),
+    /// Put the parts of --shard together: results, coverage and its thresholds
+    Merge(merge::Merge),
 }
 
 #[derive(clap::Args)]
@@ -71,6 +74,10 @@ struct Options {
     /// Run once, only one part of the files, to split them between machines
     #[arg(long, value_name = "INDEX/COUNT")]
     shard: Option<Shard>,
+
+    /// Run once, and keep the result in this folder for `milon merge`
+    #[arg(long, value_name = "DIR")]
+    save: Option<PathBuf>,
 
     /// Run once and write a JUnit report. Without it, `test.outputFile` decides
     #[arg(long, value_name = "FILE")]
@@ -143,6 +150,7 @@ impl Options {
             || self.shard.is_some()
             || self.changed.is_some()
             || self.inspect_brk.is_some()
+            || self.save.is_some()
     }
 
     /// What Vitest calls these options.
@@ -218,6 +226,7 @@ fn main() -> ExitCode {
         match args.command {
             Some(Mode::Run(options)) => run(options, false).await,
             Some(Mode::Related(options)) => run(options, true).await,
+            Some(Mode::Merge(options)) => merge::merge(options).await,
             None if args.options.runs_once() || !is_interactive() => run(args.options, false).await,
             None => open(args.options).await,
         }
@@ -250,7 +259,15 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         EngineName::Native => Kind::Native,
         EngineName::Vitest => Kind::Vitest,
     };
+    let coverage_file = match &options.save {
+        Some(folder) => Some(
+            merge::prepare(folder, options.shard)
+                .map_err(|error| format!("cannot write to {}: {error}", folder.display()))?,
+        ),
+        None => None,
+    };
     let settings = Settings {
+        coverage_file,
         watch,
         coverage: options.coverage,
         bail: options.bail,
@@ -297,6 +314,7 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
 
     let mut junit = args.junit.clone();
     let mut state = RunState::default();
+    let mut events = Vec::new();
     let mut cancelling = false;
     let mut terminated = pin!(terminated());
     let outcome = loop {
@@ -318,6 +336,9 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
         };
 
         state.apply(&event);
+        if args.save.is_some() {
+            events.push(event.clone());
+        }
         if args.json {
             report::json(&event);
         } else {
@@ -364,6 +385,11 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     let written = junit.map_or(Ok(()), |path| {
         junit::write(&path, &state)
             .map_err(|error| format!("could not write {}: {error}", path.display()))
+    });
+    let written = written.and_then(|()| match &args.save {
+        Some(folder) => merge::save(folder, args.shard, &events)
+            .map_err(|error| format!("cannot write to {}: {error}", folder.display())),
+        None => Ok(()),
     });
 
     engine.request_shutdown().await;

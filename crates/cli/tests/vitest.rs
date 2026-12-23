@@ -1575,3 +1575,111 @@ fn a_filter_can_be_a_whole_path() {
         }
     }
 }
+
+fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_milon"))
+        .arg("merge")
+        .arg(folder)
+        .args(["--root", &format!("{FIXTURES}{fixture}")])
+        .arg("--junit")
+        .arg(folder.join("junit.xml"))
+        .env("REPORT", report)
+        .output()
+        .unwrap()
+}
+
+/// The parts together say the same as one run of everything.
+#[test]
+fn parts_make_the_coverage_of_a_whole_run() {
+    for engine in ENGINES {
+        let id = std::process::id();
+        let folder = std::env::temp_dir().join(format!("milon-parts{engine}-{id}"));
+        let _ = std::fs::remove_dir_all(&folder);
+        let report = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        let run = |args: &[&str], report: &str| {
+            let output = command("coverage-cases")
+                .args([engine, "--coverage"])
+                .args(args)
+                .env("REPORT", report)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{engine} {}",
+                stderr(&output)
+            );
+        };
+        run(&[], &report("whole"));
+        let parts = folder.join("parts");
+        let save = format!("--save={}", parts.display());
+        run(&["--shard=1/2", &save], &report("part"));
+        let output = merge("coverage-cases", &parts, &report("merged"));
+        assert_eq!(output.status.code(), Some(2), "{engine}");
+        assert!(stderr(&output).contains("part 2/2 is missing"), "{engine}");
+
+        run(&["--shard=2/2", &save], &report("part"));
+        let output = merge("coverage-cases", &parts, &report("merged"));
+        let text = stdout(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {text} {}",
+            stderr(&output)
+        );
+        assert!(text.contains("Files  4 passed"), "{engine} {text}");
+        let junit = std::fs::read_to_string(parts.join("junit.xml")).unwrap();
+        assert!(junit.contains(r#"tests="4""#), "{engine} {junit}");
+        let [whole, merged] = ["whole", "merged"].map(|name| {
+            let text = std::fs::read(folder.join(name).join("coverage-final.json")).unwrap();
+            counts(&serde_json::from_slice(&text).unwrap())
+        });
+        assert_eq!(whole, merged, "{engine}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[test]
+fn a_merge_knows_what_failed() {
+    let test = "import { expect, it } from 'vitest'\nimport { f } from './f'\n";
+    let it = project(
+        "merge",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { coverage: { include: ['f.ts'], reporter: [], thresholds: { functions: 100 } } } }",
+            ),
+            (
+                "f.ts",
+                "export const f = () => 1\nexport const g = () => 2\n",
+            ),
+            (
+                "a.test.ts",
+                &format!("{test}it('x', () => expect(f()).toBe(1))\n"),
+            ),
+            (
+                "b.test.ts",
+                &format!("{test}it('y', () => expect(f()).toBe(1))\n"),
+            ),
+        ],
+    );
+    let folder = std::path::PathBuf::from(it.path("parts"));
+    let save = format!("--save={}", folder.display());
+    let part = |shard: &str, args: &[&str]| milon(&it.0, &[&[shard, &save], args].concat());
+    for shard in ["--shard=1/2", "--shard=2/2"] {
+        // Only the merge knows if the threshold is missed.
+        assert_eq!(part(shard, &["--coverage"]).status.code(), Some(0));
+    }
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stderr(&output).contains("threshold"), "{}", stderr(&output));
+
+    it.write("a.test.ts", "throw new Error('broken')\n");
+    let codes = ["--shard=1/2", "--shard=2/2"].map(|shard| part(shard, &[]).status.code());
+    assert!(codes.contains(&Some(1)) && codes.contains(&Some(0)));
+    let output = merge(&it.0, &folder, "");
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Files  1 failed, 1 passed"), "{text}");
+    assert!(text.contains("Error: broken"), "{text}");
+}

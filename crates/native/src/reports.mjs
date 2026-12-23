@@ -29,3 +29,6 @@ function readReports({ reporters, outputFile }) {
   return found
 }
 
+
+/** For `milon merge`, instead of a report that knows only one part. */
+const saveCoverage = (file, coverage) => writeFileSync(file, JSON.stringify({ root: process.cwd(), coverage }))

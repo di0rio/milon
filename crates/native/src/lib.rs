@@ -28,7 +28,7 @@ use std::{
     time::Duration,
 };
 
-use milon_protocol::{Command, Settings};
+use milon_protocol::{Command, Event, Settings};
 use tokio::sync::mpsc;
 
 pub use config::Left;
@@ -64,6 +64,52 @@ pub fn real_path(path: &Path) -> io::Result<PathBuf> {
             None => path,
         },
     )
+}
+
+/// Makes one coverage report of what the parts of a run kept. Returns whether it reaches the
+/// thresholds.
+pub async fn merge_coverage(
+    root: &Path,
+    options: &serde_json::Map<String, serde_json::Value>,
+    files: &[PathBuf],
+    mut say: impl FnMut(Event),
+) -> Result<bool, String> {
+    let root = real_path(root).map_err(|error| error.to_string())?;
+    let vitest = resolve::PackageResolver::default()
+        .resolve(
+            &root.join("x.js"),
+            transform::Request::Import,
+            "vitest/node",
+        )
+        .ok_or_else(|| format!("Vitest is not installed in {}", root.display()))?;
+    let vitest = Path::new(&vitest).ancestors().nth(2).unwrap_or(&root);
+    let (sender, mut replies) = mpsc::unbounded_channel();
+    let started =
+        worker::script(&probe::cache_folder(&root), worker::COVERAGE).and_then(|script| {
+            let kind = (0, "helper".to_owned());
+            worker::Worker::start(1, kind, &root, &[], false, &script, &sender)
+        });
+    let reporter = started.map_err(|error| format!("could not start Node.js: {error}"))?;
+    reporter.send(&worker::Order::Prepare {
+        vitest: glob::slashes(vitest),
+        options,
+        merge: Some(files),
+    });
+    loop {
+        match replies.recv().await.map(|(_, reply)| reply) {
+            Some(worker::Reply::Output { stream, text }) => say(Event::Log {
+                stream,
+                text,
+                file: None,
+            }),
+            Some(worker::Reply::Covered { passed }) => return Ok(passed),
+            Some(worker::Reply::Broken { message }) => return Err(message),
+            Some(worker::Reply::Exited) | None => {
+                return Err("the coverage report ended too early".into());
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 /// Starts the engine on its own thread, because compiling must not stop the interface.

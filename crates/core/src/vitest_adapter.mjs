@@ -1,7 +1,7 @@
 // Runs inside Node, started by engine.rs with the project root as the working directory.
 // Translates the Vitest Node API into the milon protocol (crates/protocol).
 import { createHash } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
@@ -20,7 +20,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, coverage, bail, shard, options } = JSON.parse(process.argv[1])
+const { watch, coverage, bail, shard, options, coverage_file: coverageFile } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -280,6 +280,7 @@ async function prepareCoverage() {
   // Vitest does this only in its own `start`, which milon does not call.
   await vitest.initCoverageProvider()
   await vitest.coverageProvider?.clean(vitest.config.coverage.clean)
+  if (coverageFile && vitest.coverageProvider) vitest.coverageProvider.reportCoverage = async coverage => saveCoverage(coverageFile, coverage)
 }
 
 const cancel = () => {
