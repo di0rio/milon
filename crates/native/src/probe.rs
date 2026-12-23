@@ -62,7 +62,10 @@ pub fn cache_folder(root: &Path) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     let mut hasher = FxBuildHasher.build_hasher();
     hasher.write(root.as_os_str().as_encoded_bytes());
-    base.join("milon").join(format!("{:016x}", hasher.finish()))
+    // The workers run a lot of code from here. Below a folder with this name, Vitest does not
+    // measure its coverage and `worker.mjs` leaves it out of stack traces.
+    base.join("milon/node_modules")
+        .join(format!("{:016x}", hasher.finish()))
 }
 
 /// What a config file looks at besides other files that it imports.

@@ -532,7 +532,7 @@ fn vitest_4_0_runs_in_its_own_engine() {
 fn each_node_version_keeps_its_own_compiled_packages() {
     let cache = std::env::temp_dir().join(format!("milon-compiled-{}", std::process::id()));
     let compiled = || {
-        let project = std::fs::read_dir(cache.join("milon"))
+        let project = std::fs::read_dir(cache.join("milon/node_modules"))
             .unwrap()
             .next()
             .unwrap();

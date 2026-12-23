@@ -400,8 +400,8 @@ function toStack(error) {
     const found = /^\s*at (?:async )?(?:.*\()?((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^()]*?):(\d+):(\d+)\)?$/.exec(line)
     if (!found) continue
     const path = found[1].startsWith('file:') ? fileURLToPath(found[1]) : found[1]
-    // Neither packages nor the engine can be fixed by the reader.
-    if (/[\\/]node_modules[\\/]/.test(path) || path === setup.packages || path === import.meta.filename) continue
+    // Neither packages nor the engine, which is in such a folder too, can be fixed by the reader.
+    if (/[\\/]node_modules[\\/]/.test(path)) continue
     frames.push({ path: toPath(path.split('?')[0]), line: Number(found[2]), column: Number(found[3]) })
   }
   return frames
