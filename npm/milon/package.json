@@ -14,7 +14,8 @@
   "license": "MIT",
   "type": "commonjs",
   "bin": {
-    "milon": "bin/milon.js"
+    "milon": "bin/milon.js",
+    "milon-cli": "bin/milon.js"
   },
   "files": [
     "bin",
