@@ -38,16 +38,19 @@ try {
       vitest.projects.map(project => [project.name, serialize(project.getProvidedContext()).toString('base64')]),
     )
     send({ type: 'setup', env, provided })
-    await asked
-    // Node ends with 13 when a teardown never settles and nothing else runs. For Vitest it is fine.
-    process.once('exit', code => {
-      if (code === 13) process.exitCode = 0
-    })
-    await vitest.close()
-    // Vitest reports a failed teardown only through the exit code.
-    exit(process.exitCode ?? 0)
+    // Without `await`: when a teardown never settles and nothing else runs, Node ends with 13
+    // for the module that waits. For Vitest it is fine.
+    asked
+      .then(() => vitest.close())
+      // Vitest reports a failed teardown only through the exit code.
+      .then(() => exit(process.exitCode ?? 0))
+      .catch(fail)
   }
 } catch (error) {
+  await fail(error)
+}
+
+async function fail(error) {
   await vitest?.close().catch(() => {})
   const clean = value => stripVTControlCharacters(String(value))
   send({ type: 'setup_failed', name: clean(error?.name ?? 'Error'), message: clean(error?.message ?? error) })
