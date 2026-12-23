@@ -174,7 +174,7 @@ try {
     const listed = vitest.vite.config.test?.projects ?? []
     // A new folder can match a pattern, and only Vitest knows which ones do.
     const cacheable = !listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
-    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, vitest: vitestRoot, node: process.version, files: [...files], global_setup, pass_with_no_tests, projects, unsupported: unsupported ?? null })
+    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, output_file: !!vitest.config.outputFile, vitest: vitestRoot, node: process.version, files: [...files], global_setup, pass_with_no_tests, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
   write({ unsupported: `a config that Vitest could not load here (${error.message})` })

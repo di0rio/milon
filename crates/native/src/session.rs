@@ -208,6 +208,11 @@ impl Session {
                 message: "Coverage is measured only by `milon run`.".into(),
             });
         }
+        if self.config.output_file && self.watcher.is_none() {
+            self.emit(Event::Warning {
+                message: "milon does not write the report in `test.outputFile`.".into(),
+            });
+        }
         loop {
             let stop_at = self.run.as_ref().and_then(|run| run.stop_at);
             tokio::select! {

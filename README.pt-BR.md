@@ -27,7 +27,7 @@ O motor é escrito em Rust e roda seus testes com o `vi`, o `expect` e os snapsh
 
 Projeto pessoal e open source (MIT, veja [LICENSE](LICENSE)). O milon não tem ligação com o time do Vitest.
 
-> **Ainda no começo.** Coverage ainda não funciona: o milon desliga e avisa. [Alguns projetos](#o-que-ainda-roda-no-vitest) ainda rodam no motor do próprio Vitest.
+> **Ainda no começo.** [Alguns projetos](#o-que-ainda-roda-no-vitest) ainda rodam no motor do próprio Vitest.
 
 ## Começo rápido
 
@@ -100,6 +100,8 @@ Funciona no Linux (x64, ARM), no macOS (Apple silicon, Intel) e no Windows (x64)
 milon                 # abre, e roda os testes afetados quando você salva
 milon button          # só arquivos com "button" no caminho
 milon -t 'adds two'   # só testes com esse nome
+milon -u              # grava snapshots novos e alterados e sai
+milon --coverage      # roda uma vez e mede coverage
 ```
 
 Se o milon está só no projeto, coloque `npx`, `pnpm` ou `bunx` na frente: `npx milon button`, `pnpm milon button`, `bunx milon button`.
@@ -123,7 +125,7 @@ No CI e em pipe, o milon roda uma vez e imprime texto puro. O `milon run` faz o 
 | Código de saída | Significado |
 |---|---|
 | `0` | passou |
-| `1` | teste falhou |
+| `1` | teste falhou, ou coverage abaixo do limite |
 | `2` | não conseguiu rodar |
 | `130` | interrompido |
 
@@ -154,6 +156,8 @@ Medianas de 2 a 5 rodadas alternadas com o cache quente, num computador com 16 t
 ### O que ainda roda no Vitest
 
 O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa coverage, modo browser, testes de tipo, benchmarks, um ambiente próprio, plugins que compilam código (como Vue ou Svelte, ou plugins de Babel e SWC colocados no do React), configurações do compilador do Vite que ele não lê (`define`, `jsxInject`, `target` antigo e afins), `server.deps.external` ou Vitest 3. O `--engine vitest` força isso.
+
+Os reporters do Vitest não rodam no milon. Se a sua config tem `outputFile` (um relatório JUnit, por exemplo), o milon avisa que não grava esse arquivo.
 
 ### O código
 

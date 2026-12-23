@@ -270,6 +270,9 @@ try {
   )
   await prepareCoverage()
   emit({ type: 'ready', protocol: PROTOCOL_VERSION, engine: 'vitest', engine_version: version })
+  if (vitest.config.outputFile && !watch) {
+    emit({ type: 'warning', message: 'milon does not write the report in `test.outputFile`.' })
+  }
 
   // A change in the config file replaces the Vite server and forgets the tests.
   vitest.onAfterSetServer(async () => {

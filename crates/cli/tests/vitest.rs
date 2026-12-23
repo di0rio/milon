@@ -216,6 +216,8 @@ fn an_empty_run_passes_when_the_config_allows_it() {
             "{engine} {}",
             stderr(&output)
         );
+        // The same project asks for a report, which must not go missing in silence.
+        assert!(stderr(&output).contains("test.outputFile"), "{engine}");
     }
 }
 

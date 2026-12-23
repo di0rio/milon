@@ -11,6 +11,8 @@ pub struct Config {
     /// The answer depends only on what the fingerprint covers.
     pub cacheable: bool,
     pub coverage: bool,
+    /// It asks for a report file, such as JUnit.
+    pub output_file: bool,
     /// The folder of the installed `vitest` package.
     pub vitest: PathBuf,
     pub node: String,
