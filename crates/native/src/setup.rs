@@ -14,9 +14,6 @@ use crate::worker::{self, Reply};
 /// Workers count from 1.
 pub const HOST: usize = 0;
 
-/// Longer than the 10 s that Vitest gives a teardown by default.
-pub const TEARDOWN_GRACE: Duration = Duration::from_secs(15);
-
 /// How long to wait for output of a dead process. A process that it left behind can hold
 /// the pipes open forever.
 const DRAIN_GRACE: Duration = Duration::from_secs(1);

@@ -39,6 +39,10 @@ try {
     )
     send({ type: 'setup', env, provided })
     await asked
+    // Node ends with 13 when a teardown never settles and nothing else runs. For Vitest it is fine.
+    process.once('exit', code => {
+      if (code === 13) process.exitCode = 0
+    })
     await vitest.close()
     // Vitest reports a failed teardown only through the exit code.
     exit(process.exitCode ?? 0)

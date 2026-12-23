@@ -21,7 +21,7 @@ use crate::{
     graph::{Graph, Module},
     pack, probe,
     resolve::Target,
-    setup::{HOST, Host, Setup, TEARDOWN_GRACE},
+    setup::{HOST, Host, Setup},
     watch::Watcher,
     worker::{self, Job, Order, Reply, Worker},
 };
@@ -674,7 +674,8 @@ impl Session {
     }
 
     /// Ends the workers, then runs the teardown of `globalSetup` and shows what it says.
-    /// Returns `false` when milon is gone, which also ends the wait.
+    /// It can take as long as it needs, as with Vitest. Returns `false` when milon is gone,
+    /// which also ends the wait.
     pub async fn stop_setup(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) -> bool {
         self.workers.clear();
         self.setup = None;
@@ -682,7 +683,6 @@ impl Session {
             return true;
         };
         host.stdin = None;
-        let end = Instant::now() + TEARDOWN_GRACE;
         loop {
             tokio::select! {
                 biased;
@@ -702,10 +702,6 @@ impl Session {
                     }
                     _ => {}
                 },
-                () = tokio::time::sleep_until(end.into()) => {
-                    let _ = self.outputs.send(Output::ShutdownFailed);
-                    return true;
-                }
             }
         }
     }

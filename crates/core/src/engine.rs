@@ -12,7 +12,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin},
     sync::mpsc,
-    time::{Instant, sleep_until, timeout_at},
+    time::{Instant, timeout_at},
 };
 
 /// Embedded so milon stays a single binary with nothing to install in the project.
@@ -21,9 +21,6 @@ const VITEST_ADAPTER: &str = include_str!("vitest_adapter.mjs");
 /// Results must never be dropped. When the reader falls behind, this bound makes the
 /// engine wait instead of letting memory grow.
 const EVENT_BUFFER: usize = 1024;
-
-/// Longer than the 10 s that Vitest gives a teardown by default.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(15);
 
 /// How long to wait for output that is still in the pipes of a dead engine. A process
 /// that left the group can hold them open forever.
@@ -174,7 +171,7 @@ impl Engine {
     }
 
     /// Asks the engine to exit. Keep reading events until `None`: a teardown can still
-    /// print, and an engine that does not stop in time is killed there.
+    /// print, and takes as long as it needs. Dropping the engine kills it.
     pub async fn request_shutdown(&mut self) {
         match &mut self.inner {
             Inner::Process(process) => process.request_shutdown().await,
@@ -189,8 +186,6 @@ struct Process {
     child: Child,
     stdin: ChildStdin,
     events: mpsc::Receiver<Event>,
-    /// Set once shutdown was requested.
-    deadline: Option<Instant>,
     /// Whether the engine exited with code 0. `None` while it runs.
     clean_exit: Option<bool>,
     /// When to stop waiting for a dead engine. Absolute, because callers drop and restart
@@ -244,7 +239,6 @@ impl Process {
             child,
             stdin,
             events,
-            deadline: None,
             clean_exit: None,
             drain_until: None,
             hide_ready: false,
@@ -263,7 +257,6 @@ impl Process {
     /// `None` means the engine is gone.
     async fn read_event(&mut self) -> Option<Event> {
         if self.clean_exit.is_none() {
-            let deadline = self.deadline;
             let status = tokio::select! {
                 biased;
                 event = self.events.recv() => match event {
@@ -277,7 +270,6 @@ impl Process {
                     }
                 },
                 status = self.child.wait() => Some(status),
-                () = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => None,
             };
             self.clean_exit = Some(matches!(status, Some(Ok(status)) if status.success()));
             self.drain_until = Some(Instant::now() + DRAIN_GRACE);
@@ -295,7 +287,6 @@ impl Process {
     }
 
     async fn request_shutdown(&mut self) {
-        self.deadline = Some(Instant::now() + SHUTDOWN_GRACE);
         // The engine may already be gone, and gone is what we want.
         let _ = self.send(&Command::Shutdown).await;
     }

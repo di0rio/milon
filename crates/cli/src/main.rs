@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     pin::pin,
     process::ExitCode,
+    time::Duration,
 };
 
 use clap::Parser;
@@ -87,6 +88,9 @@ enum EngineName {
 const EXIT_TESTS_FAILED: u8 = 1;
 const EXIT_COULD_NOT_RUN: u8 = 2;
 const EXIT_INTERRUPTED: u8 = 130;
+
+/// When to say why milon did not end yet.
+const SLOW_TEARDOWN: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
     let args = Args::parse();
@@ -199,11 +203,18 @@ async fn run(args: Options) -> Result<u8, String> {
     };
 
     engine.request_shutdown().await;
+    let mut slow = pin!(tokio::time::sleep(SLOW_TEARDOWN));
+    let mut warned = false;
     loop {
         let event = tokio::select! {
             event = engine.next_event() => event,
             () = &mut terminated => return Ok(EXIT_INTERRUPTED),
             _ = tokio::signal::ctrl_c() => return Ok(EXIT_INTERRUPTED),
+            () = &mut slow, if !warned => {
+                warned = true;
+                report::note("The tests ended. Waiting for the teardown of globalSetup.");
+                continue;
+            }
         };
         let Some(event) = event else { break };
         if args.json {

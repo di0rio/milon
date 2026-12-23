@@ -207,6 +207,15 @@ fn failing_setup_stops_the_run() {
 }
 
 #[test]
+fn a_teardown_that_never_ends_does_not_fail_the_run() {
+    for engine in ENGINES {
+        let output = milon("endless-teardown", &[engine]);
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+    }
+}
+
+#[test]
 fn an_empty_run_passes_when_the_config_allows_it() {
     for engine in ENGINES {
         let output = milon("no-tests", &[engine]);
