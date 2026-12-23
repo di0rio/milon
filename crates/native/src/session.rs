@@ -100,7 +100,8 @@ pub struct Session {
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
     watcher: Option<Watcher>,
-    saving: bool,
+    /// The worker that is saving the compiled packages.
+    saving: Option<usize>,
     /// Runs `globalSetup`, and its teardown at the end.
     host: Option<Host>,
     setup: Option<Setup>,
@@ -181,7 +182,7 @@ impl Session {
             dynamic: BTreeMap::new(),
             unused: FxHashSet::default(),
             durations,
-            saving: false,
+            saving: None,
             host: None,
             setup: None,
             later: VecDeque::new(),
@@ -610,31 +611,34 @@ impl Session {
         }
         let compiled = self.packages.with_extension("js.v8");
         if !compiled.is_file()
-            && !self.saving
+            && !self.workers.iter().any(|it| self.saving == Some(it.id))
             && let Some(worker) = self.workers.iter().find(|it| it.ready)
         {
             worker.send(&Order::SavePackages);
-            self.saving = true;
+            self.saving = Some(worker.id);
         }
         let mut idle = 0;
-        self.workers.retain(|_| {
+        self.workers.retain(|worker| {
             idle += 1;
-            idle <= IDLE_WORKERS
+            idle <= IDLE_WORKERS || self.saving == Some(worker.id)
         });
     }
 
     /// The first run leaves the compiled packages for the next ones.
     async fn finish_saving(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) {
         let end = Instant::now() + Duration::from_secs(5);
-        while self.saving {
+        while let Some(saving) = self.saving
+            && self.workers.iter().any(|it| it.id == saving)
+        {
             tokio::select! {
                 biased;
                 command = commands.recv() => if command.is_none() { return },
                 reply = tokio::time::timeout_at(end.into(), self.replies.recv()) => match reply {
                     Ok(Some((HOST, reply))) => drop(self.host_said(reply)),
-                    Ok(Some((_, Reply::Saved | Reply::Exited | Reply::Broken { .. })))
-                    | Err(_)
-                    | Ok(None) => return,
+                    // Others can end at the same time.
+                    Ok(Some((id, Reply::Saved | Reply::Exited | Reply::Broken { .. })))
+                        if id == saving => return,
+                    Err(_) | Ok(None) => return,
                     Ok(Some(_)) => {}
                 },
             }
@@ -802,7 +806,7 @@ impl Session {
                 }
                 return self.assign();
             }
-            Reply::Saved => self.saving = false,
+            Reply::Saved => self.saving = None,
             Reply::Output { stream, text } => {
                 let file = worker.job.as_ref().map(|job| job.file.clone());
                 self.emit(Event::Log { stream, text, file });
