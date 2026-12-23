@@ -246,6 +246,8 @@ function savePackages(path) {
 globalThis.babelHelpers = {
   decorate(decorators, target, key, descriptor) {
     const isMember = arguments.length >= 3
+    // `decorateMetadata` gives nothing without the `reflect-metadata` package.
+    decorators = decorators.filter(Boolean)
     let result = isMember ? (descriptor === null ? (descriptor = Object.getOwnPropertyDescriptor(target, key)) : descriptor) : target
     if (typeof Reflect.decorate === 'function') result = Reflect.decorate(decorators, target, key, descriptor)
     else for (const decorator of [...decorators].reverse()) result = (isMember ? decorator(target, key, result) : decorator(result)) || result
