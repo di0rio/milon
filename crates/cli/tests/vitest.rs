@@ -75,6 +75,52 @@ fn no_matching_file_is_an_error() {
     }
 }
 
+/// Both files have a test that fails, then one that passes.
+#[test]
+fn bail_stops_after_enough_failures() {
+    for engine in ENGINES {
+        for (args, files, tests) in [
+            // From the config.
+            (
+                &[engine][..],
+                "Files  1 failed, 1 not run",
+                "Tests  1 failed, 1 skipped",
+            ),
+            (
+                &[engine, "--bail=2"],
+                "Files  2 failed\n",
+                "Tests  2 failed, 1 passed, 1 skipped",
+            ),
+            (
+                &[engine, "--bail=0"],
+                "Files  2 failed\n",
+                "Tests  2 failed, 2 passed\n",
+            ),
+        ] {
+            let output = milon("bail", args);
+            let text = stdout(&output);
+            assert_eq!(output.status.code(), Some(1), "{args:?} {text}");
+            assert!(text.contains(files), "{args:?} {text}");
+            assert!(text.contains(tests), "{args:?} {text}");
+            assert!(!stderr(&output).contains("own engine"), "{args:?}");
+        }
+    }
+}
+
+/// Its first test passed, but the file did not.
+#[test]
+fn a_file_that_bail_cuts_short_did_not_pass() {
+    for engine in ENGINES {
+        let started = Instant::now();
+        let text = stdout(&milon("bail-slow", &[engine]));
+        assert!(
+            text.contains("Files  1 failed, 1 not run"),
+            "{engine} {text}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(15), "{engine}");
+    }
+}
+
 #[test]
 fn unhandled_error_fails_a_run_whose_tests_passed() {
     for engine in ENGINES {

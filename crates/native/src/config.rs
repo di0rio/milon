@@ -20,6 +20,8 @@ pub struct Config {
     /// The `globalSetup` files of the root and of every project.
     pub global_setup: Vec<PathBuf>,
     pub pass_with_no_tests: bool,
+    /// How many failed tests end a run, or 0.
+    pub bail: usize,
     pub projects: Vec<Project>,
 }
 

@@ -68,6 +68,15 @@ pub enum Event {
     },
 }
 
+/// What an engine knows from its start, whichever one runs the tests.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Settings {
+    /// Also run the affected tests when a file changes.
+    pub watch: bool,
+    /// Stop after this many failed tests. `None` leaves it to the config, 0 never stops.
+    pub bail: Option<usize>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {

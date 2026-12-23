@@ -17,7 +17,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const watch = process.argv.includes('watch')
+const { watch, bail } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -59,6 +59,7 @@ const toStatus = state => (state === 'passed' || state === 'failed' ? state : 's
 let startedAt = 0
 let running = false
 let complete = false
+/** The user asked for the end of the run. Vitest itself also ends it early, for `bail`. */
 let cancelling = false
 let finish
 const unfinished = new Set()
@@ -105,7 +106,7 @@ const reporter = {
     const cutShort = module.state() === 'queued' || module.state() === 'pending'
     // Vitest marks the tests it did not reach as skipped, like the ones skipped on purpose.
     const missesTests = module.state() !== 'failed' && [...module.children.allTests('skipped')].length > 0
-    if (cancelling && (cutShort || missesTests)) {
+    if (vitest.isCancelling && (cutShort || missesTests)) {
       emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
       return
     }
@@ -143,10 +144,14 @@ const reporter = {
   },
   onTestRunEnd(modules, errors, reason) {
     running = false
-    // Vitest 3 skips onTestModuleEnd when a file fails to import.
+    // Vitest 3 skips onTestModuleEnd when a file fails to import, and every version does it
+    // for a file that never started.
     for (const module of modules) {
       if (unfinished.has(module.id)) reporter.onTestModuleEnd(module)
+      else if (vitest.isCancelling && module.state() === 'queued') emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
     }
+    // Enough failures end a run like the user does.
+    if (reason === 'interrupted' && !cancelling) reason = 'failed'
     // Vitest reports `passed` here and turns unhandled errors into a failure later, in its CLI.
     const failed = errors.length > 0 && !vitest.config.dangerouslyIgnoreUnhandledErrors
     finish = () => emit({
@@ -269,7 +274,7 @@ try {
   // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
   vitest = await createVitest(
     'test',
-    { root, watch, reporters: [reporter], ...(process.argv.includes('coverage') && { coverage: { enabled: true } }) },
+    { root, watch, reporters: [reporter], ...(bail !== null && { bail }), ...(process.argv.includes('coverage') && { coverage: { enabled: true } }) },
     {},
     { stdout: logStream('stdout'), stderr: logStream('stderr') },
   )

@@ -100,6 +100,7 @@ Funciona no Linux (x64, ARM), no macOS (Apple silicon, Intel) e no Windows (x64)
 milon                 # abre, e roda os testes afetados quando você salva
 milon button          # só arquivos com "button" no caminho
 milon -t 'adds two'   # só testes com esse nome
+milon --bail 1        # para no primeiro teste que falhar
 milon -u              # grava snapshots novos e alterados e sai
 milon --coverage      # roda uma vez e mede coverage
 ```

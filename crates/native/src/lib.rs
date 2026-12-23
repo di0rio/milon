@@ -19,7 +19,7 @@ mod worker;
 
 use std::{path::Path, time::Duration};
 
-use milon_protocol::Command;
+use milon_protocol::{Command, Settings};
 use tokio::sync::mpsc;
 
 pub use session::Output;
@@ -42,7 +42,7 @@ impl Drop for Handle {
 }
 
 /// Starts the engine on its own thread, because compiling must not stop the interface.
-pub fn start(root: &Path, watch: bool) -> Handle {
+pub fn start(root: &Path, settings: Settings) -> Handle {
     let (commands, mut orders) = mpsc::unbounded_channel();
     let (sender, outputs) = mpsc::unbounded_channel();
     let root = root.to_owned();
@@ -59,7 +59,7 @@ pub fn start(root: &Path, watch: bool) -> Handle {
                 Some(short) => short.into(),
                 None => root,
             };
-            let mut session = session::Session::new(root, watch, sender.clone()).await?;
+            let mut session = session::Session::new(root, settings, sender.clone()).await?;
             let result = session.serve(&mut orders).await;
             // Vitest takes over, so what the setup started must end first.
             if result.is_err() {

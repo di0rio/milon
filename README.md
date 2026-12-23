@@ -100,6 +100,7 @@ It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64). Th
 milon                 # opens, and runs the affected tests when you save
 milon button          # only files whose path contains "button"
 milon -t 'adds two'   # only tests whose name matches
+milon --bail 1        # stop at the first failed test
 milon -u              # writes new and changed snapshots, then exits
 milon --coverage      # runs once and measures coverage
 ```

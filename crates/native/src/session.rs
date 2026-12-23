@@ -9,7 +9,8 @@ use std::{
 };
 
 use milon_protocol::{
-    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Status, TestError, Timings, UnhandledError,
+    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Settings, Status, TestError, Timings,
+    UnhandledError,
 };
 use regex::Regex;
 use rustc_hash::FxHashSet;
@@ -68,6 +69,8 @@ struct Run {
     started: Instant,
     queue: VecDeque<Planned>,
     failed: bool,
+    /// How many tests failed, for `bail`.
+    failures: usize,
     errors: Vec<UnhandledError>,
     update: bool,
     /// There was no file to run.
@@ -94,6 +97,7 @@ impl Selection {
 pub struct Session {
     root: PathBuf,
     cache: PathBuf,
+    settings: Settings,
     config: Config,
     matchers: Vec<Arc<Matcher>>,
     graphs: BTreeMap<(usize, bool), Graph>,
@@ -169,14 +173,14 @@ fn environment_of(text: &str, project: &Project) -> (String, Option<serde_json::
 impl Session {
     pub async fn new(
         root: PathBuf,
-        watch: bool,
+        settings: Settings,
         outputs: mpsc::UnboundedSender<Output>,
     ) -> Result<Self, String> {
         let cache = probe::cache_folder(&root);
         let config = probe::read(&root, &cache)
             .await
             .map_err(|(Failure::Unsupported(reason) | Failure::Broken(reason))| reason)?;
-        if config.coverage && !watch {
+        if config.coverage && !settings.watch {
             return Err("coverage".into());
         }
         let matchers = matchers(&config)?;
@@ -186,9 +190,10 @@ impl Session {
             .unwrap_or_default();
         let (sender, replies) = mpsc::unbounded_channel();
         Ok(Self {
-            watcher: watch.then(Watcher::default),
+            watcher: settings.watch.then(Watcher::default),
             root,
             cache,
+            settings,
             config,
             matchers,
             graphs: BTreeMap::new(),
@@ -423,6 +428,7 @@ impl Session {
             started: Instant::now(),
             queue: plan.into(),
             failed: false,
+            failures: 0,
             errors: Vec::new(),
             update,
             empty,
@@ -529,6 +535,7 @@ impl Session {
         }
         let none = Setup::default();
         let setup = self.setup.as_ref().unwrap_or(&none);
+        let bail = self.bail();
         for worker in self.workers.iter_mut().filter(|it| !it.told) {
             let project = &self.config.projects[worker.kind.0];
             let provided = setup
@@ -546,6 +553,7 @@ impl Session {
                 packages: &self.packages,
                 env: &setup.env,
                 provided,
+                bail,
             });
             worker.told = true;
         }
@@ -784,6 +792,16 @@ impl Session {
         let Some(run) = &mut self.run else { return };
         run.stop_at
             .get_or_insert_with(|| Instant::now() + CANCEL_GRACE);
+        self.stop_early();
+    }
+
+    fn bail(&self) -> usize {
+        self.settings.bail.unwrap_or(self.config.bail)
+    }
+
+    /// Starts no other file, and ends the ones that run as soon as they can.
+    fn stop_early(&mut self) {
+        let Some(run) = &mut self.run else { return };
         for planned in run.queue.drain(..).collect::<Vec<_>>() {
             self.emit(Event::FileInterrupted { file: planned.file });
         }
@@ -840,6 +858,17 @@ impl Session {
                 importer,
                 question,
             } => return self.load(index, &id, importer.as_deref(), question),
+            Reply::Failures { question } => {
+                let failures = self.run.as_ref().map_or(0, |run| run.failures);
+                worker.send(&Order::Failures { question, failures });
+            }
+            Reply::Bail => self.stop_early(),
+            Reply::Cut => {
+                if let Some(job) = &worker.job {
+                    let file = job.file.clone();
+                    self.emit(Event::FileInterrupted { file });
+                }
+            }
             Reply::Done { memory, dirty } => {
                 worker.job = None;
                 if dirty || memory > MAX_WORKER_BYTES {
@@ -915,7 +944,17 @@ impl Session {
             );
         }
         self.note(&event);
+        let failed =
+            matches!(&event, Event::TestFinished { test, .. } if test.status == Status::Failed);
         self.emit(event);
+        // Two workers can fail at once, and then none of them sees the last failure.
+        let bail = self.bail();
+        if failed && let Some(run) = &mut self.run {
+            run.failures += 1;
+            if run.failures == bail {
+                self.stop_early();
+            }
+        }
     }
 
     fn note(&mut self, event: &Event) {

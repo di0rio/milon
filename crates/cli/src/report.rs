@@ -67,8 +67,12 @@ pub fn summary(state: &RunState, duration_ms: f64) {
     }
 
     println!();
-    println!("{BOLD}Files{BOLD:#}  {}", counts(state.file_counts()));
-    println!("{BOLD}Tests{BOLD:#}  {}", counts(state.test_counts()));
+    let not_run = state.unfinished().count();
+    println!(
+        "{BOLD}Files{BOLD:#}  {}",
+        counts(state.file_counts(), not_run)
+    );
+    println!("{BOLD}Tests{BOLD:#}  {}", counts(state.test_counts(), 0));
     println!("{BOLD}Time{BOLD:#}   {}", duration(duration_ms));
 }
 
@@ -88,12 +92,13 @@ fn failure(title: &str, error: &TestError) {
     }
 }
 
-fn counts(counts: Counts) -> String {
+fn counts(counts: Counts, not_run: usize) -> String {
     let parts: Vec<String> = [
         (counts.failed, "failed", FAIL),
         (counts.passed, "passed", PASS),
         (counts.skipped, "skipped", DIM),
         (counts.flaky, "flaky", WARN),
+        (not_run, "not run", WARN),
     ]
     .into_iter()
     .filter(|(count, ..)| *count > 0)

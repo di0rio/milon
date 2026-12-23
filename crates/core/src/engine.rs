@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use milon_protocol::{Command, Event, Outcome, PROTOCOL_VERSION, Stream, decode_event};
+use milon_protocol::{Command, Event, Outcome, PROTOCOL_VERSION, Settings, Stream, decode_event};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin},
@@ -48,7 +48,7 @@ enum Inner {
         handle: milon_native::Handle,
         /// What to start instead.
         root: PathBuf,
-        watch: bool,
+        settings: Settings,
         /// Orders so far, for the engine that takes over.
         sent: Vec<Command>,
         ready: bool,
@@ -59,14 +59,14 @@ enum Inner {
 }
 
 impl Engine {
-    pub fn start(kind: Kind, root: &Path, watch: bool) -> io::Result<Self> {
+    pub fn start(kind: Kind, root: &Path, settings: Settings) -> io::Result<Self> {
         let inner = match kind {
-            Kind::Vitest => Inner::Process(Box::new(Process::vitest(root, watch, false)?)),
-            Kind::Coverage => Inner::Process(Box::new(Process::vitest(root, watch, true)?)),
+            Kind::Vitest => Inner::Process(Box::new(Process::vitest(root, &settings, false)?)),
+            Kind::Coverage => Inner::Process(Box::new(Process::vitest(root, &settings, true)?)),
             Kind::Native => Inner::Native {
-                handle: milon_native::start(root, watch),
+                handle: milon_native::start(root, settings.clone()),
                 root: root.to_owned(),
-                watch,
+                settings,
                 sent: Vec::new(),
                 ready: false,
                 done: false,
@@ -123,12 +123,15 @@ impl Engine {
     /// Starts Vitest and repeats the orders that the native engine could not do.
     async fn fall_back(&mut self, was_ready: bool) -> io::Result<()> {
         let Inner::Native {
-            root, watch, sent, ..
+            root,
+            settings,
+            sent,
+            ..
         } = &mut self.inner
         else {
             return Ok(());
         };
-        let mut process = Process::vitest(root, *watch, false)?;
+        let mut process = Process::vitest(root, settings, false)?;
         // milon already saw one `Ready` and will not give its orders again.
         process.hide_ready = was_ready;
         let last_run = sent
@@ -198,13 +201,12 @@ struct Process {
 }
 
 impl Process {
-    /// Starts the Vitest installed in `root`. With `watch`, it also runs the affected
-    /// tests when a file changes.
-    fn vitest(root: &Path, watch: bool, coverage: bool) -> io::Result<Self> {
+    /// Starts the Vitest installed in `root`.
+    fn vitest(root: &Path, settings: &Settings, coverage: bool) -> io::Result<Self> {
         let mut command = tokio::process::Command::new("node");
         command
             .args(["--input-type=module", "--eval", VITEST_ADAPTER])
-            .arg(if watch { "watch" } else { "once" })
+            .arg(serde_json::to_string(settings)?)
             .args(coverage.then_some("coverage"))
             .current_dir(root);
         Self::spawn(command)

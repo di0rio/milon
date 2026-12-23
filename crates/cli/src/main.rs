@@ -13,7 +13,7 @@ use milon_core::{
     engine::{Engine, Kind, terminated},
     state::{Phase, RunState},
 };
-use milon_protocol::{Command, Event, Outcome};
+use milon_protocol::{Command, Event, Outcome, Settings};
 use milon_tui::app::App;
 
 /// Run the tests of a JavaScript or TypeScript project.
@@ -52,6 +52,10 @@ struct Options {
     /// Write new and changed snapshots, then exit
     #[arg(short, long)]
     update: bool,
+
+    /// Stop after this many failed tests
+    #[arg(long, value_name = "NUMBER")]
+    bail: Option<usize>,
 
     /// Project folder
     #[arg(long, default_value = ".", value_name = "DIR")]
@@ -134,7 +138,11 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         EngineName::Native => Kind::Native,
         EngineName::Vitest => Kind::Vitest,
     };
-    Engine::start(kind, root, watch).map_err(|error| match error.kind() {
+    let settings = Settings {
+        watch,
+        bail: options.bail,
+    };
+    Engine::start(kind, root, settings).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "Node.js was not found in PATH".to_owned(),
         _ => format!("could not start Node.js: {error}"),
     })

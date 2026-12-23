@@ -369,7 +369,13 @@ const server = {
     send({ type: 'unhandled', error: { path: job?.file.path ?? null, error: toError(error) } })
   },
   onTaskArtifactRecord: (_id, artifact) => artifact,
-  getCountOfFailedTests: () => 0,
+  async getCountOfFailedTests() {
+    // Vitest sends results in batches. It asks after a failure, which it counts by itself.
+    const untold = [...tasks.values()].filter(task => task.type === 'test' && task.result?.state === 'fail' && !reported.has(task.id))
+    const { failures } = await ask({ type: 'failures' })
+    return failures + untold.length - 1
+  },
+  onCancel: () => send({ type: 'bail' }),
   resolveSnapshotPath: path => `${dirname(path)}${sep}__snapshots__${sep}${path.slice(dirname(path).length + 1)}.snap`,
 }
 
@@ -427,9 +433,13 @@ function reportTest(test) {
 }
 
 function reportFile(failure) {
-  for (const task of tasks.values()) if (task.type === 'test') reportTest(task)
   const errors = (file?.result?.errors ?? []).map(toError)
   if (failure) errors.push(toError(failure))
+  // Vitest marks the tests it did not reach as skipped, and the file as passed.
+  if (job.cancelled && errors.length === 0 && file?.result?.state !== 'fail') {
+    if (!file || [...tasks.values()].some(task => task.type === 'test' && toStatus(task) === 'skipped')) return send({ type: 'cut' })
+  }
+  for (const task of tasks.values()) if (task.type === 'test') reportTest(task)
   emit({
     type: 'file_finished',
     file: job.file,
@@ -737,6 +747,7 @@ async function init(message) {
   vitestRoot = message.vitest
   const config = deserialize(Buffer.from(message.config, 'base64'))
   config.isolate = true
+  config.bail = message.bail
   // Before anything loads and reads them.
   for (const [name, value] of Object.entries(message.env)) {
     if (value === null) delete process.env[name]
@@ -819,15 +830,21 @@ async function run(message) {
   send({ type: 'done', memory: process.memoryUsage.rss(), dirty })
 }
 
+function answer({ question, ...answer }) {
+  questions.get(question)(answer)
+  questions.delete(question)
+}
+
 const actions = {
   init,
   run,
   forget: ({ ids }) => forget(ids),
-  answer({ question, ...answer }) {
-    questions.get(question)(answer)
-    questions.delete(question)
+  answer,
+  failures: answer,
+  cancel() {
+    if (job) job.cancelled = true
+    toVitest({ t: 'q', m: 'onCancel', a: ['keyboard-input'] })
   },
-  cancel: () => toVitest({ t: 'q', m: 'onCancel', a: ['keyboard-input'] }),
   save_packages() {
     savePackages(setup.packages)
     send({ type: 'saved' })
