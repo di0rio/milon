@@ -74,6 +74,8 @@ const reporter = {
     reported.clear()
     running = true
     cancelling = false
+    // A failure of the last run stays here, and nobody starts Vitest again while watching.
+    if (watch) process.exitCode = undefined
     emit({
       type: 'run_started',
       files: specifications.map(spec => fileId(spec.project, spec.moduleId)),
