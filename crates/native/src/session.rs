@@ -446,6 +446,7 @@ impl Session {
         helper.send(&Order::Prepare {
             vitest: slashes(&self.config.vitest),
             options: &self.settings.options,
+            merge: None,
         });
         Ok(helper)
     }
@@ -975,6 +976,7 @@ impl Session {
             sources: &path,
             all_files: run.all_files,
             failed: run.failures > 0,
+            file: self.settings.coverage_file.as_deref(),
         });
         run.reporting = true;
         true

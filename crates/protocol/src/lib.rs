@@ -96,6 +96,8 @@ pub struct Settings {
     pub bail: Option<usize>,
     /// Run only one part of the files, after everything else chose them.
     pub shard: Option<Shard>,
+    /// Keep the coverage in this file for `milon merge`, instead of making the report.
+    pub coverage_file: Option<std::path::PathBuf>,
     /// Options of Vitest that win over the config, by the names that `createVitest` takes.
     pub options: serde_json::Map<String, serde_json::Value>,
 }

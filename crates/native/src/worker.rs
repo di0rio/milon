@@ -73,6 +73,8 @@ pub enum Order<'a> {
     Prepare {
         vitest: String,
         options: &'a serde_json::Map<String, serde_json::Value>,
+        /// Only makes one report of these files.
+        merge: Option<&'a [PathBuf]>,
     },
     /// Asks `logs.mjs` about one log.
     Log {
@@ -85,6 +87,8 @@ pub enum Order<'a> {
         sources: &'a Path,
         all_files: bool,
         failed: bool,
+        /// Keeps the result here, for `Prepare::merge`.
+        file: Option<&'a Path>,
     },
 }
 

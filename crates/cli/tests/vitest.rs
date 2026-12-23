@@ -704,6 +704,59 @@ fn failing_teardown_fails_the_run() {
 }
 
 #[test]
+fn a_plain_group_in_a_glob_finds_the_same_files() {
+    let config = "export default { test: { include: ['src/**/(*.)+(spec|test).+(ts|js)'] } }";
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let files = [
+        ("vitest.config.mjs", config),
+        ("src/a.test.ts", test),
+        ("src/x/b.c.spec.js", test),
+        ("src/test.ts", test),
+    ];
+    for engine in ENGINES {
+        let it = project(&format!("group{engine}"), &files);
+        let text = stdout(&milon(&it.0, &[engine]));
+        assert!(text.contains("Files  2 passed"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn a_relative_jsx_import_source_starts_at_the_project_folder() {
+    let config =
+        "export default { oxc: { jsx: { runtime: 'automatic', importSource: './src/jsx' } } }";
+    let runtime = "export const jsxDEV = tag => `<${tag}>`\n";
+    let test = "import { expect, it } from 'vitest'\nit('x', () => expect(<b />).toBe('<b>'))\n";
+    let files = [
+        ("vitest.config.mjs", config),
+        ("src/jsx/jsx-dev-runtime.js", runtime),
+        ("src/deep/a.test.jsx", test),
+    ];
+    for engine in ENGINES {
+        let it = project(&format!("source{engine}"), &files);
+        let output = milon(&it.0, &[engine]);
+        let text = stdout(&output) + &stderr(&output);
+        assert!(text.contains("Files  1 passed"), "{engine} {text}");
+    }
+}
+
+/// The jsdom environment of Vitest replaces `Request` and does not put it back.
+#[test]
+fn a_second_file_with_jsdom_has_a_working_request() {
+    let config = "export default { test: { environment: 'jsdom', maxWorkers: 1 } }";
+    let test = "import { expect, it } from 'vitest'\nit('x', () => expect({} instanceof Request).toBe(false))\n";
+    let files = [
+        ("vitest.config.mjs", config),
+        ("a.test.js", test),
+        ("b.test.js", test),
+    ];
+    for engine in ENGINES {
+        let it = project(&format!("request{engine}"), &files);
+        let text = stdout(&milon(&it.0, &[engine]));
+        assert!(text.contains("Files  2 passed"), "{engine} {text}");
+    }
+}
+
+#[test]
 fn classic_jsx_uses_the_factory_of_the_project() {
     for engine in ENGINES {
         let output = milon("classic-jsx", &[engine]);
@@ -1574,4 +1627,275 @@ fn a_filter_can_be_a_whole_path() {
             assert!(text.contains(tests), "{engine} {filter} {text}");
         }
     }
+}
+
+fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_milon"))
+        .arg("merge")
+        .arg(folder)
+        .args(["--root", &format!("{FIXTURES}{fixture}")])
+        .arg("--junit")
+        .arg(folder.join("junit.xml"))
+        .env("REPORT", report)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn parts_of_an_older_run_do_not_count() {
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let it = project("old-parts", &[("a.test.js", test), ("b.test.js", test)]);
+    let folder = std::path::PathBuf::from(it.path("parts"));
+    let save = format!("--save={}", folder.display());
+    let part = |shard: &str| milon(&it.0, &[shard, &save]).status.code();
+    assert_eq!([part("--shard=1/2"), part("--shard=2/2")], [Some(0); 2]);
+    assert_eq!(merge(&it.0, &folder, "").status.code(), Some(0));
+    assert_eq!(part("--shard=1/2"), Some(0));
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("part 2/2 is missing"));
+}
+
+#[test]
+fn a_part_with_a_failing_teardown_did_not_finish() {
+    for engine in ENGINES {
+        let folder = std::env::temp_dir().join(format!("milon-td{engine}-{}", std::process::id()));
+        let save = format!("--save={}", folder.display());
+        let output = milon("failing-teardown", &[engine, &save]);
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+        let output = merge("failing-teardown", &folder, "");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{engine}");
+        let errors = stderr(&output);
+        assert!(errors.contains("part 1/1 did not finish"), "{errors}");
+    }
+}
+
+#[test]
+fn parts_without_anything_to_run_pass() {
+    let config = "export default { test: { passWithNoTests: true } }";
+    let it = project("empty-parts", &[("vitest.config.mjs", config)]);
+    let folder = std::path::PathBuf::from(it.path("parts"));
+    let save = format!("--save={}", folder.display());
+    for shard in ["--shard=1/2", "--shard=2/2"] {
+        assert_eq!(milon(&it.0, &[shard, &save]).status.code(), Some(0));
+    }
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
+
+#[test]
+fn parts_can_be_inside_the_folder_of_the_coverage() {
+    for engine in ENGINES {
+        let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+        let it = project(&format!("inside{engine}"), &[("a.test.js", test)]);
+        let folder = std::path::PathBuf::from(it.path("coverage/parts"));
+        let save = format!("--save={}", folder.display());
+        let output = milon(&it.0, &[engine, "--coverage", &save]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stderr(&output)
+        );
+        let output = merge(&it.0, &folder, "");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn require_gives_the_same_packages_as_import() {
+    let shares = "import { expect, it } from 'vitest'
+import { createRequire } from 'node:module'
+import { o } from 'user-package'
+it('in a helper', () => expect(require('./helper.cjs').o).toBe(o))
+it('with createRequire', () => expect(createRequire(import.meta.url)('used-package').o).toBe(o))
+it('without its cache', () => {
+  delete require.cache[require.resolve('used-package')]
+  expect(require('used-package').o).not.toBe(o)
+})
+";
+    let late = "import { expect, it } from 'vitest'
+it('in a helper that comes first', async () => {
+  const { o } = require('./helper.cjs')
+  expect((await import('user-package')).o).toBe(o)
+})
+";
+    let stub = "import { expect, it } from 'vitest'
+it('a stub in the cache', () => {
+  const id = require.resolve('used-package')
+  require.cache[id] = { id, filename: id, loaded: true, exports: { o: 'stub' } }
+  expect(require('used-package').o).toBe('stub')
+  expect(require('user-package').o).toBe('stub')
+})
+it.runIf(false)('loads it', () => import('user-package'))
+";
+    let state = "import { expect, it } from 'vitest'
+it('a new ES module', () => expect(require('./state.mjs').state.runs++).toBe(0))
+";
+    let files = [
+        (
+            "vitest.config.mjs",
+            "import { fileURLToPath } from 'node:url'\nexport default { test: { maxWorkers: 1, alias: { 'user-package': fileURLToPath(new URL('./lib/node_modules/user-package/index.js', import.meta.url)) } } }",
+        ),
+        ("lib/node_modules/used-package/index.js", "exports.o = {}\n"),
+        (
+            "lib/node_modules/user-package/index.js",
+            "exports.o = require('used-package').o\n",
+        ),
+        ("lib/node_modules/used-package/package.json", "{}"),
+        ("lib/node_modules/user-package/package.json", "{}"),
+        (
+            "helper.cjs",
+            "exports.o = require('./lib/node_modules/used-package/index.js').o\n",
+        ),
+        ("state.mjs", "export const state = { runs: 0 }\n"),
+        (
+            "shares.test.js",
+            &shares.replace(
+                "'used-package'",
+                "'./lib/node_modules/used-package/index.js'",
+            ),
+        ),
+        ("late.test.js", late),
+        (
+            "stub.test.js",
+            &stub
+                .replace(
+                    "require('user-package')",
+                    "require('./lib/node_modules/user-package/index.js')",
+                )
+                .replace(
+                    "'used-package'",
+                    "'./lib/node_modules/used-package/index.js'",
+                ),
+        ),
+        ("a.test.js", state),
+        ("b.test.js", state),
+    ];
+    for engine in ENGINES {
+        let it = project(&format!("one-copy{engine}"), &files);
+        let text = stdout(&milon(&it.0, &[engine]));
+        assert!(text.contains("Files  5 passed"), "{engine} {text}");
+    }
+}
+
+/// The parts together say the same as one run of everything.
+#[test]
+fn parts_make_the_coverage_of_a_whole_run() {
+    for engine in ENGINES {
+        let id = std::process::id();
+        let folder = std::env::temp_dir().join(format!("milon-parts{engine}-{id}"));
+        let _ = std::fs::remove_dir_all(&folder);
+        let report = |name: &str| folder.join(name).to_str().unwrap().to_owned();
+        let run = |args: &[&str], report: &str| {
+            let output = command("coverage-cases")
+                .args([engine, "--coverage"])
+                .args(args)
+                .env("REPORT", report)
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(0),
+                "{engine} {}",
+                stderr(&output)
+            );
+        };
+        run(&[], &report("whole"));
+        let parts = folder.join("parts");
+        let save = format!("--save={}", parts.display());
+        run(&["--shard=1/2", &save], &report("part"));
+        let output = merge("coverage-cases", &parts, &report("merged"));
+        assert_eq!(output.status.code(), Some(2), "{engine}");
+        assert!(stderr(&output).contains("part 2/2 is missing"), "{engine}");
+
+        run(&["--shard=2/2", &save], &report("part"));
+        let output = merge("coverage-cases", &parts, &report("merged"));
+        let text = stdout(&output);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {text} {}",
+            stderr(&output)
+        );
+        assert!(text.contains("Files  4 passed"), "{engine} {text}");
+        let junit = std::fs::read_to_string(parts.join("junit.xml")).unwrap();
+        assert!(junit.contains(r#"tests="4""#), "{engine} {junit}");
+        let [whole, merged] = ["whole", "merged"].map(|name| {
+            let text = std::fs::read(folder.join(name).join("coverage-final.json")).unwrap();
+            counts(&serde_json::from_slice(&text).unwrap())
+        });
+        assert_eq!(whole, merged, "{engine}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[test]
+fn a_merge_knows_what_failed() {
+    let test = "import { expect, it } from 'vitest'\nimport { f } from './f'\n";
+    let it = project(
+        "merge",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { coverage: { include: ['f.ts'], reporter: [], thresholds: { functions: 100 } } } }",
+            ),
+            (
+                "f.ts",
+                "export const f = () => 1\nexport const g = () => 2\n",
+            ),
+            (
+                "a.test.ts",
+                &format!("{test}it('x', () => expect(f()).toBe(1))\n"),
+            ),
+            (
+                "b.test.ts",
+                &format!("{test}it('y', () => expect(f()).toBe(1))\n"),
+            ),
+        ],
+    );
+    let folder = std::path::PathBuf::from(it.path("parts"));
+    let save = format!("--save={}", folder.display());
+    let part = |shard: &str, args: &[&str]| milon(&it.0, &[&[shard, &save], args].concat());
+    for shard in ["--shard=1/2", "--shard=2/2"] {
+        // Only the merge knows if the threshold is missed.
+        assert_eq!(part(shard, &["--coverage"]).status.code(), Some(0));
+    }
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stderr(&output).contains("threshold"), "{}", stderr(&output));
+
+    // One part without files measures nothing, and the threshold still counts.
+    std::fs::remove_dir_all(&folder).unwrap();
+    for shard in ["--shard=1/3", "--shard=2/3", "--shard=3/3"] {
+        part(shard, &["--coverage"]);
+    }
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stderr(&output).contains("threshold"), "{}", stderr(&output));
+    std::fs::remove_dir_all(&folder).unwrap();
+    part("--shard=1/2", &["--coverage"]);
+    part("--shard=2/2", &[]);
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("part 2/2 has no coverage"),
+        "{}",
+        stderr(&output)
+    );
+
+    it.write("a.test.ts", "throw new Error('broken')\n");
+    let codes = ["--shard=1/2", "--shard=2/2"].map(|shard| part(shard, &[]).status.code());
+    assert!(codes.contains(&Some(1)) && codes.contains(&Some(0)));
+    let output = merge(&it.0, &folder, "");
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Files  1 failed, 1 passed"), "{text}");
+    assert!(text.contains("Error: broken"), "{text}");
 }

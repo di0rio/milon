@@ -137,6 +137,15 @@ O `milon run --changed` roda só os testes que carregam um arquivo sem commit, e
 
 Para dividir uma execução entre máquinas, dê uma parte a cada uma: `milon run --shard 1/3`, `2/3` e `3/3`. Juntas, elas rodam cada arquivo uma vez. A divisão é igual à do Vitest, pelo nome dos arquivos e não pelo tempo que levam.
 
+Para ter um resultado só no final, guarde cada parte com `--save` e junte todas:
+
+```sh
+milon run --shard 1/3 --save parts --coverage   # em cada máquina, com a parte dela
+milon merge parts --junit report.xml            # no final, com os arquivos de todas as partes
+```
+
+O `milon merge` mostra um resumo só, gera um relatório de coverage só e confere os limites de coverage. Ele falha quando algum teste falhou ou quando falta uma parte. Salvar uma parte de novo começa outra execução, e apaga as partes antigas daquela pasta.
+
 A primeira rodada num projeto compila os pacotes. Guarde a pasta entre as execuções do CI, e as próximas pulam essa parte:
 
 ```yaml

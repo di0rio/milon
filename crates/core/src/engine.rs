@@ -18,7 +18,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-pub use milon_native::real_path;
+pub use milon_native::{merge_coverage, real_path};
 
 /// Embedded so milon stays a single binary with nothing to install in the project.
 const VITEST_ADAPTER: &str = concat!(
@@ -170,7 +170,7 @@ enum Inner {
         handle: Box<milon_native::Handle>,
         /// What to start instead.
         root: PathBuf,
-        settings: Settings,
+        settings: Box<Settings>,
         /// Orders so far, for the engine that takes over.
         sent: Vec<Command>,
         ready: bool,
@@ -187,7 +187,7 @@ impl Engine {
             Kind::Native => Inner::Native {
                 handle: Box::new(milon_native::start(root, settings.clone())),
                 root: root.to_owned(),
-                settings,
+                settings: Box::new(settings),
                 sent: Vec::new(),
                 ready: false,
                 done: false,
