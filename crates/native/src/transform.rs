@@ -123,6 +123,7 @@ pub fn source(
         .semantic
         .into_scoping();
     ModuleRunnerTransform::new().transform(&allocator, &mut program, scoping);
+    protect_exports(&mut program, &ast);
     if text.contains("mock") || text.contains("hoisted") {
         hoist_mocks(&mut program, &allocator, &ast)?;
     }
@@ -396,7 +397,21 @@ fn hoist_mocks<'a>(
 fn is_export(statement: &Statement) -> bool {
     matches!(statement, Statement::ExpressionStatement(it)
         if matches!(&it.expression, Expression::CallExpression(call)
-            if matches!(&call.callee, Expression::Identifier(callee) if callee.name == "__vite_ssr_exportName__")))
+            if matches!(call.arguments.first(), Some(Argument::Identifier(first)) if first.name == "__vite_ssr_exports__")))
+}
+
+/// The generated exports say `Object.defineProperty`, and a file can have its own `Object`,
+/// as the one that typebox exports.
+fn protect_exports<'a>(program: &mut Program<'a>, ast: &AstBuilder<'a>) {
+    for statement in program.body.iter_mut().filter(|it| is_export(it)) {
+        if let Statement::ExpressionStatement(it) = statement
+            && let Expression::CallExpression(call) = &mut it.expression
+            && let Expression::StaticMemberExpression(callee) = &mut call.callee
+            && let Expression::Identifier(object) = &mut callee.object
+        {
+            object.name = ast.allocator().alloc_str("globalThis.Object").into();
+        }
+    }
 }
 
 /// Turns `vi.mock(import('./x'))` into `vi.mock('./x')`.
@@ -478,6 +493,8 @@ pub fn package(
         .semantic
         .into_scoping();
     ModuleRunnerTransform::new().transform(&allocator, &mut program, scoping);
+    let ast = AstBuilder::from_program(&allocator, &program);
+    protect_exports(&mut program, &ast);
     // Nothing else waits at the top level, so without these the module runs in one go, as
     // `require()` of an ES module needs.
     for statement in &mut program.body {
