@@ -2,7 +2,7 @@
 // JavaScript, and this prints the parts the native engine needs. The answer is cached.
 import { realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { dirname } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { serialize } from 'node:v8'
 
@@ -40,7 +40,6 @@ function blockers({ config }) {
       HOOKS.some(hook => hooks[hook]) && (COMPILERS.test(name) || !COVERED.some(pattern => pattern.test(name))),
   )
   if (plugin) return `the Vite plugin "${plugin.name}"`
-  if (test.bail > 0) return 'bail'
   if (test.browser?.enabled) return 'browser mode'
   if (test.typecheck?.enabled) return 'type tests'
   if (test.benchmark?.enabled) return 'benchmarks'
@@ -128,7 +127,7 @@ try {
   if (major < 4 || (major === 4 && minor < 1)) {
     write({ unsupported: `Vitest ${version}` })
   } else {
-    const vitest = await createVitest('test', { root, watch: false, reporters: [{}] }, {})
+    const vitest = await createVitest('test', { root, watch: false }, { plugins: [replaceReporters({})] })
     const projects = []
     let unsupported
     // Before Vitest 5, projects inside the root config do not name its file.
@@ -167,15 +166,17 @@ try {
       })
     }
     // With `test.projects`, the root config is not one of the projects.
-    if (vitest.config.bail > 0) unsupported ??= 'bail'
     if (typeof vitest.config.onUnhandledError === 'function') unsupported ??= 'onUnhandledError'
     const global_setup = [...new Set([vitest, ...vitest.projects].flatMap(({ config }) => config.globalSetup ?? []).flat())]
     const pass_with_no_tests = !!vitest.config.passWithNoTests
     const vitestRoot = realpathSync(dirname(createRequire(`${root}/x.js`).resolve('vitest/package.json')))
+    if (reports.junit) reports.junit = resolve(vitest.config.root, reports.junit)
+    // Vitest's own ones are the config and every `package.json`, which milon treats by itself.
+    const rerun_triggers = (vitest.config.forceRerunTriggers ?? []).filter(glob => !/package\.json|\{vitest,vite\}/.test(glob)).map(glob => glob.replace(/^\//, ''))
     const listed = vitest.vite.config.test?.projects ?? []
     // A new folder can match a pattern, and only Vitest knows which ones do.
     const cacheable = !listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
-    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, output_file: !!vitest.config.outputFile, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, projects, unsupported: unsupported ?? null })
+    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
   write({ broken: `a config that Vitest could not load here (${error.message})` })

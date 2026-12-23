@@ -1,5 +1,7 @@
 // Runs inside Node, started by engine.rs with the project root as the working directory.
 // Translates the Vitest Node API into the milon protocol (crates/protocol).
+import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
@@ -17,7 +19,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const watch = process.argv.includes('watch')
+const { watch, bail, shard } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -59,6 +61,7 @@ const toStatus = state => (state === 'passed' || state === 'failed' ? state : 's
 let startedAt = 0
 let running = false
 let complete = false
+/** The user asked for the end of the run. Vitest itself also ends it early, for `bail`. */
 let cancelling = false
 let finish
 const unfinished = new Set()
@@ -105,7 +108,7 @@ const reporter = {
     const cutShort = module.state() === 'queued' || module.state() === 'pending'
     // Vitest marks the tests it did not reach as skipped, like the ones skipped on purpose.
     const missesTests = module.state() !== 'failed' && [...module.children.allTests('skipped')].length > 0
-    if (cancelling && (cutShort || missesTests)) {
+    if (vitest.isCancelling && (cutShort || missesTests)) {
       emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
       return
     }
@@ -118,7 +121,8 @@ const reporter = {
       type: 'file_finished',
       file: fileId(module.project, module.moduleId),
       status: toStatus(module.state()),
-      errors: module.errors().map(toError),
+      // A hook can also fail inside a `describe`, and then no test and no file has the error.
+      errors: [module, ...module.children.allSuites()].flatMap(suite => suite.errors()).map(toError),
       timings: {
         environment: timing.environmentSetupDuration,
         setup: timing.setupDuration,
@@ -143,10 +147,14 @@ const reporter = {
   },
   onTestRunEnd(modules, errors, reason) {
     running = false
-    // Vitest 3 skips onTestModuleEnd when a file fails to import.
+    // Vitest 3 skips onTestModuleEnd when a file fails to import, and every version does it
+    // for a file that never started.
     for (const module of modules) {
       if (unfinished.has(module.id)) reporter.onTestModuleEnd(module)
+      else if (vitest.isCancelling && module.state() === 'queued') emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
     }
+    // Enough failures end a run like the user does.
+    if (reason === 'interrupted' && !cancelling) reason = 'failed'
     // Vitest reports `passed` here and turns unhandled errors into a failure later, in its CLI.
     const failed = errors.length > 0 && !vitest.config.dangerouslyIgnoreUnhandledErrors
     finish = () => emit({
@@ -218,10 +226,45 @@ const cancel = () => {
   return vitest.cancelCurrentRun('keyboard-input')
 }
 
+/** The tests that load a file of `changed`. */
+async function affected(changed, found, filters) {
+  const everyTest = [vitest.vite, ...vitest.projects.map(({ vite }) => vite)]
+    .flatMap(({ config }) => [config.configFile, ...config.configFileDependencies])
+    .concat([vitest, ...vitest.projects].flatMap(({ config }) => [config.globalSetup ?? [], config.setupFiles ?? []].flat()))
+    .filter(Boolean)
+    .map(file => resolve(file))
+  const file = changed.find(file => everyTest.includes(resolve(file)))
+  if (file) {
+    emit({ type: 'warning', message: `${toPath(file)} changed, so every test runs.` })
+    return found
+  }
+  // Vitest cannot tell which tests imported it.
+  const gone = changed.find(file => !existsSync(file))
+  if (gone) {
+    emit({ type: 'warning', message: `${toPath(gone)} is gone, so every test runs.` })
+    return found
+  }
+  vitest.config.related = changed
+  return vitest.getRelevantTestSpecifications(filters)
+}
+
+/** See `take_shard` in the native engine. Both must split in the same way. */
+function takeShard(specifications) {
+  const key = spec => [createHash('sha1').update(`/${toPath(spec.moduleId)}`).digest('hex'), spec.project.name || '']
+  const sorted = specifications
+    .map(spec => ({ spec, key: key(spec).join(' ') }))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .map(({ spec }) => spec)
+  const size = Math.floor(sorted.length / shard.count)
+  const larger = sorted.length % shard.count
+  const start = index => index * size + Math.min(index, larger)
+  return sorted.slice(start(shard.index - 1), start(shard.index))
+}
+
 let lastRun
 
 async function run(command) {
-  const { files, filters, name_pattern, update } = command
+  const { files, filters, changed, name_pattern, update } = command
   // A small rerun must not decide what a config change runs later.
   lastRun = { ...command, files: [] }
   if (running) await cancel()
@@ -233,16 +276,17 @@ async function run(command) {
 
   // This also fills the cache that `getModuleSpecifications` reads.
   const found = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
+  const chosen = changed && files.length === 0 ? await affected(changed, found, filters) : found
   const specifications =
     files.length > 0
       ? files.flatMap(({ path, project = '' }) =>
           vitest.getModuleSpecifications(resolve(root, path)).filter(spec => (spec.project.name || '') === project),
         )
-      : found
+      : shard ? takeShard(chosen) : chosen
   if (specifications.length === 0) {
     // Vitest reports nothing for an empty run, and milon would wait forever.
     emit({ type: 'run_started', files: [], complete: true })
-    const outcome = vitest.config.passWithNoTests ? 'passed' : 'failed'
+    const outcome = vitest.config.passWithNoTests || (changed && found.length > 0) ? 'passed' : 'failed'
     emit({ type: 'run_finished', outcome, duration_ms: 0, errors: [] })
     return
   }
@@ -269,15 +313,13 @@ try {
   // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
   vitest = await createVitest(
     'test',
-    { root, watch, reporters: [reporter], ...(process.argv.includes('coverage') && { coverage: { enabled: true } }) },
-    {},
+    { root, watch, ...(bail !== null && { bail }), ...(process.argv.includes('coverage') && { coverage: { enabled: true } }) },
+    { plugins: [replaceReporters(reporter)] },
     { stdout: logStream('stdout'), stderr: logStream('stderr') },
   )
   await prepareCoverage()
-  emit({ type: 'ready', protocol: PROTOCOL_VERSION, engine: 'vitest', engine_version: version })
-  if (vitest.config.outputFile && !watch) {
-    emit({ type: 'warning', message: 'milon does not write the report in `test.outputFile`.' })
-  }
+  if (reports.junit) reports.junit = resolve(vitest.config.root, reports.junit)
+  emit({ type: 'ready', protocol: PROTOCOL_VERSION, engine: 'vitest', engine_version: version, reports })
 
   // A change in the config file replaces the Vite server and forgets the tests.
   vitest.onAfterSetServer(async () => {

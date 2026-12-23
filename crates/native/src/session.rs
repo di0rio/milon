@@ -9,10 +9,12 @@ use std::{
 };
 
 use milon_protocol::{
-    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Status, TestError, Timings, UnhandledError,
+    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Settings, Shard, Status, TestError, Timings,
+    UnhandledError,
 };
 use regex::Regex;
 use rustc_hash::FxHashSet;
+use sha1::{Digest, Sha1};
 use tokio::sync::mpsc;
 
 use crate::{
@@ -68,6 +70,8 @@ struct Run {
     started: Instant,
     queue: VecDeque<Planned>,
     failed: bool,
+    /// How many tests failed, for `bail`.
+    failures: usize,
     errors: Vec<UnhandledError>,
     update: bool,
     /// There was no file to run.
@@ -78,6 +82,7 @@ struct Run {
 
 struct Selection {
     filters: Vec<String>,
+    changed: Option<Vec<String>>,
     pattern: Option<String>,
 }
 
@@ -94,6 +99,7 @@ impl Selection {
 pub struct Session {
     root: PathBuf,
     cache: PathBuf,
+    settings: Settings,
     config: Config,
     matchers: Vec<Arc<Matcher>>,
     graphs: BTreeMap<(usize, bool), Graph>,
@@ -114,6 +120,8 @@ pub struct Session {
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
     watcher: Option<Watcher>,
+    /// There are tests, but `selection.changed` can leave out all of them.
+    unaffected: bool,
     /// The config on disk does not load, so `config` is an older one.
     broken: bool,
     /// The packages that V8 compiled are on disk, for the Node.js in use.
@@ -166,17 +174,31 @@ fn environment_of(text: &str, project: &Project) -> (String, Option<serde_json::
     (name, options)
 }
 
+/// Splits like Vitest, by the hash of the path: every machine gets the same answer without
+/// knowing how long the files take. `vitest_adapter.mjs` has the same code, because one part
+/// can need Vitest's own engine while the others do not.
+fn take_shard(plan: &mut Vec<Planned>, Shard { index, count }: Shard) {
+    plan.sort_by_cached_key(|it| {
+        let hash = Sha1::digest(format!("/{}", it.file.path));
+        (hash, it.file.project.clone())
+    });
+    let (size, larger) = (plan.len() / count, plan.len() % count);
+    let start = |index: usize| index * size + index.min(larger);
+    plan.truncate(start(index));
+    plan.drain(..start(index - 1));
+}
+
 impl Session {
     pub async fn new(
         root: PathBuf,
-        watch: bool,
+        settings: Settings,
         outputs: mpsc::UnboundedSender<Output>,
     ) -> Result<Self, String> {
         let cache = probe::cache_folder(&root);
         let config = probe::read(&root, &cache)
             .await
             .map_err(|(Failure::Unsupported(reason) | Failure::Broken(reason))| reason)?;
-        if config.coverage && !watch {
+        if config.coverage && !settings.watch {
             return Err("coverage".into());
         }
         let matchers = matchers(&config)?;
@@ -186,9 +208,10 @@ impl Session {
             .unwrap_or_default();
         let (sender, replies) = mpsc::unbounded_channel();
         Ok(Self {
-            watcher: watch.then(Watcher::default),
+            watcher: settings.watch.then(Watcher::default),
             root,
             cache,
+            settings,
             config,
             matchers,
             graphs: BTreeMap::new(),
@@ -201,6 +224,7 @@ impl Session {
             run: None,
             selection: Selection {
                 filters: vec![],
+                changed: None,
                 pattern: None,
             },
             known: BTreeMap::new(),
@@ -208,6 +232,7 @@ impl Session {
             dynamic: BTreeMap::new(),
             unused: FxHashSet::default(),
             durations,
+            unaffected: false,
             broken: false,
             compiled: false,
             saving: None,
@@ -231,15 +256,11 @@ impl Session {
             protocol: PROTOCOL_VERSION,
             engine: "milon".into(),
             engine_version: env!("CARGO_PKG_VERSION").into(),
+            reports: self.config.reports.clone(),
         });
         if self.config.coverage {
             self.emit(Event::Warning {
                 message: "Coverage is measured only by `milon run`.".into(),
-            });
-        }
-        if self.config.output_file && self.watcher.is_none() {
-            self.emit(Event::Warning {
-                message: "milon does not write the report in `test.outputFile`.".into(),
             });
         }
         loop {
@@ -251,8 +272,8 @@ impl Session {
                         None => commands.recv().await,
                     }
                 } => match command {
-                    Some(Command::Run { files, filters, name_pattern, update }) => {
-                        self.selection = Selection { filters, pattern: name_pattern };
+                    Some(Command::Run { files, filters, changed, name_pattern, update }) => {
+                        self.selection = Selection { filters, changed, pattern: name_pattern };
                         self.abandon();
                         let complete = files.is_empty();
                         let plan = self.plan(&files)?;
@@ -304,6 +325,17 @@ impl Session {
                 plan.push(Self::planned(index, project, &path, shown)?);
             }
         }
+        self.unaffected = false;
+        if files.is_empty()
+            && !plan.is_empty()
+            && let Some(changed) = self.selection.changed.clone()
+        {
+            self.unaffected = true;
+            self.keep_affected(&mut plan, &changed)?;
+        }
+        if let Some(shard) = self.settings.shard {
+            take_shard(&mut plan, shard);
+        }
         Ok(plan)
     }
 
@@ -327,6 +359,72 @@ impl Session {
             kind: (index, environment),
             options,
         })
+    }
+
+    /// Leaves out the tests that load none of the changed files.
+    fn keep_affected(&mut self, plan: &mut Vec<Planned>, changed: &[String]) -> Result<(), String> {
+        let triggers = Matcher::new(&self.config.rerun_triggers, &[])
+            .map_err(|glob| format!("the file pattern {glob}"))?;
+        if let Some(file) = changed.iter().find(|file| {
+            let path = PathBuf::from(file);
+            self.config.files.contains(&path)
+                || self.config.global_setup.contains(&path)
+                || triggers.is_test(file.trim_start_matches('/'))
+        }) {
+            let file = relative(&self.root, Path::new(file));
+            self.emit(Event::Warning {
+                message: format!("{file} changed, so every test runs."),
+            });
+            return Ok(());
+        }
+        self.load_graphs(plan)?;
+        let changed: FxHashSet<_> = changed.iter().cloned().collect();
+        // One that no test loads can be new, and then a glob can find it.
+        let came_or_went = changed.iter().any(|file| {
+            !Path::new(file).exists() || !self.graphs.values().any(|graph| graph.knows(file))
+        });
+        let affected = self.affected(plan.iter(), &changed, came_or_went);
+        plan.retain(|it| affected.contains(&it.file));
+        Ok(())
+    }
+
+    /// The test files that load one of `files`. When some file came or went, also those that
+    /// can find another one now.
+    fn affected<'a>(
+        &self,
+        tests: impl Iterator<Item = &'a Planned>,
+        files: &FxHashSet<String>,
+        came_or_went: bool,
+    ) -> BTreeSet<FileId> {
+        let changed: BTreeMap<_, FxHashSet<&str>> = self
+            .graphs
+            .iter()
+            .map(|(kind, graph)| {
+                let incomplete = came_or_went.then(|| graph.incomplete());
+                let files = files.iter().map(String::as_str);
+                (
+                    kind,
+                    files.chain(incomplete.into_iter().flatten()).collect(),
+                )
+            })
+            .collect();
+        tests
+            .filter(|it| {
+                let kind = (it.kind.0, has_dom(&it.kind.1));
+                let Some(graph) = self.graphs.get(&kind) else {
+                    return false;
+                };
+                let changed = &changed[&kind];
+                graph.reachable(self.entries(it)).iter().any(|id| {
+                    changed.contains(id)
+                        || id
+                            .split('?')
+                            .next()
+                            .is_some_and(|file| changed.contains(file))
+                })
+            })
+            .map(|it| it.file.clone())
+            .collect()
     }
 
     fn setup_files(&self, project: usize) -> impl Iterator<Item = String> + '_ {
@@ -358,7 +456,7 @@ impl Session {
         if complete {
             self.known.clear();
         }
-        let empty = plan.is_empty() && !update;
+        let empty = plan.is_empty() && !update && !self.unaffected;
         self.known
             .extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
         // The slowest first, so none is left alone at the end. New files count as slow.
@@ -423,6 +521,7 @@ impl Session {
             started: Instant::now(),
             queue: plan.into(),
             failed: false,
+            failures: 0,
             errors: Vec::new(),
             update,
             empty,
@@ -529,6 +628,7 @@ impl Session {
         }
         let none = Setup::default();
         let setup = self.setup.as_ref().unwrap_or(&none);
+        let bail = self.bail();
         for worker in self.workers.iter_mut().filter(|it| !it.told) {
             let project = &self.config.projects[worker.kind.0];
             let provided = setup
@@ -546,6 +646,7 @@ impl Session {
                 packages: &self.packages,
                 env: &setup.env,
                 provided,
+                bail,
             });
             worker.told = true;
         }
@@ -784,6 +885,16 @@ impl Session {
         let Some(run) = &mut self.run else { return };
         run.stop_at
             .get_or_insert_with(|| Instant::now() + CANCEL_GRACE);
+        self.stop_early();
+    }
+
+    fn bail(&self) -> usize {
+        self.settings.bail.unwrap_or(self.config.bail)
+    }
+
+    /// Starts no other file, and ends the ones that run as soon as they can.
+    fn stop_early(&mut self) {
+        let Some(run) = &mut self.run else { return };
         for planned in run.queue.drain(..).collect::<Vec<_>>() {
             self.emit(Event::FileInterrupted { file: planned.file });
         }
@@ -840,6 +951,17 @@ impl Session {
                 importer,
                 question,
             } => return self.load(index, &id, importer.as_deref(), question),
+            Reply::Failures { question } => {
+                let failures = self.run.as_ref().map_or(0, |run| run.failures);
+                worker.send(&Order::Failures { question, failures });
+            }
+            Reply::Bail => self.stop_early(),
+            Reply::Cut => {
+                if let Some(job) = &worker.job {
+                    let file = job.file.clone();
+                    self.emit(Event::FileInterrupted { file });
+                }
+            }
             Reply::Done { memory, dirty } => {
                 worker.job = None;
                 if dirty || memory > MAX_WORKER_BYTES {
@@ -915,7 +1037,17 @@ impl Session {
             );
         }
         self.note(&event);
+        let failed =
+            matches!(&event, Event::TestFinished { test, .. } if test.status == Status::Failed);
         self.emit(event);
+        // Two workers can fail at once, and then none of them sees the last failure.
+        let bail = self.bail();
+        if failed && let Some(run) = &mut self.run {
+            run.failures += 1;
+            if run.failures == bail {
+                self.stop_early();
+            }
+        }
     }
 
     fn note(&mut self, event: &Event) {
@@ -1072,28 +1204,7 @@ impl Session {
                 !knows(&file) && self.unused.insert(file)
             };
         }
-        let mut run = BTreeSet::new();
-        for (&(project, dom), graph) in &self.graphs {
-            let mut changed: FxHashSet<&str> = files.iter().map(String::as_str).collect();
-            if came_or_went {
-                changed.extend(graph.incomplete());
-            }
-            for planned in self
-                .known
-                .values()
-                .filter(|it| (it.kind.0, has_dom(&it.kind.1)) == (project, dom))
-            {
-                if graph.reachable(self.entries(planned)).iter().any(|id| {
-                    changed.contains(id)
-                        || id
-                            .split('?')
-                            .next()
-                            .is_some_and(|file| changed.contains(file))
-                }) {
-                    run.insert(planned.file.clone());
-                }
-            }
-        }
+        let mut run = self.affected(self.known.values(), &files, came_or_went);
         let mut forgotten = Vec::new();
         for graph in self.graphs.values_mut() {
             forgotten.extend(if came_or_went {

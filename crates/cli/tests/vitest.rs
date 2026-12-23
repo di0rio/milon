@@ -75,6 +75,318 @@ fn no_matching_file_is_an_error() {
     }
 }
 
+/// Both files have a test that fails, then one that passes.
+#[test]
+fn bail_stops_after_enough_failures() {
+    for engine in ENGINES {
+        for (args, files, tests) in [
+            // From the config.
+            (
+                &[engine][..],
+                "Files  1 failed, 1 not run",
+                "Tests  1 failed, 1 skipped",
+            ),
+            (
+                &[engine, "--bail=2"],
+                "Files  2 failed\n",
+                "Tests  2 failed, 1 passed, 1 skipped",
+            ),
+            (
+                &[engine, "--bail=0"],
+                "Files  2 failed\n",
+                "Tests  2 failed, 2 passed\n",
+            ),
+        ] {
+            let output = milon("bail", args);
+            let text = stdout(&output);
+            assert_eq!(output.status.code(), Some(1), "{args:?} {text}");
+            assert!(text.contains(files), "{args:?} {text}");
+            assert!(text.contains(tests), "{args:?} {text}");
+            assert!(!stderr(&output).contains("own engine"), "{args:?}");
+        }
+    }
+}
+
+/// Its first test passed, but the file did not.
+#[test]
+fn a_file_that_bail_cuts_short_did_not_pass() {
+    for engine in ENGINES {
+        let started = Instant::now();
+        // Without the durations of an earlier run, the file that fails always starts first,
+        // also where only one fits at a time.
+        let cache = std::env::temp_dir().join(format!("milon-bail-{}", std::process::id()));
+        let output = command("bail-slow")
+            .arg(engine)
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&cache);
+        let text = stdout(&output);
+        assert!(
+            text.contains("Files  1 failed, 1 not run"),
+            "{engine} {text}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(15), "{engine}");
+    }
+}
+
+/// One part can run in Vitest and the others in the native engine, so they must agree.
+#[test]
+fn shards_run_every_file_once_in_both_engines() {
+    let files = |args: &[&str]| -> Vec<String> {
+        let output = milon(
+            "parity",
+            &[args, &["--json", "-t", "no such test"]].concat(),
+        );
+        let text = stdout(&output);
+        let started: Value = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .find(|event: &Value| event["type"] == "run_started")
+            .unwrap();
+        let files = started["files"].as_array().unwrap().iter();
+        let mut files: Vec<_> = files.map(|file| file["path"].to_string()).collect();
+        files.sort();
+        files
+    };
+    let all = files(&["--engine=native"]);
+    let mut seen = vec![];
+    for shard in ["--shard=1/3", "--shard=2/3", "--shard=3/3"] {
+        let [vitest, native] = ENGINES.map(|engine| files(&[engine, shard]));
+        assert_eq!(vitest, native, "{shard}");
+        assert!(native.len().abs_diff(all.len() / 3) <= 1, "{shard}");
+        seen.extend(native);
+    }
+    seen.sort();
+    assert_eq!(seen, all);
+}
+
+/// A project in a git repository of its own.
+struct Repository(String);
+
+impl Repository {
+    fn new(name: &str) -> Self {
+        let it = Self(format!("tmp-{name}"));
+        let _ = std::fs::remove_dir_all(it.path(""));
+        for (file, text) in [
+            ("vitest.config.mjs", "export default {}\n"),
+            ("package-lock.json", "{}\n"),
+            ("notes.md", "one\n"),
+            ("src/a.ts", "export const a = 1\n"),
+            ("src/b.ts", "export const b = 1\n"),
+            (
+                "a.test.ts",
+                "import { expect, it } from 'vitest'\nimport { a } from './src/a'\nit('a', () => expect(a).toBeDefined())\n",
+            ),
+            (
+                "b.test.ts",
+                "import { expect, it } from 'vitest'\nimport { b } from './src/b'\nit('b', () => expect(b).toBeDefined())\n",
+            ),
+        ] {
+            it.write(file, text);
+        }
+        it.git(&["init", "--quiet", "--initial-branch=main"]);
+        it.commit();
+        it
+    }
+
+    fn path(&self, file: &str) -> String {
+        format!("{FIXTURES}{}/{file}", self.0)
+    }
+
+    fn write(&self, file: &str, text: &str) {
+        let path = std::path::PathBuf::from(self.path(file));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    fn git(&self, args: &[&str]) {
+        let status = Command::new("git")
+            .current_dir(self.path(""))
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    }
+
+    fn commit(&self) {
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--message=x"]);
+    }
+
+    /// The exit code, the files that ran, and everything else that was said.
+    fn run(&self, args: &[&str]) -> (Option<i32>, Vec<String>, String) {
+        let output = milon(&self.0, &[args, &["--json"]].concat());
+        let mut files: Vec<_> = stdout(&output)
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["type"] == "file_finished")
+            .map(|event| event["file"]["path"].as_str().unwrap().to_owned())
+            .collect();
+        files.sort();
+        (
+            output.status.code(),
+            files,
+            stdout(&output) + &stderr(&output),
+        )
+    }
+}
+
+impl Drop for Repository {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.path(""));
+    }
+}
+
+#[test]
+fn changed_runs_only_the_affected_tests() {
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let project = Repository::new(&format!("changed-{index}"));
+        let check = |args: &[&str], expected: &[&str], said: &str| {
+            let (code, files, text) = project.run(&[args, &[engine]].concat());
+            assert_eq!(files, expected, "{engine} {args:?} {text}");
+            assert_eq!(code, Some(0), "{engine} {args:?} {text}");
+            assert!(text.contains(said), "{engine} {args:?} {text}");
+        };
+        let nothing = "Nothing ran";
+        check(&["--changed"], &[], nothing);
+        project.write("notes.md", "two\n");
+        check(&["--changed"], &[], nothing);
+
+        project.write("src/a.ts", "export const a = 2\n");
+        check(&["--changed"], &["a.test.ts"], "");
+        // The filter still counts, and so does the part of this machine.
+        check(&["--changed", "b.test"], &[], nothing);
+        let parts: Vec<_> = ["--shard=1/2", "--shard=2/2"]
+            .iter()
+            .map(|shard| project.run(&["--changed", shard, engine]))
+            .collect();
+        assert!(parts.iter().all(|part| part.0 == Some(0)), "{parts:?}");
+        assert_eq!(parts[0].1.len() + parts[1].1.len(), 1, "{parts:?}");
+
+        project.git(&["checkout", "--quiet", "-b", "feature"]);
+        project.commit();
+        check(&["--changed"], &[], nothing);
+        check(&["--changed=main"], &["a.test.ts"], "");
+        project.write("src/b.ts", "export const b = 2\n");
+        check(&["--changed=main"], &["a.test.ts", "b.test.ts"], "");
+        check(&["--changed"], &["b.test.ts"], "");
+
+        project.commit();
+        project.write(
+            "c.test.ts",
+            "import { it } from 'vitest'\nit('c', () => {})\n",
+        );
+        check(&["--changed"], &["c.test.ts"], "");
+        project.commit();
+
+        let all = ["a.test.ts", "b.test.ts", "c.test.ts"];
+        project.write("package-lock.json", "{ }\n");
+        check(&["--changed"], &all, "package-lock.json changed, so every");
+        project.commit();
+        project.write("vitest.config.mjs", "export default { test: {} }\n");
+        check(&["--changed"], &all, "vitest.config.mjs changed, so every");
+
+        let (code, files, text) = project.run(&["--changed=no-such-branch", engine]);
+        assert_eq!((code, files.len()), (Some(2), 0), "{engine} {text}");
+        assert!(text.contains("no-such-branch"), "{engine} {text}");
+    }
+}
+
+/// Its test breaks, which is what the user has to know.
+#[test]
+fn a_deleted_file_runs_the_tests_that_need_it() {
+    let project = Repository::new("deleted");
+    std::fs::remove_file(project.path("src/a.ts")).unwrap();
+    // Vitest cannot tell which test it was.
+    for (engine, expected) in ENGINES
+        .into_iter()
+        .zip([&["a.test.ts", "b.test.ts"][..], &["a.test.ts"]])
+    {
+        let (code, files, text) = project.run(&["--changed", engine]);
+        assert_eq!(files, expected, "{engine} {text}");
+        assert_eq!(code, Some(1), "{engine} {text}");
+    }
+}
+
+/// For files that tests read by themselves.
+#[test]
+fn a_rerun_trigger_of_the_config_runs_everything() {
+    let project = Repository::new("trigger");
+    project.write(
+        "vitest.config.mjs",
+        "export default { test: { forceRerunTriggers: ['**/data/**'] } }\n",
+    );
+    project.commit();
+    project.write("data/x.json", "{}\n");
+    for engine in ENGINES {
+        let (code, files, text) = project.run(&["--changed", engine]);
+        assert_eq!(files, ["a.test.ts", "b.test.ts"], "{engine} {text}");
+        assert_eq!(code, Some(0), "{engine} {text}");
+    }
+}
+
+/// Windows allows 32767 characters in a command line.
+#[test]
+fn many_changed_files_reach_both_engines() {
+    let project = Repository::new("many");
+    for index in 0..2000 {
+        project.write(
+            &format!("docs/a page with quite a long name in this folder {index}.md"),
+            "x\n",
+        );
+    }
+    project.write("src/a.ts", "export const a = 2\n");
+    for engine in ENGINES {
+        let (code, files, text) = project.run(&["--changed", engine]);
+        assert_eq!(files, ["a.test.ts"], "{engine} {text}");
+        assert_eq!(code, Some(0), "{engine} {text}");
+    }
+}
+
+#[test]
+fn junit_report_has_every_result() {
+    let folder = std::env::temp_dir().join(format!("milon-junit-{}", std::process::id()));
+    let path = folder.join("made/on the way/report.xml");
+    for engine in ENGINES {
+        let output = milon("basic", &[engine, "--junit", path.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+        let report = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        for part in [
+            r#"<testsuites name="milon" tests="5" failures="2" errors="0""#,
+            r#"<testsuite name="src/pass.test.ts" tests="3" failures="0" errors="0" skipped="1""#,
+            r#"name="math &gt; adds two numbers""#,
+            // It has no test, because an import failed.
+            r#"<testcase classname="src/broken-import.test.ts" name="src/broken-import.test.ts""#,
+            r#"<failure message="Cannot find module"#,
+            r#"type="AssertionError""#,
+        ] {
+            assert!(report.contains(part), "{engine} {part}\n{report}");
+        }
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// The teardown can have containers to stop.
+#[test]
+fn a_report_that_cannot_be_written_does_not_skip_the_teardown() {
+    for engine in ENGINES {
+        let output = command("global-setup")
+            // A folder is no place for a file.
+            .args([engine, "--junit", FIXTURES])
+            .env("DELETE_ME", "1")
+            .output()
+            .unwrap();
+        let errors = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{engine} {errors}");
+        assert!(errors.contains("could not write"), "{engine} {errors}");
+        assert!(errors.contains("global teardown ran"), "{engine} {errors}");
+    }
+}
+
 #[test]
 fn unhandled_error_fails_a_run_whose_tests_passed() {
     for engine in ENGINES {
@@ -138,7 +450,21 @@ fn native_engine_agrees_with_vitest() {
                     ));
                 }
                 "file_finished" => {
-                    results.insert(format!("{} {}", event["file"]["path"], event["status"]));
+                    // Each compiler explains these two in its own words.
+                    let compiled = !["src/glob-error.test.ts", "src/syntax-error.test.ts"]
+                        .contains(&event["file"]["path"].as_str().unwrap());
+                    let errors: Vec<_> = event["errors"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|error| {
+                            compiled.then(|| (&error["message"], &error["stack"][0]["line"]))
+                        })
+                        .collect();
+                    results.insert(format!(
+                        "{} {} {errors:?}",
+                        event["file"]["path"], event["status"]
+                    ));
                 }
                 "run_finished" => {
                     let errors = event["errors"].as_array().unwrap().iter();
@@ -320,8 +646,13 @@ fn an_empty_run_passes_when_the_config_allows_it() {
             "{engine} {}",
             stderr(&output)
         );
-        // The same project asks for a report, which must not go missing in silence.
-        assert!(stderr(&output).contains("test.outputFile"), "{engine}");
+        // The same project asks for reports. None must go missing in silence.
+        let path = format!("{FIXTURES}no-tests/report.xml");
+        let report = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(report.contains(r#"tests="0""#), "{engine} {report}");
+        assert!(stderr(&output).contains("the json reporter"), "{engine}");
+        assert!(!stderr(&output).contains("junit"), "{engine}");
     }
 }
 

@@ -100,6 +100,7 @@ It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64). Th
 milon                 # opens, and runs the affected tests when you save
 milon button          # only files whose path contains "button"
 milon -t 'adds two'   # only tests whose name matches
+milon --bail 1        # stop at the first failed test
 milon -u              # writes new and changed snapshots, then exits
 milon --coverage      # runs once and measures coverage
 ```
@@ -121,6 +122,12 @@ A test that never ends does not lock milon. `/stop` replaces the engine after 3 
 ## In CI
 
 In CI and in pipes, milon runs once and prints plain text. `milon run` does the same anywhere, and `--json` prints one event per line.
+
+For the test page of your CI, `milon run --junit report.xml` writes a JUnit report. Without the flag, it goes where your config says: the `outputFile` of the `junit` reporter, or `test.outputFile`. The other options of that reporter are not read.
+
+`milon run --changed` runs only the tests that load a file you did not commit yet, and `--changed=origin/main` also counts the commits of your branch. Everything runs when the config, a lockfile, a `package.json`, a `tsconfig` or an `.env` file changed. In CI, the checkout needs the history: `fetch-depth: 0` in `actions/checkout`.
+
+To split a run between machines, give each one a part: `milon run --shard 1/3`, `2/3` and `3/3`. Together they run every file once. The files are divided like in Vitest, by name and not by how long they take.
 
 | Exit code | Meaning |
 |---|---|
@@ -157,7 +164,7 @@ Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 thre
 
 milon switches to Vitest's own engine and says why when a project uses coverage, browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte, or Babel and SWC plugins added to the React one), Vite compiler settings it does not read (`define`, `jsxInject`, old `target`s and the like), `server.deps.external`, or a Vitest older than 4.1. `--engine vitest` forces it.
 
-Vitest's reporters do not run in milon. If your config has `outputFile` (a JUnit report, for example), milon says that it does not write it.
+Vitest's reporters do not run in milon. A JUnit report is written by milon itself, and it names any other reporter that your config asks for.
 
 ### The code
 

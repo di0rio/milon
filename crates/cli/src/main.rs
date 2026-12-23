@@ -1,3 +1,5 @@
+mod git;
+mod junit;
 mod report;
 
 use std::{
@@ -13,8 +15,10 @@ use milon_core::{
     engine::{Engine, Kind, terminated},
     state::{Phase, RunState},
 };
-use milon_protocol::{Command, Event, Outcome};
+use milon_protocol::{Command, Event, Outcome, Settings, Shard};
 use milon_tui::app::App;
+
+use git::Changed;
 
 /// Run the tests of a JavaScript or TypeScript project.
 ///
@@ -53,6 +57,23 @@ struct Options {
     #[arg(short, long)]
     update: bool,
 
+    /// Stop after this many failed tests
+    #[arg(long, value_name = "NUMBER")]
+    bail: Option<usize>,
+
+    /// Run once, only the tests affected by what is not committed. With a branch or commit,
+    /// also by the commits since then
+    #[arg(long, value_name = "REF", num_args = 0..=1, require_equals = true)]
+    changed: Option<Option<String>>,
+
+    /// Run once, only one part of the files, to split them between machines
+    #[arg(long, value_name = "INDEX/COUNT")]
+    shard: Option<Shard>,
+
+    /// Run once and write a JUnit report. Without it, `test.outputFile` decides
+    #[arg(long, value_name = "FILE")]
+    junit: Option<PathBuf>,
+
     /// Project folder
     #[arg(long, default_value = ".", value_name = "DIR")]
     root: PathBuf,
@@ -72,7 +93,12 @@ struct Options {
 
 impl Options {
     fn runs_once(&self) -> bool {
-        self.json || self.coverage || self.update
+        self.json
+            || self.coverage
+            || self.update
+            || self.junit.is_some()
+            || self.shard.is_some()
+            || self.changed.is_some()
     }
 }
 
@@ -134,7 +160,12 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         EngineName::Native => Kind::Native,
         EngineName::Vitest => Kind::Vitest,
     };
-    Engine::start(kind, root, watch).map_err(|error| match error.kind() {
+    let settings = Settings {
+        watch,
+        bail: options.bail,
+        shard: options.shard,
+    };
+    Engine::start(kind, root, settings).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "Node.js was not found in PATH".to_owned(),
         _ => format!("could not start Node.js: {error}"),
     })
@@ -148,7 +179,18 @@ async fn open(options: Options) -> Result<u8, String> {
 
 async fn run(args: Options) -> Result<u8, String> {
     let mut engine = start(&args, false)?;
+    let changed = match &args.changed {
+        Some(since) => match git::changed(&args.root, since.as_deref())? {
+            Changed::Files(files) => Some(files),
+            Changed::Everything(file) => {
+                report::note(&format!("{file} changed, so every test runs."));
+                None
+            }
+        },
+        None => None,
+    };
 
+    let mut junit = args.junit.clone();
     let mut state = RunState::default();
     let mut cancelling = false;
     let mut terminated = pin!(terminated());
@@ -178,10 +220,17 @@ async fn run(args: Options) -> Result<u8, String> {
         }
 
         match event {
-            Event::Ready { .. } => {
+            Event::Ready { reports, .. } => {
+                for name in &reports.ignored {
+                    if name != "junit" || junit.is_none() {
+                        report::ignored(name);
+                    }
+                }
+                junit = junit.or(reports.junit.map(PathBuf::from));
                 let command = Command::Run {
                     files: vec![],
                     filters: args.filters.clone(),
+                    changed: changed.clone(),
                     name_pattern: args.test_name.clone(),
                     update: args.update,
                 };
@@ -201,6 +250,12 @@ async fn run(args: Options) -> Result<u8, String> {
             break outcome;
         }
     };
+
+    // An error waits for the teardown, which can have containers to stop.
+    let written = junit.map_or(Ok(()), |path| {
+        junit::write(&path, &state)
+            .map_err(|error| format!("could not write {}: {error}", path.display()))
+    });
 
     engine.request_shutdown().await;
     let mut slow = pin!(tokio::time::sleep(SLOW_TEARDOWN));
@@ -227,8 +282,18 @@ async fn run(args: Options) -> Result<u8, String> {
         }
     }
 
+    written?;
     if state.files.is_empty() && outcome == Outcome::Failed {
-        return Err("no test files found".to_owned());
+        return Err(match args.shard {
+            Some(_) => {
+                "no test files found in this part. There can be more parts than files".to_owned()
+            }
+            None => "no test files found".to_owned(),
+        });
+    }
+    if state.files.is_empty() && args.changed.is_some() {
+        // An empty run must not look like tests that passed.
+        report::note("Nothing ran: no test file here is affected by the changes.");
     }
     Ok(match outcome {
         Outcome::Passed if !engine.exited_cleanly() => {

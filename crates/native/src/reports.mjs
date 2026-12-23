@@ -1,0 +1,31 @@
+// Goes in front of the scripts that start Vitest, `probe.mjs` and `vitest_adapter.mjs`.
+
+// These only print, and milon prints by itself.
+const PRINTERS = ['default', 'basic', 'verbose', 'dot', 'tree', 'minimal', 'agent', 'tap', 'tap-flat', 'hanging-process', 'github-actions']
+
+/** The reports that the project's config asks for, once Vitest started. */
+let reports
+
+/** Uses `reporter` instead of the ones in the config. Vitest 5 forgets those when it gets others as an option. */
+const replaceReporters = reporter => ({
+  name: 'milon:reporters',
+  enforce: 'pre',
+  config(config) {
+    const test = (config.test ??= {})
+    reports ??= readReports(test)
+    test.reporters = [reporter]
+  },
+})
+
+function readReports({ reporters, outputFile }) {
+  const found = { junit: null, ignored: [] }
+  for (const entry of [reporters ?? []].flat()) {
+    const [reporter, options] = [entry].flat()
+    const name = typeof reporter === 'string' ? reporter : (reporter?.constructor?.name ?? 'custom')
+    const file = options?.outputFile ?? (typeof outputFile === 'string' ? outputFile : outputFile?.[name])
+    if (name === 'junit' && file) found.junit = file
+    else if (!PRINTERS.includes(name)) found.ignored.push(name)
+  }
+  return found
+}
+

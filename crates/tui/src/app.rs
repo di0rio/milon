@@ -239,6 +239,7 @@ impl App {
         Effect::Send(Command::Run {
             files: vec![],
             filters: self.filters.clone(),
+            changed: None,
             name_pattern: self.name_pattern.clone(),
             update: false,
         })
@@ -262,6 +263,7 @@ impl App {
         Some(Effect::Send(Command::Run {
             files,
             filters: self.filters.clone(),
+            changed: None,
             name_pattern: self.name_pattern.clone(),
             update: false,
         }))
@@ -411,17 +413,22 @@ impl App {
             failed: self.failure_count(),
             ..self.run.test_counts()
         });
-        let not_run = self.run.unfinished().count();
+        let not_run = self.not_run();
         match outcome {
-            _ if self.is_failing() => (Status::Failed, format!("{counts}  {time}")),
-            _ if not_run > 0 => (
-                Status::Skipped,
-                format!("{counts}  {} not run", plural(not_run, "file")),
-            ),
+            _ if self.is_failing() => {
+                let not_run = not_run.map_or(String::new(), |text| format!("  {text}"));
+                (Status::Failed, format!("{counts}{not_run}  {time}"))
+            }
+            _ if let Some(not_run) = not_run => (Status::Skipped, format!("{counts}  {not_run}")),
             Outcome::Interrupted => (Status::Skipped, format!("stopped after {time}")),
             Outcome::Passed => (Status::Passed, format!("{counts}  {time}")),
             Outcome::Failed => (Status::Failed, format!("{counts}  {time}")),
         }
+    }
+
+    pub fn not_run(&self) -> Option<String> {
+        let count = self.run.unfinished().count();
+        (count > 0).then(|| format!("{} not run", plural(count, "file")))
     }
 
     /// A rerun can pass while another file is still broken from before.
@@ -462,7 +469,7 @@ fn neighbour(at: Option<usize>, step: isize, count: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use milon_protocol::UnhandledError;
+    use milon_protocol::{Reports, UnhandledError};
 
     use super::*;
 
@@ -625,6 +632,18 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_does_not_hide_files_that_did_not_run() {
+        let mut app = App::default();
+        start(&mut app, &["a.test.ts", "b.test.ts"]);
+        finish(&mut app, "a.test.ts", &[("adds", Status::Failed)]);
+        end(&mut app, Outcome::Failed);
+        assert_eq!(
+            app.outcome(),
+            (Status::Failed, "1 failed  1 file not run  5ms".into())
+        );
+    }
+
+    #[test]
     fn forced_stop_blames_the_file_that_hangs() {
         let mut app = App::default();
         start(&mut app, &["a.test.ts", "stuck.test.ts"]);
@@ -639,6 +658,7 @@ mod tests {
             protocol: 1,
             engine: String::new(),
             engine_version: String::new(),
+            reports: Reports::default(),
         };
         assert_eq!(reruns(app.on_event(ready)), ["a.test.ts"]);
     }

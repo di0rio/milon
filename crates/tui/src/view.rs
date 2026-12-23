@@ -142,10 +142,7 @@ fn header<'a>(app: &App, context: &Context) -> Line<'a> {
             let text = match status {
                 Status::Failed => format!("{} failed", app.failure_count()),
                 Status::Passed => "All passed".into(),
-                Status::Skipped => match run.unfinished().count() {
-                    0 => "Stopped".into(),
-                    count => format!("{} not run", plural(count, "file")),
-                },
+                Status::Skipped => app.not_run().unwrap_or_else(|| "Stopped".into()),
             };
             let rest = summary(milon_core::state::Counts {
                 failed: 0,
@@ -154,6 +151,11 @@ fn header<'a>(app: &App, context: &Context) -> Line<'a> {
             let mut spans = lead(glyph, style, text);
             if counts.passed + counts.skipped + counts.flaky > 0 || status != Status::Failed {
                 spans.extend([gap(), Span::styled(rest, t.muted)]);
+            }
+            if status == Status::Failed
+                && let Some(not_run) = app.not_run()
+            {
+                spans.extend([gap(), Span::styled(not_run, t.muted)]);
             }
             spans.extend([gap(), Span::styled("watching for changes", t.muted)]);
             Line::from(spans)

@@ -7,7 +7,7 @@ use std::{
 };
 
 use milon_native::{Handle, Output};
-use milon_protocol::{Command, Event, Outcome};
+use milon_protocol::{Command, Event, Outcome, Settings};
 
 /// The next run: how it ended and the files in it.
 async fn next(engine: &mut Handle) -> (Outcome, Vec<String>) {
@@ -33,10 +33,18 @@ async fn outcome(engine: &mut Handle) -> Outcome {
     next(engine).await.0
 }
 
+fn watching() -> Settings {
+    Settings {
+        watch: true,
+        ..Settings::default()
+    }
+}
+
 fn run(filters: &[&str]) -> Command {
     Command::Run {
         files: vec![],
         filters: filters.iter().map(|&it| it.to_owned()).collect(),
+        changed: None,
         name_pattern: None,
         update: false,
     }
@@ -89,7 +97,7 @@ async fn a_new_file_runs_the_tests_whose_glob_lists_it() {
     let page = Page(&path);
     let _ = fs::remove_file(&path);
 
-    let mut engine = milon_native::start(&root, true);
+    let mut engine = milon_native::start(&root, watching());
     engine.commands.send(run(&[])).unwrap();
     assert_eq!(outcome(&mut engine).await, Outcome::Passed);
     fs::write(&path, "export default 2\n").unwrap();
@@ -108,7 +116,7 @@ async fn a_file_that_no_test_loads_does_not_end_the_watch() {
             ("n.ts", "export const n = 1\n"),
         ],
     );
-    let mut engine = milon_native::start(&project.0, true);
+    let mut engine = milon_native::start(&project.0, watching());
     engine.commands.send(run(&[])).unwrap();
     assert_eq!(outcome(&mut engine).await, Outcome::Passed);
     project.write("notes.txt", "hi\n");
@@ -132,7 +140,7 @@ async fn a_changed_config_decides_what_runs() {
             ("b.test.ts", PASSES),
         ],
     );
-    let mut engine = milon_native::start(&project.0, true);
+    let mut engine = milon_native::start(&project.0, watching());
     // A filter keeps the files of earlier runs.
     engine.commands.send(run(&["test"])).unwrap();
     assert_eq!(next(&mut engine).await.1, ["a.test.ts"]);
@@ -152,7 +160,7 @@ async fn a_config_saved_halfway_waits_for_the_next_save() {
             ("n.ts", "export const n = 1\n"),
         ],
     );
-    let mut engine = milon_native::start(&project.0, true);
+    let mut engine = milon_native::start(&project.0, watching());
     engine.commands.send(run(&[])).unwrap();
     assert_eq!(outcome(&mut engine).await, Outcome::Passed);
     project.write("vitest.config.mjs", "export default { test: {\n");
@@ -193,9 +201,36 @@ async fn a_new_test_runs_under_a_filter_with_a_dot() {
             ("src/a.test.ts", PASSES),
         ],
     );
-    let mut engine = milon_native::start(&project.0, true);
+    let mut engine = milon_native::start(&project.0, watching());
     engine.commands.send(run(&["./src"])).unwrap();
     assert_eq!(next(&mut engine).await.1, ["src/a.test.ts"]);
     project.write("src/b.test.ts", PASSES);
     assert_eq!(next(&mut engine).await.1, ["src/b.test.ts"]);
+}
+
+#[tokio::test]
+async fn bail_does_not_reach_the_next_run() {
+    let fails = "import { it } from 'vitest'\nit('fails', () => { throw new Error('no') })\nit('comes after', () => {})\n";
+    let project = Project::new(
+        "bail",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { maxWorkers: 1 } }\n",
+            ),
+            ("a.test.ts", fails),
+            ("b.test.ts", fails),
+        ],
+    );
+    let settings = Settings {
+        bail: Some(1),
+        ..watching()
+    };
+    let mut engine = milon_native::start(&project.0, settings);
+    engine.commands.send(run(&[])).unwrap();
+    let (outcome, files) = next(&mut engine).await;
+    assert_eq!((outcome, files.len()), (Outcome::Failed, 1));
+    // The same process runs it again.
+    project.write(&files[0], PASSES);
+    assert_eq!(next(&mut engine).await, (Outcome::Passed, files));
 }

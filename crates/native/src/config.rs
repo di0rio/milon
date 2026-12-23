@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use milon_protocol::Reports;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -11,8 +12,7 @@ pub struct Config {
     /// The answer depends only on what the fingerprint covers.
     pub cacheable: bool,
     pub coverage: bool,
-    /// It asks for a report file, such as JUnit.
-    pub output_file: bool,
+    pub reports: Reports,
     /// The folder of the installed `vitest` package.
     pub vitest: PathBuf,
     /// The config file and everything it imports.
@@ -20,6 +20,10 @@ pub struct Config {
     /// The `globalSetup` files of the root and of every project.
     pub global_setup: Vec<PathBuf>,
     pub pass_with_no_tests: bool,
+    /// Files that affect every test, as globs. Without the ones that Vitest adds by itself.
+    pub rerun_triggers: Vec<String>,
+    /// How many failed tests end a run, or 0.
+    pub bail: usize,
     pub projects: Vec<Project>,
 }
 

@@ -38,6 +38,7 @@ pub enum Order<'a> {
         env: &'a BTreeMap<String, Option<String>>,
         /// What `inject` returns.
         provided: &'a str,
+        bail: usize,
     },
     Run {
         file: &'a FileId,
@@ -51,6 +52,11 @@ pub enum Order<'a> {
         question: u64,
         modules: Vec<&'a Module>,
         target: Option<String>,
+    },
+    /// How many tests failed in this run, as far as the workers said.
+    Failures {
+        question: u64,
+        failures: usize,
     },
     /// These files changed on disk.
     Forget {
@@ -78,6 +84,14 @@ pub enum Reply {
         importer: Option<String>,
         question: u64,
     },
+    /// A test failed, and `bail` needs to know how many did before.
+    Failures {
+        question: u64,
+    },
+    /// That was the last failure that `bail` allows.
+    Bail,
+    /// The file was cut short, so it has no result.
+    Cut,
     Done {
         memory: u64,
         /// Something the file changed could not be put back.
