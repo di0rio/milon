@@ -681,16 +681,79 @@ fn failing_teardown_fails_the_run() {
 
 #[test]
 fn a_missed_coverage_threshold_fails_the_run() {
-    let output = milon("coverage", &[]);
-    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
-    assert!(stderr(&output).contains("does not meet global threshold"));
+    for engine in ENGINES {
+        let output = milon("coverage", &[engine]);
+        let errors = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{engine} {errors}");
+        assert!(
+            errors.contains("does not meet global threshold"),
+            "{engine} {errors}"
+        );
+        assert!(!errors.contains("warning"), "{engine} {errors}");
+    }
 }
 
 #[test]
 fn coverage_can_be_asked_for() {
-    let output = milon("basic", &["--coverage", "pass"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stdout(&output).contains("% Stmts"), "{}", stdout(&output));
+    for engine in ENGINES {
+        let output = milon("basic", &[engine, "--coverage", "pass"]);
+        let (text, errors) = (stdout(&output), stderr(&output));
+        assert_eq!(output.status.code(), Some(0), "{engine} {errors}");
+        assert!(text.contains("% Stmts"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn both_engines_measure_the_same_coverage() {
+    let [vitest, native] = ENGINES.map(|engine| {
+        let folder = format!("{FIXTURES}coverage-cases/coverage/{engine}");
+        let output = command("coverage-cases")
+            .args([engine, "--coverage"])
+            .env("REPORT", &folder)
+            .output()
+            .unwrap();
+        let errors = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {errors}");
+        assert_eq!(errors, "", "{engine}");
+        let report = std::fs::read(format!("{folder}/coverage-final.json")).unwrap();
+        serde_json::from_slice::<Value>(&report).unwrap()
+    });
+    assert_eq!(counts(&vitest), counts(&native));
+    assert!(counts(&native).iter().any(|it| it.contains("no-test.ts")));
+}
+
+/// Where everything in a coverage report starts and how often it ran. Where it ends can differ,
+/// because the two compilers do not map the same positions.
+fn counts(report: &Value) -> BTreeSet<String> {
+    let mut counts = BTreeSet::new();
+    for (path, file) in report.as_object().unwrap() {
+        for (kind, places) in [("s", "statementMap"), ("f", "fnMap"), ("b", "branchMap")] {
+            for (id, place) in file[places].as_object().unwrap() {
+                let start = [&place["start"], &place["loc"]["start"]];
+                let start = start.into_iter().find(|it| !it.is_null()).unwrap();
+                let (line, column) = (&start["line"], &start["column"]);
+                let count = &file[kind][id];
+                counts.insert(format!("{path} {kind} {line}:{column} {count}"));
+            }
+        }
+    }
+    counts
+}
+
+/// The report breaks after the tests, and what `globalSetup` started still has to stop.
+#[test]
+fn a_broken_coverage_report_fails_the_run_and_keeps_the_teardown() {
+    let output = milon("coverage-broken", &[]);
+    let (text, errors) = (stdout(&output), stderr(&output));
+    assert_eq!(output.status.code(), Some(1), "{text} {errors}");
+    assert!(text.contains("no-such-reporter"), "{text}");
+    assert!(text.contains("teardown ran"), "{text}");
+}
+
+#[test]
+fn coverage_with_istanbul_runs_in_vitest() {
+    let errors = stderr(&milon("coverage-istanbul", &[]));
+    assert!(errors.contains("coverage with istanbul"), "{errors}");
 }
 
 #[test]

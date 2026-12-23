@@ -12,6 +12,8 @@ pub struct Config {
     /// The answer depends only on what the fingerprint covers.
     pub cacheable: bool,
     pub coverage: bool,
+    /// Why only Vitest can measure the coverage of this project.
+    pub coverage_blocker: Option<String>,
     pub reports: Reports,
     /// The folder of the installed `vitest` package.
     pub vitest: PathBuf,

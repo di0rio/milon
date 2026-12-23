@@ -37,8 +37,6 @@ pub enum Kind {
     /// milon's own engine. Falls back to Vitest when the project needs something it lacks.
     Native,
     Vitest,
-    /// Only Vitest can measure it.
-    Coverage,
 }
 
 pub struct Engine {
@@ -66,8 +64,7 @@ enum Inner {
 impl Engine {
     pub fn start(kind: Kind, root: &Path, settings: Settings) -> io::Result<Self> {
         let inner = match kind {
-            Kind::Vitest => Inner::Process(Box::new(Process::vitest(root, &settings, false)?)),
-            Kind::Coverage => Inner::Process(Box::new(Process::vitest(root, &settings, true)?)),
+            Kind::Vitest => Inner::Process(Box::new(Process::vitest(root, &settings)?)),
             Kind::Native => Inner::Native {
                 handle: milon_native::start(root, settings.clone()),
                 root: root.to_owned(),
@@ -136,7 +133,7 @@ impl Engine {
         else {
             return Ok(());
         };
-        let mut process = Process::vitest(root, settings, false)?;
+        let mut process = Process::vitest(root, settings)?;
         // milon already saw one `Ready` and will not give its orders again.
         process.hide_ready = was_ready;
         let last_run = sent
@@ -207,12 +204,11 @@ struct Process {
 
 impl Process {
     /// Starts the Vitest installed in `root`.
-    fn vitest(root: &Path, settings: &Settings, coverage: bool) -> io::Result<Self> {
+    fn vitest(root: &Path, settings: &Settings) -> io::Result<Self> {
         let mut command = tokio::process::Command::new("node");
         command
             .args(["--input-type=module", "--eval", VITEST_ADAPTER])
             .arg(serde_json::to_string(settings)?)
-            .args(coverage.then_some("coverage"))
             .current_dir(root);
         Self::spawn(command)
     }

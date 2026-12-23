@@ -378,6 +378,13 @@ const server = {
     return failures + untold.length - 1
   },
   onCancel: () => send({ type: 'bail' }),
+  onAfterSuiteRun({ coverage, ...rest }) {
+    // Vitest 5 writes the file by itself.
+    const inline = typeof coverage !== 'string'
+    const path = inline ? `${setup.coverage}/${setup.worker}-${++lastQuestion}.json` : coverage
+    if (inline) writeFileSync(path, JSON.stringify(coverage))
+    send({ type: 'measured', measured: { ...rest, coverage: path, inline } })
+  },
   resolveSnapshotPath: path => `${dirname(path)}${sep}__snapshots__${sep}${path.slice(dirname(path).length + 1)}.snap`,
 }
 
@@ -744,6 +751,19 @@ function interop(namespace) {
   })
 }
 
+/**
+ * Vitest starts and stops counting for each file, because each one gets a new process. When it
+ * stops, V8 forgets the branches of all code that it compiled, and this process uses that code
+ * again. Without a stop, every result still begins at zero.
+ */
+async function countAllTheTime() {
+  const path = createRequire(`${vitestRoot}/dist/x.js`).resolve('@vitest/coverage-v8')
+  const { default: provider } = await import(pathToFileURL(path).href)
+  const start = provider.startCoverage.bind(provider)
+  provider.startCoverage = options => start({ ...options, isolate: false })
+  provider.stopCoverage = () => {}
+}
+
 async function init(message) {
   setup = message
   root = message.root
@@ -751,6 +771,7 @@ async function init(message) {
   const config = deserialize(Buffer.from(message.config, 'base64'))
   config.isolate = true
   config.bail = message.bail
+  config.coverage = { ...config.coverage, enabled: Boolean(message.coverage), coverageFilesDirectory: message.coverage }
   // Before anything loads and reads them.
   for (const [name, value] of Object.entries(message.env)) {
     if (value === null) delete process.env[name]
@@ -763,6 +784,7 @@ async function init(message) {
     : undefined
   ;[vitestWorker, vitestIndex] = await Promise.all([import(url('worker.js')), import(url('index.js')), warm])
   natives.set('vitest', vitestIndex)
+  if (message.coverage) await countAllTheTime()
   await loadPackages(message.packages)
   if (message.environment_package) loadEnvironment(message.environment_package)
   vitestWorker.init({

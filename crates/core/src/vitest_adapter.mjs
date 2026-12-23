@@ -19,7 +19,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, bail, shard } = JSON.parse(process.argv[1])
+const { watch, coverage, bail, shard } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -313,7 +313,7 @@ try {
   // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
   vitest = await createVitest(
     'test',
-    { root, watch, ...(bail !== null && { bail }), ...(process.argv.includes('coverage') && { coverage: { enabled: true } }) },
+    { root, watch, ...(bail !== null && { bail }), ...(coverage && { coverage: { enabled: true } }) },
     { plugins: [replaceReporters(reporter)] },
     { stdout: logStream('stdout'), stderr: logStream('stderr') },
   )

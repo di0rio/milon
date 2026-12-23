@@ -39,6 +39,8 @@ pub enum Order<'a> {
         /// What `inject` returns.
         provided: &'a str,
         bail: usize,
+        /// Where the coverage of each file goes, when it is measured.
+        coverage: Option<&'a Path>,
     },
     Run {
         file: &'a FileId,
@@ -64,6 +66,17 @@ pub enum Order<'a> {
     },
     Cancel,
     SavePackages,
+    /// These two are for the process of `coverage.mjs`.
+    Prepare {
+        vitest: String,
+    },
+    Report {
+        measured: &'a [serde_json::Value],
+        /// A file with the code that ran.
+        sources: &'a Path,
+        all_files: bool,
+        failed: bool,
+    },
 }
 
 #[derive(Deserialize)]
@@ -90,6 +103,14 @@ pub enum Reply {
     },
     /// That was the last failure that `bail` allows.
     Bail,
+    /// The coverage of one test file, for the provider.
+    Measured {
+        measured: serde_json::Value,
+    },
+    /// The coverage report is done. A missed threshold does not pass.
+    Covered {
+        passed: bool,
+    },
     /// The file was cut short, so it has no result.
     Cut,
     Done {
@@ -102,7 +123,6 @@ pub enum Reply {
     Broken {
         message: String,
     },
-    #[serde(skip)]
     Output {
         stream: Stream,
         text: String,
@@ -147,10 +167,15 @@ pub struct Worker {
     group: Option<nix::unistd::Pid>,
 }
 
-/// Puts the code of the workers in a file. As an argument it would not fit: Windows allows
+/// What runs the test files.
+pub const RUNNER: &str = include_str!("worker.mjs");
+
+/// What makes the coverage report.
+pub const COVERAGE: &str = concat!(include_str!("reports.mjs"), include_str!("coverage.mjs"));
+
+/// Puts the code of a worker in a file. As an argument it would not fit: Windows allows
 /// 32767 characters.
-pub fn script(cache: &Path) -> io::Result<PathBuf> {
-    let code = include_str!("worker.mjs");
+pub fn script(cache: &Path, code: &str) -> io::Result<PathBuf> {
     let mut hasher = FxBuildHasher.build_hasher();
     hasher.write(code.as_bytes());
     // Another version of milon can be running in the same project.

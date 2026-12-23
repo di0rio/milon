@@ -12,6 +12,7 @@ use milon_protocol::{
     Command, Event, FileId, Outcome, PROTOCOL_VERSION, Settings, Shard, Status, TestError, Timings,
     UnhandledError,
 };
+use rayon::prelude::*;
 use regex::Regex;
 use rustc_hash::FxHashSet;
 use sha1::{Digest, Sha1};
@@ -25,7 +26,7 @@ use crate::{
     probe::{self, Failure},
     resolve::{PackageResolver, Target},
     setup::{HOST, Host, Setup},
-    transform::Request,
+    transform::{self, Request},
     watch::Watcher,
     worker::{self, Job, Order, Reply, Worker},
 };
@@ -76,8 +77,26 @@ struct Run {
     update: bool,
     /// There was no file to run.
     empty: bool,
+    /// No filter left anything out, so files without a test count as not covered.
+    all_files: bool,
+    /// The tests are done, and the coverage report is not.
+    reporting: bool,
     /// Set when the user cancelled. Whatever still runs then is killed.
     stop_at: Option<Instant>,
+}
+
+struct Coverage {
+    /// Holds what the workers measured until the report is done.
+    folder: PathBuf,
+    /// Runs `coverage.mjs`.
+    reporter: Option<Worker>,
+    measured: Vec<serde_json::Value>,
+}
+
+impl Drop for Coverage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
 }
 
 struct Selection {
@@ -120,6 +139,8 @@ pub struct Session {
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
     watcher: Option<Watcher>,
+    /// Present when it is measured.
+    coverage: Option<Coverage>,
     /// There are tests, but `selection.changed` can leave out all of them.
     unaffected: bool,
     /// The config on disk does not load, so `config` is an older one.
@@ -198,8 +219,21 @@ impl Session {
         let config = probe::read(&root, &cache)
             .await
             .map_err(|(Failure::Unsupported(reason) | Failure::Broken(reason))| reason)?;
-        if config.coverage && !settings.watch {
-            return Err("coverage".into());
+        let measures = !settings.watch && (settings.coverage || config.coverage);
+        if measures {
+            if let Some(blocker) = &config.coverage_blocker {
+                return Err(blocker.clone());
+            }
+            const PROVIDER: &str = "@vitest/coverage-v8";
+            let vitest = config.vitest.join("dist/index.js");
+            let resolver = PackageResolver::default();
+            if resolver
+                .resolve(&vitest, Request::Import, PROVIDER)
+                .is_none()
+            {
+                // Vitest explains how to install it.
+                return Err(format!("coverage without {PROVIDER}"));
+            }
         }
         let matchers = matchers(&config)?;
         let durations = fs::read(cache.join("durations.json"))
@@ -208,6 +242,11 @@ impl Session {
             .unwrap_or_default();
         let (sender, replies) = mpsc::unbounded_channel();
         Ok(Self {
+            coverage: measures.then(|| Coverage {
+                folder: cache.join(format!("coverage-{}", std::process::id())),
+                reporter: None,
+                measured: vec![],
+            }),
             watcher: settings.watch.then(Watcher::default),
             root,
             cache,
@@ -258,7 +297,7 @@ impl Session {
             engine_version: env!("CARGO_PKG_VERSION").into(),
             reports: self.config.reports.clone(),
         });
-        if self.config.coverage {
+        if self.config.coverage && self.settings.watch {
             self.emit(Event::Warning {
                 message: "Coverage is measured only by `milon run`.".into(),
             });
@@ -477,6 +516,9 @@ impl Session {
                 self.add_worker(plan[0].kind.clone())?;
             }
         }
+        if !plan.is_empty() {
+            self.start_reporter()?;
+        }
         // It runs next to the workers, which wait for its answer.
         if !plan.is_empty()
             && !self.config.global_setup.is_empty()
@@ -525,6 +567,8 @@ impl Session {
             errors: Vec::new(),
             update,
             empty,
+            all_files: complete && self.selection.filters.is_empty(),
+            reporting: false,
             stop_at: None,
         });
         self.assign()
@@ -611,7 +655,7 @@ impl Session {
         let id = self.next_worker;
         self.next_worker += 1;
         let exec_argv = &self.config.projects[kind.0].exec_argv;
-        let script = worker::script(&self.cache)
+        let script = worker::script(&self.cache, worker::RUNNER)
             .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
         let worker = Worker::start(id, kind, &self.root, exec_argv, &script, &self.sender)
             .map_err(|error| format!("Node.js did not start ({error})"))?;
@@ -647,8 +691,117 @@ impl Session {
                 env: &setup.env,
                 provided,
                 bail,
+                coverage: self.coverage.as_ref().map(|it| it.folder.as_path()),
             });
             worker.told = true;
+        }
+    }
+
+    /// Node and Vitest start next to the tests, because the report needs them right after.
+    fn start_reporter(&mut self) -> Result<(), String> {
+        let id = self.next_worker;
+        let Some(coverage) = &mut self.coverage else {
+            return Ok(());
+        };
+        self.next_worker += 1;
+        let cache = |error| format!("a cache folder that cannot be written ({error})");
+        fs::create_dir_all(&coverage.folder).map_err(cache)?;
+        let script = worker::script(&self.cache, worker::COVERAGE).map_err(cache)?;
+        let kind = (0, "coverage".to_owned());
+        let reporter = Worker::start(id, kind, &self.root, &[], &script, &self.sender)
+            .map_err(|error| format!("Node.js did not start ({error})"))?;
+        reporter.send(&Order::Prepare {
+            vitest: slashes(&self.config.vitest),
+        });
+        coverage.reporter = Some(reporter);
+        Ok(())
+    }
+
+    /// Asks for the report once all tests ran. Returns whether the run has to wait for it.
+    fn report_coverage(&mut self, run: &mut Run) -> bool {
+        if run.reporting {
+            return true;
+        }
+        if run.stop_at.is_some() {
+            return false;
+        }
+        let Some(Coverage {
+            folder,
+            reporter: Some(reporter),
+            measured,
+        }) = &self.coverage
+        else {
+            return false;
+        };
+        let sources: Vec<_> = self
+            .graphs
+            .iter()
+            .map(|(&(project, dom), graph)| {
+                let modules: BTreeMap<_, _> = graph
+                    .modules()
+                    .collect::<Vec<_>>()
+                    .into_par_iter()
+                    .map(|it| {
+                        let map = transform::map_of_own_code(&it.code, &it.map);
+                        (&it.id, (&it.code, map))
+                    })
+                    .collect();
+                serde_json::json!({
+                    "project": self.config.projects[project].name.as_deref().unwrap_or(""),
+                    "environment": if dom { "client" } else { "ssr" },
+                    "modules": modules,
+                })
+            })
+            .collect();
+        let path = folder.join("sources.json");
+        let text = serde_json::to_vec(&sources).expect("text is always valid JSON");
+        // Without this file, the reporter explains what is missing.
+        let _ = fs::write(&path, text);
+        reporter.send(&Order::Report {
+            measured,
+            sources: &path,
+            all_files: run.all_files,
+            failed: run.failures > 0,
+        });
+        run.reporting = true;
+        true
+    }
+
+    fn reporter_said(&mut self, reply: Reply) {
+        let (passed, problem) = match reply {
+            Reply::Output { stream, text } => {
+                return self.emit(Event::Log {
+                    stream,
+                    text,
+                    file: None,
+                });
+            }
+            Reply::Covered { passed } => (passed, None),
+            Reply::Broken { message } => (false, Some(message)),
+            Reply::Exited => (false, Some("Its process ended too early.".into())),
+            _ => return,
+        };
+        // The folder stays, because workers can still write to it.
+        if let Some(coverage) = &mut self.coverage {
+            coverage.reporter = None;
+        }
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
+        run.failed |= !passed;
+        run.errors.extend(problem.map(|message| UnhandledError {
+            path: None,
+            error: TestError {
+                name: "Coverage failed".into(),
+                message,
+                diff: None,
+                stack: vec![],
+            },
+        }));
+        if run.reporting {
+            self.finish(run);
+        } else {
+            self.run = Some(run);
         }
     }
 
@@ -693,7 +846,11 @@ impl Session {
 
         let busy = self.workers.iter().filter(|it| it.job.is_some()).count();
         if run.queue.is_empty() && busy == 0 {
-            self.finish(run);
+            if self.report_coverage(&mut run) {
+                self.run = Some(run);
+            } else {
+                self.finish(run);
+            }
             return Ok(());
         }
         // Some file can still wait for a kind of worker that nobody has.
@@ -733,6 +890,10 @@ impl Session {
     }
 
     fn finish(&mut self, run: Run) {
+        // Nothing waits for a report any more, and it would show up during the teardown.
+        if let Some(coverage) = &mut self.coverage {
+            coverage.reporter = None;
+        }
         let ignore = self
             .config
             .projects
@@ -755,7 +916,9 @@ impl Session {
         if let Ok(text) = serde_json::to_vec(&self.durations) {
             let _ = pack::write(&self.cache.join("durations.json"), &text);
         }
+        // Code that V8 compiled while it was counting is slower.
         if !self.compiled
+            && self.coverage.is_none()
             && !self.workers.iter().any(|it| self.saving == Some(it.id))
             && let Some(worker) = self.workers.iter().find(|it| it.ready)
         {
@@ -885,6 +1048,9 @@ impl Session {
         let Some(run) = &mut self.run else { return };
         run.stop_at
             .get_or_insert_with(|| Instant::now() + CANCEL_GRACE);
+        if run.reporting {
+            return self.abandon();
+        }
         self.stop_early();
     }
 
@@ -929,6 +1095,15 @@ impl Session {
         if id == HOST {
             return self.host_said(reply);
         }
+        if let Some(Coverage {
+            reporter: Some(reporter),
+            ..
+        }) = &self.coverage
+            && reporter.id == id
+        {
+            self.reporter_said(reply);
+            return Ok(());
+        }
         // Late words from a worker that was dropped.
         let Some(index) = self.workers.iter().position(|it| it.id == id) else {
             return Ok(());
@@ -956,6 +1131,11 @@ impl Session {
                 worker.send(&Order::Failures { question, failures });
             }
             Reply::Bail => self.stop_early(),
+            Reply::Measured { measured } => {
+                if let Some(coverage) = &mut self.coverage {
+                    coverage.measured.push(measured);
+                }
+            }
             Reply::Cut => {
                 if let Some(job) = &worker.job {
                     let file = job.file.clone();
@@ -984,7 +1164,8 @@ impl Session {
                     "The Node.js process ended while this file was running.",
                 );
             }
-            Reply::Setup { .. }
+            Reply::Covered { .. }
+            | Reply::Setup { .. }
             | Reply::SetupFailed { .. }
             | Reply::SetupWatches
             | Reply::HostExited { .. } => {}

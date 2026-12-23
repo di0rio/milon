@@ -82,7 +82,7 @@ struct Options {
     #[arg(long, value_enum, default_value_t, value_name = "NAME")]
     engine: EngineName,
 
-    /// Run once and measure coverage, with Vitest's own engine
+    /// Run once and measure coverage
     #[arg(long)]
     coverage: bool,
 
@@ -156,12 +156,12 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         return Err(format!("{} is not a folder", root.display()));
     }
     let kind = match options.engine {
-        _ if options.coverage => Kind::Coverage,
         EngineName::Native => Kind::Native,
         EngineName::Vitest => Kind::Vitest,
     };
     let settings = Settings {
         watch,
+        coverage: options.coverage,
         bail: options.bail,
         shard: options.shard,
     };

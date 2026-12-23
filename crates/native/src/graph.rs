@@ -155,6 +155,10 @@ impl Graph {
         self.modules.get(id)
     }
 
+    pub fn modules(&self) -> impl Iterator<Item = &Module> {
+        self.modules.values().map(Arc::as_ref)
+    }
+
     /// The files that `entries` load, themselves included.
     pub fn reachable(&self, entries: impl IntoIterator<Item = String>) -> FxHashSet<&str> {
         let mut seen = FxHashSet::default();
