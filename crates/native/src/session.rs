@@ -48,7 +48,7 @@ const IDLE_WORKERS: usize = 4;
 /// Editors write a file in several steps.
 const SETTLE: Duration = Duration::from_millis(40);
 
-const JSDOM: &str = "jsdom";
+const DOM: [&str; 2] = ["jsdom", "happy-dom"];
 
 /// About what a worker needs before its first test.
 const WORKER_START_MS: f64 = 300.0;
@@ -152,14 +152,14 @@ pub struct Session {
     /// Runs `globalSetup`, and its teardown at the end.
     host: Option<Host>,
     setup: Option<Setup>,
-    /// Vitest's own jsdom, once a test needs it.
-    jsdom: Option<String>,
+    /// The copies of [`DOM`] that Vitest finds, once a test needs them.
+    dom: BTreeMap<&'static str, String>,
     /// Orders that arrived during a teardown.
     later: VecDeque<Command>,
 }
 
 fn has_dom(environment: &str) -> bool {
-    matches!(environment, "jsdom" | "happy-dom")
+    DOM.contains(&environment)
 }
 
 fn matchers(config: &Config) -> Result<Vec<Arc<Matcher>>, String> {
@@ -277,7 +277,7 @@ impl Session {
             saving: None,
             host: None,
             setup: None,
-            jsdom: None,
+            dom: BTreeMap::new(),
             later: VecDeque::new(),
         })
     }
@@ -601,13 +601,14 @@ impl Session {
 
     fn prepare_packages(&mut self) -> Result<(), String> {
         let mut entries: Vec<_> = self.graphs.values().flat_map(Graph::packages).collect();
-        if self.known.values().any(|it| it.kind.1 == JSDOM) {
-            if self.jsdom.is_none() {
+        for name in DOM {
+            if !self.dom.contains_key(name) && self.known.values().any(|it| it.kind.1 == name) {
                 let vitest = self.config.vitest.join("dist/index.js");
-                self.jsdom = PackageResolver::default().resolve(&vitest, Request::Import, JSDOM);
+                let path = PackageResolver::default().resolve(&vitest, Request::Import, name);
+                self.dom.extend(path.map(|path| (name, path)));
             }
-            entries.extend(self.jsdom.clone());
         }
+        entries.extend(self.dom.values().cloned());
         entries.sort();
         entries.dedup();
         let packages = pack::prepare(&self.cache, &entries)
@@ -685,7 +686,7 @@ impl Session {
                 vitest: slashes(&self.config.vitest),
                 major: self.config.major(),
                 environment: &worker.kind.1,
-                environment_package: self.jsdom.as_deref().filter(|_| worker.kind.1 == JSDOM),
+                environment_package: self.dom.get(worker.kind.1.as_str()).map(String::as_str),
                 config: &project.config,
                 packages: &self.packages,
                 env: &setup.env,
@@ -920,7 +921,13 @@ impl Session {
         if !self.compiled
             && self.coverage.is_none()
             && !self.workers.iter().any(|it| self.saving == Some(it.id))
-            && let Some(worker) = self.workers.iter().find(|it| it.ready)
+            // The one that used the most code leaves the most of it compiled, and a DOM is more than
+            // the packages of most tests.
+            && let Some(worker) = self
+                .workers
+                .iter()
+                .filter(|it| it.ready)
+                .max_by_key(|it| (has_dom(&it.kind.1), it.sent.len()))
         {
             worker.send(&Order::SavePackages);
             self.saving = Some(worker.id);
@@ -1307,7 +1314,7 @@ impl Session {
         self.broken = false;
         self.matchers = matchers(&config)?;
         self.config = config;
-        self.jsdom = None;
+        self.dom.clear();
         self.graphs.clear();
         self.abandon();
         // They point at projects by position, and those can be others now.
