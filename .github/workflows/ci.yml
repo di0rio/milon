@@ -4,9 +4,12 @@ on:
   push:
     branches: [main, 'feat/**']
   pull_request:
+  # Releases run the same checks.
+  workflow_call:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # A release must not cancel the CI of the same branch.
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
