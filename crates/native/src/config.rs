@@ -11,8 +11,6 @@ pub struct Config {
     pub version: String,
     /// The answer depends only on what the fingerprint covers.
     pub cacheable: bool,
-    /// It has values of variables, which can be secrets.
-    pub loads_env: bool,
     pub coverage: bool,
     /// Why only Vitest can measure the coverage of this project.
     pub coverage_blocker: Option<String>,

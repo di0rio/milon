@@ -440,9 +440,10 @@ fn a_ci_keeps_no_values_of_variables() {
         folder.unwrap().path().join("config.json").is_file()
     };
     let token = ("VITE_TOKEN", "secret");
-    assert!(kept(&[("CI", "1")]));
     assert!(kept(&[token]));
+    // Also takes away the one that was there.
     assert!(!kept(&[("CI", "1"), token]));
+    assert!(!kept(&[("CI", "1")]));
     std::fs::remove_dir_all(&cache).unwrap();
 }
 
