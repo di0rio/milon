@@ -180,7 +180,8 @@ pub fn script(cache: &Path, code: &str) -> io::Result<PathBuf> {
     hasher.write(code.as_bytes());
     // Another version of milon can be running in the same project.
     let path = cache.join(format!("worker-{:016x}.mjs", hasher.finish()));
-    if !path.is_file() {
+    // Node.js runs this file, so its name alone is not enough.
+    if !std::fs::read(&path).is_ok_and(|old| old == code.as_bytes()) {
         std::fs::create_dir_all(cache)?;
         pack::write(&path, code.as_bytes())?;
     }
@@ -317,5 +318,21 @@ pub(crate) async fn read(
     // The `globalSetup` process reports its exit by itself.
     if stream == Stream::Stdout && worker != crate::setup::HOST {
         let _ = replies.send((worker, Reply::Exited));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_script_that_something_changed_is_written_again() {
+        let cache = std::env::temp_dir().join(format!("milon-script-{}", std::process::id()));
+        let path = script(&cache, "the code").unwrap();
+        std::fs::write(&path, "other code").unwrap();
+        let again = script(&cache, "the code").unwrap();
+        let text = std::fs::read_to_string(&again).unwrap();
+        std::fs::remove_dir_all(&cache).unwrap();
+        assert_eq!((again, text.as_str()), (path, "the code"));
     }
 }
