@@ -1,8 +1,8 @@
 // Runs inside Node, started by engine.rs with the project root as the working directory.
 // Translates the Vitest Node API into the milon protocol (crates/protocol).
 import { createHash } from 'node:crypto'
-import { existsSync, writeFileSync } from 'node:fs'
-import { relative, resolve } from 'node:path'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { dirname, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'

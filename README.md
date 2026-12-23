@@ -137,6 +137,15 @@ For the test page of your CI, `milon run --junit report.xml` writes a JUnit repo
 
 To split a run between machines, give each one a part: `milon run --shard 1/3`, `2/3` and `3/3`. Together they run every file once. The files are divided like in Vitest, by name and not by how long they take.
 
+To get one result at the end, keep each part with `--save` and put them together:
+
+```sh
+milon run --shard 1/3 --save parts --coverage   # on each machine, with its own part
+milon merge parts --junit report.xml            # at the end, with the files of all parts
+```
+
+`milon merge` prints one summary, writes one coverage report and checks the coverage thresholds. It fails when a test failed or when a part is missing. Saving a part again starts a new run, and removes the old parts from that folder.
+
 The first run in a project compiles the packages. Keep the folder between CI runs, and the next ones skip that:
 
 ```yaml

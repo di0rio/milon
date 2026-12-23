@@ -386,11 +386,6 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
         junit::write(&path, &state)
             .map_err(|error| format!("could not write {}: {error}", path.display()))
     });
-    let written = written.and_then(|()| match &args.save {
-        Some(folder) => merge::save(folder, args.shard, &events)
-            .map_err(|error| format!("cannot write to {}: {error}", folder.display())),
-        None => Ok(()),
-    });
 
     engine.request_shutdown().await;
     let mut slow = pin!(tokio::time::sleep(SLOW_TEARDOWN));
@@ -418,6 +413,13 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     }
 
     written?;
+    // Not before the teardown. When that fails, `milon merge` must miss this part.
+    if let Some(folder) = &args.save
+        && (outcome != Outcome::Passed || engine.exited_cleanly())
+    {
+        merge::save(folder, args.shard, &events)
+            .map_err(|error| format!("cannot write to {}: {error}", folder.display()))?;
+    }
     if state.files.is_empty() && outcome == Outcome::Failed {
         return Err(match args.shard {
             Some(_) => {

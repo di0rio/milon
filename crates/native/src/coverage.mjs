@@ -1,6 +1,7 @@
 // Makes the coverage report with the project's own provider, in a process of its own that
 // starts together with the tests. `reports.mjs` goes in front of it.
-import { readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { stripVTControlCharacters } from 'node:util'

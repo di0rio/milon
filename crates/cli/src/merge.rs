@@ -34,24 +34,38 @@ fn name(shard: Option<Shard>, kind: &str) -> String {
     format!("milon-{index}-{count}.{kind}")
 }
 
+/// The first line of a part.
+fn head(shard: Option<Shard>, measured: bool) -> String {
+    let (index, count) = shard.map_or((1, 1), |it| (it.index, it.count));
+    json!({ "index": index, "count": count, "coverage": measured }).to_string()
+}
+
 /// Makes room for this part. Returns the file for its coverage.
 pub fn prepare(folder: &Path, shard: Option<Shard>) -> io::Result<PathBuf> {
     fs::create_dir_all(folder)?;
     let folder = real_path(folder)?;
-    let coverage = folder.join(name(shard, "coverage.json"));
-    // Those of an earlier run must not count, when this one does not get to its end.
-    for path in [&coverage, &folder.join(name(shard, "jsonl"))] {
-        match fs::remove_file(path) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
+    let part = folder.join(name(shard, "jsonl"));
+    if part.is_file() {
+        // A second run started, and the parts of the first one must not count in it.
+        for entry in fs::read_dir(&folder)? {
+            let path = entry?.path();
+            let file = path.file_name().unwrap_or_default().to_string_lossy();
+            if file.starts_with("milon-")
+                && (file.ends_with(".jsonl") || file.ends_with(".coverage.json"))
+            {
+                fs::remove_file(&path)?;
+            }
         }
     }
-    Ok(coverage)
+    // Without results, so that `milon merge` knows when this part does not get to its end.
+    fs::write(part, head(shard, false))?;
+    Ok(folder.join(name(shard, "coverage.json")))
 }
 
 pub fn save(folder: &Path, shard: Option<Shard>, events: &[Event]) -> io::Result<()> {
-    let (index, count) = shard.map_or((1, 1), |it| (it.index, it.count));
-    let mut text = json!({ "index": index, "count": count }).to_string();
+    // The folder of the coverage report can hold this one, and is emptied before the tests.
+    fs::create_dir_all(folder)?;
+    let mut text = head(shard, folder.join(name(shard, "coverage.json")).is_file());
     for event in events {
         text += "\n";
         text += &serde_json::to_string(event)?;
@@ -62,7 +76,24 @@ pub fn save(folder: &Path, shard: Option<Shard>, events: &[Event]) -> io::Result
 struct Part {
     index: usize,
     count: usize,
+    /// Whether it kept its coverage in a file of its own.
+    measured: bool,
     events: Vec<Event>,
+}
+
+impl Part {
+    /// There can be more parts than files.
+    fn has_files(&self) -> bool {
+        self.events
+            .iter()
+            .any(|event| matches!(event, Event::RunStarted { files, .. } if !files.is_empty()))
+    }
+
+    fn passed(&self) -> bool {
+        self.events.iter().any(|event| {
+            matches!(event, Event::RunFinished { outcome, .. } if *outcome == Outcome::Passed)
+        })
+    }
 }
 
 fn read(path: &Path) -> Result<Part, String> {
@@ -76,6 +107,7 @@ fn read(path: &Path) -> Result<Part, String> {
     Ok(Part {
         index: number("index").ok_or_else(|| wrong(&"it is not from --save"))?,
         count: number("count").ok_or_else(|| wrong(&"it is not from --save"))?,
+        measured: head["coverage"] == true,
         events: events.map_err(|error| wrong(&error))?,
     })
 }
@@ -112,14 +144,13 @@ fn read_all(folder: &Path) -> Result<Vec<Part>, String> {
 /// The same events as if one engine had run all parts.
 fn replay(parts: Vec<Part>) -> Result<(RunState, Outcome, f64), String> {
     let mut state = RunState::default();
+    // No file is fine with `--changed` or `passWithNoTests`, where the parts passed too.
+    let nothing_to_run = parts.iter().any(Part::passed);
     let (mut worst, mut longest) = (Outcome::Passed, 0.0_f64);
     let mut problems: Vec<UnhandledError> = vec![];
     for (at, part) in parts.into_iter().enumerate() {
         let mut ended = false;
-        let has_files = part
-            .events
-            .iter()
-            .any(|event| matches!(event, Event::RunStarted { files, .. } if !files.is_empty()));
+        let has_files = part.has_files();
         for mut event in part.events {
             match &mut event {
                 Event::RunStarted { joins, .. } => *joins |= at > 0,
@@ -130,7 +161,6 @@ fn replay(parts: Vec<Part>) -> Result<(RunState, Outcome, f64), String> {
                 } => {
                     ended = true;
                     longest = longest.max(*duration_ms);
-                    // There can be more parts than files.
                     let empty = !has_files && errors.is_empty();
                     worst = match (worst, *outcome) {
                         (Outcome::Interrupted, _) | (_, Outcome::Interrupted) => {
@@ -152,7 +182,7 @@ fn replay(parts: Vec<Part>) -> Result<(RunState, Outcome, f64), String> {
             return Err(format!("part {}/{} did not finish", part.index, part.count));
         }
     }
-    if state.files.is_empty() {
+    if state.files.is_empty() && !nothing_to_run {
         return Err("no test files found in any part".into());
     }
     state.apply(&Event::RunFinished {
@@ -163,32 +193,47 @@ fn replay(parts: Vec<Part>) -> Result<(RunState, Outcome, f64), String> {
     Ok((state, worst, longest))
 }
 
+/// The coverage files to put together. Without one of them, thresholds would count too little.
+fn coverage(folder: &Path, parts: &[Part]) -> Result<Vec<PathBuf>, String> {
+    let mut files = vec![];
+    if !parts.iter().any(|part| part.measured) {
+        return Ok(files);
+    }
+    for part in parts {
+        let (index, count) = (part.index, part.count);
+        if part.measured {
+            let path = folder.join(name(Some(Shard { index, count }), "coverage.json"));
+            files.push(real_path(&path).map_err(|error| {
+                format!("cannot read the coverage in {}: {error}", path.display())
+            })?);
+        } else if part.has_files() && part.passed() {
+            return Err(format!(
+                "part {index}/{count} has no coverage, but others do. Run every part with --coverage"
+            ));
+        } else if part.has_files() {
+            // Parts that failed leave none, unless `coverage.reportOnFailure` is set.
+            report::note("No coverage report, because a part that failed did not keep its own.");
+            return Ok(vec![]);
+        }
+    }
+    Ok(files)
+}
+
 pub async fn merge(args: Merge) -> Result<u8, String> {
     let parts = read_all(&args.folder)?;
-    let coverage: Vec<_> = parts
-        .iter()
-        .map(|part| {
-            let shard = Shard {
-                index: part.index,
-                count: part.count,
-            };
-            args.folder.join(name(Some(shard), "coverage.json"))
-        })
-        .collect();
+    let files = coverage(&args.folder, &parts)?;
     let (state, outcome, duration) = replay(parts)?;
-    report::summary(&state, duration);
+    if state.files.is_empty() {
+        report::note("Nothing ran: no part had a test file to run.");
+    } else {
+        report::summary(&state, duration);
+    }
     if let Some(path) = &args.junit {
         junit::write(path, &state)
             .map_err(|error| format!("could not write {}: {error}", path.display()))?;
     }
-    let measured: Vec<_> = coverage.iter().filter(|path| path.is_file()).collect();
     let mut covered = true;
-    if measured.len() == coverage.len() {
-        let files = measured
-            .iter()
-            .map(|path| real_path(path))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| format!("cannot read the coverage: {error}"))?;
+    if !files.is_empty() {
         let mut options = serde_json::Map::new();
         if let Some(config) = args.config {
             options.insert("config".into(), config.into());
@@ -197,9 +242,6 @@ pub async fn merge(args: Merge) -> Result<u8, String> {
             report::progress(&event, &state);
         })
         .await?;
-    } else if !measured.is_empty() {
-        // Parts that failed leave none, unless `coverage.reportOnFailure` is set.
-        report::note("No coverage report, because some parts did not measure it.");
     }
     Ok(match outcome {
         Outcome::Passed if covered => 0,

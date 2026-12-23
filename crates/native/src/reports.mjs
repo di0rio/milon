@@ -31,4 +31,8 @@ function readReports({ reporters, outputFile }) {
 
 
 /** For `milon merge`, instead of a report that knows only one part. */
-const saveCoverage = (file, coverage) => writeFileSync(file, JSON.stringify({ root: process.cwd(), coverage }))
+function saveCoverage(file, coverage) {
+  // Vitest empties the folder of the report, which can hold this one.
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, JSON.stringify({ root: process.cwd(), coverage }))
+}

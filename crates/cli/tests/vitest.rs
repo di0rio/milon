@@ -1642,6 +1642,73 @@ fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
 }
 
 #[test]
+fn parts_of_an_older_run_do_not_count() {
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let it = project("old-parts", &[("a.test.js", test), ("b.test.js", test)]);
+    let folder = std::path::PathBuf::from(it.path("parts"));
+    let save = format!("--save={}", folder.display());
+    let part = |shard: &str| milon(&it.0, &[shard, &save]).status.code();
+    assert_eq!([part("--shard=1/2"), part("--shard=2/2")], [Some(0); 2]);
+    assert_eq!(merge(&it.0, &folder, "").status.code(), Some(0));
+    assert_eq!(part("--shard=1/2"), Some(0));
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("part 2/2 is missing"));
+}
+
+#[test]
+fn a_part_whose_teardown_failed_did_not_finish() {
+    for engine in ENGINES {
+        let folder = std::env::temp_dir().join(format!("milon-td{engine}-{}", std::process::id()));
+        let save = format!("--save={}", folder.display());
+        let output = milon("failing-teardown", &[engine, &save]);
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+        let output = merge("failing-teardown", &folder, "");
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(output.status.code(), Some(2), "{engine}");
+        let errors = stderr(&output);
+        assert!(errors.contains("part 1/1 did not finish"), "{errors}");
+    }
+}
+
+#[test]
+fn parts_without_anything_to_run_pass() {
+    let config = "export default { test: { passWithNoTests: true } }";
+    let it = project("empty-parts", &[("vitest.config.mjs", config)]);
+    let folder = std::path::PathBuf::from(it.path("parts"));
+    let save = format!("--save={}", folder.display());
+    for shard in ["--shard=1/2", "--shard=2/2"] {
+        assert_eq!(milon(&it.0, &[shard, &save]).status.code(), Some(0));
+    }
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+}
+
+#[test]
+fn parts_can_be_inside_the_folder_of_the_coverage() {
+    for engine in ENGINES {
+        let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+        let it = project(&format!("inside{engine}"), &[("a.test.js", test)]);
+        let folder = std::path::PathBuf::from(it.path("coverage/parts"));
+        let save = format!("--save={}", folder.display());
+        let output = milon(&it.0, &[engine, "--coverage", &save]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stderr(&output)
+        );
+        let output = merge(&it.0, &folder, "");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn require_gives_the_same_packages_as_import() {
     let shares = "import { expect, it } from 'vitest'
 import { createRequire } from 'node:module'
@@ -1803,6 +1870,25 @@ fn a_merge_knows_what_failed() {
     let output = merge(&it.0, &folder, "");
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
     assert!(stderr(&output).contains("threshold"), "{}", stderr(&output));
+
+    // One part without files measures nothing, and the threshold still counts.
+    std::fs::remove_dir_all(&folder).unwrap();
+    for shard in ["--shard=1/3", "--shard=2/3", "--shard=3/3"] {
+        part(shard, &["--coverage"]);
+    }
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
+    assert!(stderr(&output).contains("threshold"), "{}", stderr(&output));
+    std::fs::remove_dir_all(&folder).unwrap();
+    part("--shard=1/2", &["--coverage"]);
+    part("--shard=2/2", &[]);
+    let output = merge(&it.0, &folder, "");
+    assert_eq!(output.status.code(), Some(2), "{}", stdout(&output));
+    assert!(
+        stderr(&output).contains("part 2/2 has no coverage"),
+        "{}",
+        stderr(&output)
+    );
 
     it.write("a.test.ts", "throw new Error('broken')\n");
     let codes = ["--shard=1/2", "--shard=2/2"].map(|shard| part(shard, &[]).status.code());
