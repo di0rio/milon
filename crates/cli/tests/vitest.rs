@@ -409,15 +409,12 @@ fn workers_start_where_vitest_was_started() {
     }
 }
 
+/// Babel plugins, and others that can change any file. Vite compiles, and milon runs.
 #[test]
-fn settings_the_native_engine_does_not_read_fall_back() {
-    let output = milon("blocked", &["--engine=native", "--json"]);
-    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(
-        stdout(&output).contains("Babel plugins in @vitejs/plugin-react"),
-        "{}",
-        stdout(&output)
-    );
+fn a_plugin_does_not_need_the_engine_of_vitest() {
+    let output = milon("blocked", &["--engine=native"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(stderr(&output), "");
 }
 
 /// The cache of a CI can be read by others, such as a pull request from a fork.
@@ -860,5 +857,715 @@ fn update_writes_snapshots() {
             test.contains("toMatchInlineSnapshot(`2`)"),
             "{engine} {test}"
         );
+    }
+}
+
+/// A project that lives as long as its test, without the files of [`Repository::new`].
+fn project(name: &str, files: &[(&str, &str)]) -> Repository {
+    let it = Repository(format!("tmp-{name}"));
+    let _ = std::fs::remove_dir_all(it.path(""));
+    for (file, text) in files {
+        it.write(file, text);
+    }
+    it
+}
+
+/// Files that write their name when they run.
+fn traces(names: &[&str]) -> Vec<(String, String)> {
+    let test = |name: &&str| {
+        let text = format!(
+            "import {{ appendFileSync }} from 'node:fs'\nimport {{ it }} from 'vitest'\nit('x', async () => {{\n  await new Promise(done => setTimeout(done, 50))\n  appendFileSync('order.txt', '{name} ')\n}})\n"
+        );
+        (format!("{name}.test.ts"), text)
+    };
+    names.iter().map(test).collect()
+}
+
+fn order_of(name: &str, config: &str, tests: &[&str]) -> Vec<String> {
+    let run = |engine: &&str| {
+        let traces = traces(tests);
+        let mut files: Vec<_> = traces.iter().map(|(a, b)| (&**a, &**b)).collect();
+        files.push(("vitest.config.mjs", config));
+        let it = project(&format!("{name}{engine}"), &files);
+        let output = milon(&it.0, &[engine]);
+        assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+        // Falling back would give the right order too.
+        assert_eq!(stderr(&output), "");
+        std::fs::read_to_string(it.path("order.txt")).unwrap()
+    };
+    ENGINES.iter().map(run).collect()
+}
+
+#[test]
+fn a_seed_gives_the_order_of_vitest() {
+    let config = "export default { test: { maxWorkers: 1, sequence: { shuffle: { files: true }, seed: 7 } } }";
+    let orders = order_of("shuffle", config, &["a", "b", "c", "d", "e", "f"]);
+    assert_eq!(orders[0], orders[1]);
+    assert_ne!(orders[0], "a b c d e f ");
+}
+
+#[test]
+fn groups_run_one_after_another() {
+    let config = "const project = (name, groupOrder) => ({ test: { name, include: [`${name}*.test.ts`], sequence: { groupOrder } } })
+export default { test: { projects: [project('a', 2), project('b', 1)] } }";
+    for order in order_of("groups", config, &["a", "b"]) {
+        assert_eq!(order, "b a ");
+    }
+}
+
+/// Vitest runs these last, and one at a time.
+#[test]
+fn a_project_with_one_worker_does_not_slow_the_others() {
+    let config = "const project = (name, more) => ({ test: { name, include: [`${name}*.test.ts`], ...more } })
+export default { test: { projects: [project('a', { maxWorkers: 1 }), project('b', {})] } }";
+    for order in order_of("workers", config, &["a1", "a2", "b1", "b2"]) {
+        let (first, last) = order.split_at(6);
+        assert!(!first.contains('a') && !last.contains('b'), "{order}");
+    }
+}
+
+#[test]
+fn threads_behave_like_threads() {
+    let it = project(
+        "threads",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { pool: 'threads' } }",
+            ),
+            (
+                "a.test.ts",
+                "import { isMainThread } from 'node:worker_threads'
+import { expect, it } from 'vitest'
+it('is no main thread', () => expect(isMainThread).toBe(false))
+it('cannot change the folder', () => expect(() => process.chdir('/')).toThrow())
+",
+            ),
+        ],
+    );
+    let output = milon(&it.0, &["--engine=native"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(stderr(&output), "");
+}
+
+const PRINTS: &str = "import { it } from 'vitest'
+it('passes', () => console.log('from a pass'))
+it('hides', () => console.log('secret'))
+it('fails', () => {
+  console.log('from a failure')
+  throw new Error('x')
+})
+";
+
+#[test]
+fn the_config_decides_which_logs_show_up() {
+    let config = "export default { test: { onConsoleLog: text => !text.includes('secret') } }";
+    for engine in ENGINES {
+        let it = project(
+            &format!("logs{engine}"),
+            &[("vitest.config.mjs", config), ("a.test.ts", PRINTS)],
+        );
+        let shown = |args: &[&str]| {
+            let output = milon(&it.0, &[&[engine], args].concat());
+            assert_eq!(stderr(&output), "", "{engine}");
+            let text = stdout(&output);
+            ["from a pass", "secret", "from a failure"].map(|log| text.contains(log))
+        };
+        assert_eq!(shown(&[]), [true, false, true], "{engine}");
+        assert_eq!(shown(&["--silent"]), [false, false, false], "{engine}");
+        let failed = shown(&["--silent=passed-only"]);
+        assert_eq!(failed, [false, false, true], "{engine}");
+    }
+}
+
+/// Everything about a run that is not a plain pass or failure.
+#[test]
+fn details_of_a_run_are_the_same_in_both_engines() {
+    let files = [
+        (
+            "vitest.config.mjs",
+            "export default { test: { detectAsyncLeaks: true, includeSource: ['src/*.ts'], tags: [{ name: 'db' }] } }",
+        ),
+        ("src/plain.ts", "export const two = 2\n"),
+        (
+            "src/add.ts",
+            "export const add = (a: number, b: number) => a + b
+if (import.meta.vitest) {
+  const { expect, it } = import.meta.vitest
+  it('adds', () => expect(add(1, 2)).toBe(3))
+}
+",
+        ),
+        (
+            "a.test.ts",
+            "import { expect, it } from 'vitest'
+it.todo('later')
+it.fails('is broken', () => expect(1).toBe(2))
+it('skips', ({ skip }) => skip('no database'))
+it('says', async ({ annotate }) => void (await annotate('look here', 'warning')))
+it('leaks', { tags: ['db'] }, () => void setInterval(() => {}, 1000))
+it('keeps', () => expect('y').toMatchSnapshot())
+",
+        ),
+        (
+            "__snapshots__/a.test.ts.snap",
+            "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n\nexports[`gone 1`] = `\"x\"`;\n\nexports[`keeps 1`] = `\"y\"`;\n",
+        ),
+    ];
+    let runs = ENGINES.map(|engine| {
+        let it = project(&format!("details{engine}"), &files);
+        let output = milon(&it.0, &[engine, "--json"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+        let mut said = BTreeSet::new();
+        for line in stdout(&output).lines() {
+            let mut event: Value = serde_json::from_str(line).unwrap();
+            match event["type"].as_str().unwrap() {
+                "test_finished" => {
+                    event["test"]["duration_ms"] = Value::Null;
+                    said.insert(event.to_string());
+                }
+                "file_finished" => {
+                    said.insert(format!("{} {}", event["file"], event["obsolete"]));
+                }
+                "warning" => {
+                    said.insert(event.to_string());
+                }
+                _ => {}
+            }
+        }
+        let text = stdout(&milon(&it.0, &[engine]));
+        let line = milon(&it.0, &[engine, "a.test.ts:5"]);
+        let tags = milon(&it.0, &[engine, "--tags-filter=db", "a.test"]);
+        for part in [
+            "4 passed, 1 expected failure, 1 skipped, 1 todo",
+            "1 obsolete",
+            "a.test.ts > gone 1",
+        ] {
+            assert!(text.contains(part), "{engine} {text}");
+        }
+        for output in [line, tags] {
+            let text = stdout(&output);
+            assert!(text.contains("Tests  1 passed"), "{engine} {text}");
+        }
+        said
+    });
+    assert!(
+        runs[0].iter().any(|it| it.contains("Timeout leaking")),
+        "{runs:?}"
+    );
+    assert_eq!(runs[0], runs[1]);
+}
+
+#[test]
+fn options_win_over_the_config() {
+    for engine in ENGINES {
+        let it = project(
+            &format!("options{engine}"),
+            &[
+                (
+                    "other.config.mjs",
+                    "export default { test: { projects: ['a', 'b'].map(name => ({ test: { name, include: [`${name}*.test.ts`] } })) } }",
+                ),
+                (
+                    "a1.test.ts",
+                    "import { it } from 'vitest'\nlet runs = 0\nit('x', () => { if (runs++ < 1) throw new Error('x') })\n",
+                ),
+                ("a2.test.ts", "throw new Error('left out')\n"),
+                ("b.test.ts", "throw new Error('left out')\n"),
+            ],
+        );
+        let options = ["--config=other.config.mjs", "--project=a"];
+        let more = ["--exclude=a2*", "--retry=1", engine];
+        let (code, files, said) = it.run(&[options.as_slice(), &more].concat());
+        assert_eq!(
+            (code, files),
+            (Some(0), vec!["a1.test.ts".into()]),
+            "{said}"
+        );
+        let nothing = [options.as_slice(), &["nope", "--pass-with-no-tests"]].concat();
+        assert_eq!(it.run(&nothing).0, Some(0), "{engine}");
+    }
+}
+
+#[test]
+fn related_runs_the_tests_that_load_a_file() {
+    for engine in ENGINES {
+        let it = Repository::new(&format!("related{engine}"));
+        let output = Command::new(env!("CARGO_BIN_EXE_milon"))
+            .args(["related", &it.path("src/a.ts"), engine, "--root"])
+            .arg(it.path(""))
+            .output()
+            .unwrap();
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+        assert!(text.contains("a.test.ts"), "{engine} {text}");
+        assert!(!text.contains("b.test.ts"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn github_gets_the_place_of_a_failure() {
+    let output = command("basic")
+        .arg("fail")
+        .env("GITHUB_ACTIONS", "true")
+        .output()
+        .unwrap();
+    let text = stdout(&output);
+    let line = text.lines().find(|line| line.starts_with("::error file="));
+    assert!(
+        line.is_some_and(|line| line.contains("fail.test.ts,line=5,")),
+        "{text}"
+    );
+}
+
+/// The plugin makes up a module, reads files of its own kind and changes the others.
+const PLUGINS: [(&str, &str); 7] = [
+    (
+        "vitest.config.mjs",
+        "import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+export default {
+  plugins: [{
+    name: 'mine',
+    resolveId: id => (id === 'virtual:mine' ? '\\0mine' : undefined),
+    load: id => (id === '\\0mine' ? 'export default 7' : undefined),
+    transform(code, id) {
+      if (!id.endsWith('.list')) return code.replaceAll('__TWO__', '2')
+      const [, from] = /from '(.+)'/.exec(code)
+      const types = readFileSync(resolve(dirname(id), from), 'utf8')
+      return `import { n } from './n'\\nexport default ${JSON.stringify(types.trim())}.length + n`
+    },
+  }],
+}
+",
+    ),
+    ("src/a.list", "from './letters.ts'\n"),
+    ("src/letters.ts", "abc\n"),
+    ("src/n.ts", "export const n: number = __TWO__\n"),
+    (
+        "a.test.ts",
+        "import { expect, it, vi } from 'vitest'
+import mine from 'virtual:mine'
+import list from './src/a.list'
+it('compiles', () => expect([mine, list]).toEqual([7, 5]))
+it('has the right line', () => expect(1).toBe(1))
+",
+    ),
+    (
+        "mock.test.ts",
+        "import { expect, it, vi } from 'vitest'
+import mine from 'virtual:mine'
+import list from './src/a.list'
+vi.mock('virtual:mine', () => ({ default: 'fake' }))
+vi.mock('./src/n', () => ({ n: 100 }))
+it('mocks', () => expect([mine, list]).toEqual(['fake', 103]))
+",
+    ),
+    (
+        "fails.test.ts",
+        "import { it } from 'vitest'\n\nit('fails', () => {\n  throw new Error('no')\n})\n",
+    ),
+];
+
+#[test]
+fn a_plugin_compiles_and_rust_runs() {
+    let it = project("plugins", &PLUGINS);
+    let cache = std::env::temp_dir().join(format!("milon-plugins-{}", std::process::id()));
+    let run = || {
+        let output = command(&it.0)
+            .arg("--engine=native")
+            .env_remove("CI")
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .unwrap();
+        assert_eq!(stderr(&output), "");
+        stdout(&output)
+    };
+    // Nothing that this plugin made may come from an earlier run.
+    for _ in 0..2 {
+        let text = run();
+        assert!(text.contains("Tests  1 failed, 3 passed"), "{text}");
+        assert!(text.contains("at fails.test.ts:4:9"), "{text}");
+    }
+    // Only the plugin reads this one, and its text is not in the result.
+    it.write("src/letters.ts", "abcd\n");
+    let text = run();
+    let folder = std::fs::read_dir(cache.join("milon/node_modules")).unwrap();
+    let folder = folder.flatten().next().unwrap().path();
+    for file in std::fs::read_dir(folder).unwrap().flatten() {
+        assert!(!file.file_name().to_string_lossy().starts_with("vite-"));
+    }
+    std::fs::remove_dir_all(&cache).unwrap();
+    assert!(text.contains("Tests  3 failed"), "{text}");
+}
+
+/// Rust leaves these to Vite, one by one.
+#[test]
+fn a_file_that_rust_cannot_compile_goes_to_vite() {
+    let it = project(
+        "suffix",
+        &[
+            ("vitest.config.mjs", "export default {}"),
+            ("src/w.ts", "self.onmessage = () => {}\n"),
+            (
+                "a.test.ts",
+                "import { expect, it } from 'vitest'
+import W from './src/w.ts?worker'
+it('is a class', () => expect(typeof W).toBe('function'))
+",
+            ),
+        ],
+    );
+    let output = milon(&it.0, &["--engine=native"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    assert_eq!(stderr(&output), "");
+}
+
+/// Vitest runs what milon cannot, and milon the rest. It looks like one run.
+#[test]
+fn one_project_does_not_take_the_others_to_vitest() {
+    let config = "const project = (name, more) => ({ test: { name, include: [`${name}*.test.ts`], ...more } })
+export default { test: { projects: [project('mine', {}), project('shared', { isolate: false })] } }";
+    let engine =
+        "import { it } from 'vitest'\nit('x', () => console.log(process.argv[1], 'ran'))\n";
+    let it = project(
+        "split",
+        &[
+            ("vitest.config.mjs", config),
+            ("mine.test.ts", engine),
+            ("shared.test.ts", engine),
+            ("shared2.test.ts", "throw new Error('broken')\n"),
+        ],
+    );
+    let run = |args: &[&str]| {
+        let output = milon(&it.0, &[&["--engine=native"], args].concat());
+        (
+            output.status.code(),
+            stdout(&output) + &stderr(&output).replace('\\', "/"),
+        )
+    };
+    let (code, text) = run(&[]);
+    assert_eq!(code, Some(1), "{text}");
+    for part in [
+        "shared runs with Vitest's own engine, because of isolate: false.",
+        "Files  1 failed, 2 passed",
+        "Tests  2 passed",
+        "workers/forks.js ran",
+        "/worker-",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    // The other engine finds nothing, which is no failure.
+    for name in ["mine", "shared.test"] {
+        let (code, text) = run(&[name]);
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("Files  1 passed"), "{text}");
+    }
+    assert_eq!(run(&["nope"]).0, Some(2));
+    // Both must stop at the same failure, so one engine counts.
+    let (_, text) = run(&["--bail=1"]);
+    assert!(text.contains("This project runs with Vitest's"), "{text}");
+}
+
+/// Starts milon for a debugger that never comes. Returns what it said until it waits.
+#[cfg(unix)]
+fn wait_for_debugger(fixture: &str) -> String {
+    // The port is free again when the listener is gone.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut child = command(fixture)
+        .args(["--engine=native", &format!("--inspect-brk={address}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = String::new();
+    let lines = std::io::BufReader::new(child.stderr.take().unwrap());
+    for line in std::io::BufRead::lines(lines) {
+        said += &line.unwrap();
+        if said.contains("Debugger listening") {
+            break;
+        }
+    }
+    // Not `kill`, which gives milon no chance to end its workers.
+    let id = child.id().to_string();
+    let status = Command::new("kill").args(["-TERM", &id]).status().unwrap();
+    assert!(status.success());
+    child.wait().unwrap();
+    // The system takes a moment to end the workers.
+    let end = Instant::now() + Duration::from_secs(5);
+    while std::net::TcpListener::bind(address).is_err() {
+        assert!(Instant::now() < end, "a worker stayed behind");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    said
+}
+
+/// Neither engine waits for the other, so one engine runs all when files have to wait.
+#[test]
+fn projects_that_wait_for_each_other_stay_together() {
+    let config = |first: &str, second: &str| {
+        format!(
+            "const project = (name, more) => ({{ test: {{ name, include: [`${{name}}*.test.ts`], ...more }} }})
+export default {{ test: {{ projects: [project('a', {{ isolate: false, {first} }}), project('b', {{ {second} }})] }} }}"
+        )
+    };
+    let plain = config("", "");
+    let cases = [
+        (
+            config("sequence: { groupOrder: 1 }", "sequence: { groupOrder: 2 }"),
+            None,
+        ),
+        (config("", "maxWorkers: 1"), None),
+        (plain, Some("--max-workers=1")),
+    ];
+    for (index, (config, option)) in cases.iter().enumerate() {
+        let traces = traces(&["a", "b"]);
+        let mut files: Vec<_> = traces.iter().map(|(a, b)| (&**a, &**b)).collect();
+        files.push(("vitest.config.mjs", config));
+        let it = project(&format!("together{index}"), &files);
+        let mut command = command(&it.0);
+        command.arg("--engine=native").args(*option);
+        let output = command.output().unwrap();
+        let said = stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{index} {said}");
+        assert!(
+            said.contains("This project runs with Vitest's"),
+            "{index} {said}"
+        );
+        if index == 0 {
+            let order = std::fs::read_to_string(it.path("order.txt")).unwrap();
+            assert_eq!(order, "a b ");
+        }
+    }
+}
+
+#[test]
+fn max_workers_limits_both_engines() {
+    let test = "import { appendFileSync } from 'node:fs'
+import { it } from 'vitest'
+it('x', async () => {
+  appendFileSync('trace.txt', '+')
+  await new Promise(done => setTimeout(done, 100))
+  appendFileSync('trace.txt', '-')
+})
+";
+    for engine in ENGINES {
+        let it = project(
+            &format!("limit{engine}"),
+            &[
+                ("vitest.config.mjs", "export default {}"),
+                ("a.test.ts", test),
+                ("b.test.ts", test),
+                ("c.test.ts", test),
+            ],
+        );
+        let output = milon(&it.0, &[engine, "--max-workers=1"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+        let trace = std::fs::read_to_string(it.path("trace.txt")).unwrap();
+        assert_eq!(trace, "+-+-+-", "{engine}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_debugger_can_attach() {
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let it = project(
+        "inspect",
+        &[
+            ("vitest.config.mjs", "export default {}"),
+            ("a.test.ts", test),
+        ],
+    );
+    let said = wait_for_debugger(&it.0);
+    assert!(said.starts_with("Debugger listening on"), "{said}");
+    // Two engines would open the same port.
+    it.write(
+        "vitest.config.mjs",
+        "export default { test: { projects: [true, false].map(isolate => ({ test: { name: `${isolate}`, isolate } })) } }",
+    );
+    let said = wait_for_debugger(&it.0);
+    assert!(said.contains("This project runs with Vitest's"), "{said}");
+}
+
+/// Stands in for the plugins of Vue and Svelte, whose results stay in the cache.
+#[test]
+fn the_cache_of_components_is_never_old() {
+    let cache = std::env::temp_dir().join(format!("milon-components-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    // Only the second one gets an option, which can read any file.
+    let config = |name: &str, plugin: &str| {
+        format!(
+            "import {{ readFileSync }} from 'node:fs'
+import {{ dirname, resolve }} from 'node:path'
+const svelte = () => ({{ name: '{name}', transform(code, id) {{
+  if (!/\\.(vue|svelte)$/.test(id)) return
+  const read = file => readFileSync(resolve(dirname(id), file), 'utf8').trim()
+  appendFileSync(resolve(dirname(id), 'compiled.txt'), 'x')
+  return 'export default ' + JSON.stringify(read('types.ts') + read('hidden.txt'))
+}} }})
+export default {{ plugins: [{plugin}] }}
+"
+        )
+        .replace("{ readFileSync }", "{ appendFileSync, readFileSync }")
+    };
+    // `fs` in the config itself would turn the cache off, so the plugin has a file of its own.
+    let run = |it: &Repository| {
+        let output = command(&it.0)
+            .arg("--engine=native")
+            .env_remove("CI")
+            .env("XDG_CACHE_HOME", &cache)
+            .output()
+            .unwrap();
+        assert_eq!(stderr(&output), "");
+        let text = stdout(&output);
+        let shown = text.lines().find_map(|line| line.strip_prefix("got "));
+        shown.expect("the test prints").to_owned()
+    };
+    for (index, (name, extension, call, keeps)) in [
+        ("vite:vue", "vue", "plugin()", true),
+        ("vite-plugin-svelte", "svelte", "svelte()", true),
+        (
+            "vite-plugin-svelte",
+            "svelte",
+            "svelte({ preprocess: 1 })",
+            false,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let plugin = config(name, "").replace("const svelte", "export const svelte");
+        let component = format!("c.{extension}");
+        let test = format!(
+            "import {{ it }} from 'vitest'\nimport c from './{component}'\nit('x', () => console.log('got ' + c))\n"
+        );
+        let import = "import { svelte } from 'component-plugin'\nconst plugin = svelte\n";
+        let config = format!("{import}export default {{ plugins: [{call}] }}\n");
+        let it = project(
+            &format!("components{index}"),
+            &[
+                ("node_modules/component-plugin/index.js", &plugin),
+                (
+                    "node_modules/component-plugin/package.json",
+                    r#"{ "name": "component-plugin", "type": "module", "main": "index.js" }"#,
+                ),
+                ("vitest.config.mjs", &config),
+                (&component, "import type { T } from './types'\n"),
+                ("types.ts", "a"),
+                ("hidden.txt", "1"),
+                ("a.test.ts", &test),
+            ],
+        );
+        let compiled = || {
+            std::fs::read_to_string(it.path("compiled.txt"))
+                .unwrap()
+                .len()
+        };
+        assert_eq!(run(&it), "a1");
+        assert_eq!(run(&it), "a1");
+        assert_eq!(compiled(), if keeps { 1 } else { 2 }, "{call}");
+        // Named by the component, so a change is always seen.
+        it.write("types.ts", "b");
+        assert_eq!(run(&it), "b1", "{call}");
+        if !keeps {
+            it.write("hidden.txt", "2");
+            assert_eq!(run(&it), "b2", "{call}");
+            continue;
+        }
+        // A file that is gone leaves the cache with the next write.
+        let moved = format!("d.{extension}");
+        std::fs::rename(it.path(&component), it.path(&moved)).unwrap();
+        it.write("a.test.ts", &test.replace(&component, &moved));
+        assert_eq!(run(&it), "b1");
+        let kept: String = std::fs::read_dir(cache.join("milon/node_modules"))
+            .unwrap()
+            .flatten()
+            .filter_map(|folder| {
+                std::fs::read_to_string(folder.path().join("vite-0-false.json")).ok()
+            })
+            .collect();
+        assert!(
+            kept.contains(&format!("components{index}/{moved}")),
+            "{kept}"
+        );
+        assert!(
+            !kept.contains(&format!("components{index}/{component}")),
+            "{kept}"
+        );
+    }
+    std::fs::remove_dir_all(&cache).unwrap();
+}
+
+#[test]
+fn a_broken_on_console_log_fails_the_run() {
+    for engine in ENGINES {
+        let it = project(
+            &format!("broken-logs{engine}"),
+            &[
+                (
+                    "vitest.config.mjs",
+                    "export default { test: { onConsoleLog() { throw new Error('boom') } } }",
+                ),
+                (
+                    "a.test.ts",
+                    "import { it } from 'vitest'\nit('x', () => console.log('printed'))\n",
+                ),
+            ],
+        );
+        let output = milon(&it.0, &[engine]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{engine} {text}");
+        assert!(text.contains("Error: boom"), "{engine} {text}");
+        assert!(!text.contains("printed"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn a_random_order_says_its_seed() {
+    for engine in ENGINES {
+        let it = project(
+            &format!("seed{engine}"),
+            &[
+                (
+                    "vitest.config.mjs",
+                    "export default { test: { sequence: { shuffle: true } } }",
+                ),
+                (
+                    "a.test.ts",
+                    "import { it } from 'vitest'\nit('x', () => {})\n",
+                ),
+            ],
+        );
+        let text = stdout(&milon(&it.0, &[engine]));
+        let seed = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Random order, with the seed "));
+        let seed = seed.unwrap_or_else(|| panic!("{engine} {text}"));
+        assert!(seed.parse::<u64>().is_ok(), "{engine} {seed}");
+    }
+}
+
+#[test]
+fn a_filter_can_be_a_whole_path() {
+    let path = std::path::PathBuf::from(format!("{FIXTURES}basic/src/pass.test.ts"));
+    let path = path.to_str().unwrap();
+    let line = std::fs::read_to_string(path).unwrap();
+    let line = 1 + line
+        .lines()
+        .position(|line| line.contains("adds two"))
+        .unwrap();
+    for engine in ENGINES {
+        for (filter, tests) in [
+            (path.to_owned(), "2 passed"),
+            (format!("{path}:{line}"), "1 passed"),
+        ] {
+            let output = milon("basic", &[engine, &filter]);
+            let text = stdout(&output);
+            assert!(text.contains("Files  1 passed"), "{engine} {filter} {text}");
+            assert!(text.contains(tests), "{engine} {filter} {text}");
+        }
     }
 }

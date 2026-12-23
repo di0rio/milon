@@ -1,6 +1,10 @@
 //! Which files changed, for `--changed`.
 
-use std::{io::ErrorKind, path::Path, process::Command};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use milon_core::engine::real_path;
 
@@ -52,14 +56,36 @@ pub fn changed(root: &Path, since: Option<&str>) -> Result<Changed, String> {
     paths.sort();
     paths.dedup();
 
-    let paths: Vec<_> = paths.iter().map(|path| top.join(path)).collect();
-    if let Some(path) = paths.iter().find(|path| decides_everything(path, &root)) {
-        let shown = path.strip_prefix(&top).unwrap_or(path);
-        return Ok(Changed::Everything(shown.display().to_string()));
-    }
-    Ok(Changed::Files(
-        paths.iter().map(|path| slashes(path)).collect(),
+    Ok(sort_out(
+        paths.iter().map(|path| top.join(path)),
+        &root,
+        &top,
     ))
+}
+
+/// The files that someone names, for `milon related`. They are relative to the current folder,
+/// as the shell completes them.
+pub fn named(root: &Path, files: &[String]) -> Result<Changed, String> {
+    let failed = |path: &Path, error| format!("cannot read {}: {error}", path.display());
+    let root = real_path(root).map_err(|error| failed(root, error))?;
+    let files = files.iter().map(|file| {
+        let file = Path::new(file);
+        real_path(file).map_err(|error| failed(file, error))
+    });
+    let files: Vec<_> = files.collect::<Result<_, _>>()?;
+    Ok(sort_out(files, &root, &root))
+}
+
+fn sort_out(paths: impl IntoIterator<Item = PathBuf>, root: &Path, top: &Path) -> Changed {
+    let mut files = Vec::new();
+    for path in paths {
+        if decides_everything(&path, root) {
+            let shown = path.strip_prefix(top).unwrap_or(&path);
+            return Changed::Everything(shown.display().to_string());
+        }
+        files.push(slashes(&path));
+    }
+    Changed::Files(files)
 }
 
 /// Dependencies, compiler settings and variables. Only the engine knows the config of Vitest

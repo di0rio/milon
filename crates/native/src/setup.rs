@@ -42,9 +42,10 @@ impl Host {
         root: &Path,
         watch: bool,
         projects: Option<Vec<&str>>,
+        options: &serde_json::Map<String, serde_json::Value>,
         replies: &mpsc::UnboundedSender<(usize, Reply)>,
     ) -> io::Result<Self> {
-        let arguments = serde_json::json!({ "root": root, "watch": watch, "projects": projects });
+        let arguments = serde_json::json!({ "root": root, "watch": watch, "projects": projects, "options": options });
         let mut command = Command::new("node");
         command
             .args(["--input-type=module", "--eval", include_str!("setup.mjs")])

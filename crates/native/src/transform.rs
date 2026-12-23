@@ -62,8 +62,8 @@ pub enum Error {
         line: u32,
         column: u32,
     },
-    /// Valid code that this engine cannot run yet.
-    Unsupported(String),
+    /// Valid code that only Vite can compile.
+    Unsupported,
 }
 
 /// `resolve` returns what to import instead, or `None` to keep the text.
@@ -378,7 +378,7 @@ fn hoist_mocks<'a>(
         }
     }
     if nested.0 {
-        return Err(Error::Unsupported("vi.mock() inside other code".into()));
+        return Err(Error::Unsupported);
     }
     Ok(())
 }

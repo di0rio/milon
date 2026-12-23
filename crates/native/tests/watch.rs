@@ -234,3 +234,62 @@ async fn bail_does_not_reach_the_next_run() {
     project.write(&files[0], PASSES);
     assert_eq!(next(&mut engine).await, (Outcome::Passed, files));
 }
+
+/// A component can take its types from a file that is gone from the compiled code.
+#[tokio::test]
+async fn a_file_that_only_a_plugin_reads_runs_its_tests() {
+    let config = "import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+export default { plugins: [{ name: 'mine', transform(code, id) {
+  if (!id.endsWith('.list')) return
+  const [, from] = /from '(.+)'/.exec(code)
+  return 'export const n = ' + readFileSync(resolve(dirname(id), from), 'utf8')
+} }] }
+";
+    let project = Project::new(
+        "plugin",
+        &[
+            ("vitest.config.mjs", config),
+            ("a.test.ts", &READS_N.replace("./n", "./n.list")),
+            ("b.test.ts", PASSES),
+            ("n.list", "from './value.ts'"),
+            ("value.ts", "1"),
+        ],
+    );
+    let mut engine = milon_native::start(&project.0, watching());
+    engine.commands.send(run(&[])).unwrap();
+    assert_eq!(outcome(&mut engine).await, Outcome::Passed);
+    project.write("value.ts", "2");
+    let expected = (Outcome::Failed, vec!["a.test.ts".to_owned()]);
+    assert_eq!(next(&mut engine).await, expected);
+}
+
+/// The process of Vite and the workers end, although the plugin never answers.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_plugin_that_never_ends_does_not_outlive_milon() {
+    let config = "import { writeFileSync } from 'node:fs'
+export default { plugins: [{ name: 'stuck', transform() {
+  writeFileSync('pid.txt', String(process.pid))
+  for (;;) {}
+} }] }
+";
+    let project = Project::new(
+        "stuck",
+        &[("vitest.config.mjs", config), ("a.test.ts", PASSES)],
+    );
+    let engine = milon_native::start(&project.0, Settings::default());
+    engine.commands.send(run(&[])).unwrap();
+    let mut pid = None;
+    for _ in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let text = fs::read_to_string(project.0.join("pid.txt"));
+        pid = text.ok().and_then(|text| text.parse().ok());
+        if pid.is_some() {
+            break;
+        }
+    }
+    let pid = nix::unistd::Pid::from_raw(pid.expect("the plugin runs"));
+    drop(engine);
+    assert!(nix::sys::signal::kill(pid, None).is_err());
+}

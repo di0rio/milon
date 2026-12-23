@@ -4,7 +4,7 @@ use std::{collections::HashMap, fs, path::Path, time::Duration};
 
 use milon_core::{
     state::{FilePhase, FileState, Phase},
-    text::{duration, file_name, plural},
+    text::{duration, file_name, plural, remark},
 };
 use milon_protocol::{FileId, Location, Status, TestError, TestReport, UnhandledError};
 use ratatui::{
@@ -362,6 +362,7 @@ fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
                 Span::styled(format!("  {}", duration(test.duration_ms)), t.muted),
             ]),
         ]);
+        lines.extend(annotations(t, test));
         for error in &test.errors {
             lines.extend(explain(context, error));
         }
@@ -383,8 +384,21 @@ fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
                 Span::raw(" "),
                 Span::styled(test_name(test), t.text),
                 Span::styled(format!("  {}", duration(test.duration_ms)), t.muted),
+                Span::styled(
+                    remark(test).map_or(String::new(), |text| format!("  {text}")),
+                    t.muted,
+                ),
             ]));
+            lines.extend(annotations(t, test));
         }
+    }
+    if one.is_none() && !file.obsolete.is_empty() {
+        lines.extend([
+            Line::default(),
+            Line::styled("Snapshots that no test uses", t.heading),
+        ]);
+        let names = file.obsolete.iter();
+        lines.extend(names.map(|name| Line::styled(name.clone(), t.muted)));
     }
     if !file.logs.is_empty() {
         lines.extend([
@@ -398,6 +412,12 @@ fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
         );
     }
     lines
+}
+
+fn annotations<'a>(t: &Theme, test: &TestReport) -> impl Iterator<Item = Line<'a>> {
+    let style = t.muted;
+    let lines = test.annotations.iter();
+    lines.map(move |it| Line::styled(format!("  {}: {}", it.kind, it.message), style))
 }
 
 fn explain<'a>(context: &Context, error: &TestError) -> Vec<Line<'a>> {

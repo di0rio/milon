@@ -26,6 +26,9 @@ pub enum Event {
         files: Vec<FileId>,
         /// These are all the files there are. Results of any other file are out of date.
         complete: bool,
+        /// Another engine already started this run, with files of its own.
+        #[serde(default)]
+        joins: bool,
     },
     FileStarted {
         file: FileId,
@@ -40,6 +43,9 @@ pub enum Event {
         /// Errors outside any test, such as a failed import.
         errors: Vec<TestError>,
         timings: Timings,
+        /// Names of the snapshots that no test uses any more.
+        #[serde(default)]
+        obsolete: Vec<String>,
     },
     Log {
         stream: Stream,
@@ -90,6 +96,8 @@ pub struct Settings {
     pub bail: Option<usize>,
     /// Run only one part of the files, after everything else chose them.
     pub shard: Option<Shard>,
+    /// Options of Vitest that win over the config, by the names that `createVitest` takes.
+    pub options: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One of `count` parts of the test files. The first one is 1.
@@ -148,7 +156,7 @@ pub struct FileId {
     pub project: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TestReport {
     pub id: String,
     /// Suite names from the outermost, then the test name.
@@ -158,13 +166,42 @@ pub struct TestReport {
     /// Passed only after a retry.
     pub flaky: bool,
     pub errors: Vec<TestError>,
+    #[serde(default)]
+    pub kind: Kind,
+    /// Why the test skipped itself.
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub annotations: Vec<Annotation>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// What the status alone does not say.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    #[default]
+    Usual,
+    /// Skipped, because nobody wrote it yet.
+    Todo,
+    /// `test.fails`: it passed because it failed.
+    ExpectedFailure,
+}
+
+/// What a test said with `annotate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Annotation {
+    /// `notice`, `warning`, `error` or a word of the test's own.
+    pub kind: String,
+    pub message: String,
+    pub at: Option<Location>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Passed,
     Failed,
+    #[default]
     Skipped,
 }
 

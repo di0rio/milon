@@ -14,23 +14,31 @@ mod resolve;
 mod session;
 mod setup;
 mod transform;
+mod vite;
 mod watch;
 mod worker;
 
 use std::{
     io,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use milon_protocol::{Command, Settings};
 use tokio::sync::mpsc;
 
+pub use config::Left;
 pub use session::Output;
 
 pub struct Handle {
     pub commands: mpsc::UnboundedSender<Command>,
     pub outputs: mpsc::UnboundedReceiver<Output>,
+    /// Tells the engine to stop waiting for Vite, which its thread cannot hear otherwise.
+    closed: Arc<AtomicBool>,
     /// Closes when the engine thread ends.
     ended: std::sync::mpsc::Receiver<()>,
 }
@@ -40,6 +48,7 @@ impl Drop for Handle {
     /// ends would keep its process alive after milon.
     fn drop(&mut self) {
         let (closed, _) = mpsc::unbounded_channel();
+        self.closed.store(true, Ordering::Relaxed);
         drop(std::mem::replace(&mut self.commands, closed));
         let _ = self.ended.recv_timeout(Duration::from_secs(1));
     }
@@ -62,6 +71,8 @@ pub fn start(root: &Path, settings: Settings) -> Handle {
     let (commands, mut orders) = mpsc::unbounded_channel();
     let (sender, outputs) = mpsc::unbounded_channel();
     let root = root.to_owned();
+    let closed = Arc::new(AtomicBool::new(false));
+    let stop = closed.clone();
     let (alive, ended) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -70,7 +81,7 @@ pub fn start(root: &Path, settings: Settings) -> Handle {
             .expect("the system can start an async runtime");
         let result = runtime.block_on(async {
             let root = real_path(&root).map_err(|error| error.to_string())?;
-            let mut session = session::Session::new(root, settings, sender.clone()).await?;
+            let mut session = session::Session::new(root, settings, sender.clone(), stop).await?;
             let result = session.serve(&mut orders).await;
             // Vitest takes over, so what the setup started must end first.
             if result.is_err() {
@@ -88,6 +99,7 @@ pub fn start(root: &Path, settings: Settings) -> Handle {
     Handle {
         commands,
         outputs,
+        closed,
         ended,
     }
 }

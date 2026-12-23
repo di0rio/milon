@@ -1,12 +1,14 @@
 //! Plain text output, for CI and pipes. `anstream` removes colour when it is not wanted.
 
+use std::path::Path;
+
 use anstream::{eprintln, println};
 use anstyle::{AnsiColor, Style};
 use milon_core::{
     state::{Counts, RunState},
     text::{duration, file_name, plural},
 };
-use milon_protocol::{Event, Status, Stream, TestError};
+use milon_protocol::{Event, Location, Status, Stream, TestError, UnhandledError};
 
 const PASS: Style = AnsiColor::Green.on_default();
 const FAIL: Style = AnsiColor::Red.on_default();
@@ -83,7 +85,92 @@ pub fn summary(state: &RunState, duration_ms: f64) {
         counts(state.file_counts(), not_run)
     );
     println!("{BOLD}Tests{BOLD:#}  {}", counts(state.test_counts(), 0));
+    let obsolete = state.obsolete().count();
+    if obsolete > 0 {
+        println!(
+            "{BOLD}Snapshots{BOLD:#}  {WARN}{obsolete} obsolete{WARN:#}  {DIM}-u removes them{DIM:#}"
+        );
+        for (file, name) in state.obsolete() {
+            println!("  {DIM}{} > {name}{DIM:#}", file_name(file));
+        }
+    }
     println!("{BOLD}Time{BOLD:#}   {}", duration(duration_ms));
+}
+
+/// Shows failures and annotations next to the code of a pull request on GitHub.
+pub fn github(state: &RunState, root: &Path) {
+    for (id, file) in &state.files {
+        for error in &file.errors {
+            println!(
+                "{}",
+                command("error", &file_name(id), error, &id.path, root)
+            );
+        }
+        for test in &file.tests {
+            let title = format!("{} > {}", file_name(id), test.path.join(" > "));
+            if test.status == Status::Failed {
+                for error in &test.errors {
+                    println!("{}", command("error", &title, error, &id.path, root));
+                }
+            }
+            for note in &test.annotations {
+                let level = match note.kind.as_str() {
+                    level @ ("warning" | "error") => level,
+                    _ => "notice",
+                };
+                println!(
+                    "{}",
+                    workflow(
+                        level,
+                        &title,
+                        &note.message,
+                        note.at.as_ref(),
+                        &id.path,
+                        root
+                    )
+                );
+            }
+        }
+    }
+    for UnhandledError { path, error } in &state.errors {
+        let path = path.as_deref().unwrap_or_default();
+        println!("{}", command("error", "Unhandled error", error, path, root));
+    }
+}
+
+fn command(level: &str, title: &str, error: &TestError, path: &str, root: &Path) -> String {
+    let mut text = format!("{}: {}", error.name, error.message);
+    if let Some(diff) = &error.diff {
+        text += "\n\n";
+        text += diff;
+    }
+    workflow(level, title, &text, error.stack.first(), path, root)
+}
+
+/// One command of GitHub Actions. Test names and messages must not be able to start another.
+fn workflow(
+    level: &str,
+    title: &str,
+    text: &str,
+    at: Option<&Location>,
+    path: &str,
+    root: &Path,
+) -> String {
+    let data = |text: &str| {
+        text.replace('%', "%25")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A")
+    };
+    let property = |text: &str| data(text).replace(':', "%3A").replace(',', "%2C");
+    let path = at.map_or(path, |at| &at.path);
+    let mut place = String::new();
+    if !path.is_empty() {
+        place = format!("file={},", property(&root.join(path).to_string_lossy()));
+    }
+    if let Some(at) = at {
+        place += &format!("line={},col={},", at.line, at.column);
+    }
+    format!("::{level} {place}title={}::{}", property(title), data(text))
 }
 
 fn failure(title: &str, error: &TestError) {
@@ -106,7 +193,9 @@ fn counts(counts: Counts, not_run: usize) -> String {
     let parts: Vec<String> = [
         (counts.failed, "failed", FAIL),
         (counts.passed, "passed", PASS),
+        (counts.expected_failures, "expected failure", PASS),
         (counts.skipped, "skipped", DIM),
+        (counts.todo, "todo", DIM),
         (counts.flaky, "flaky", WARN),
         (not_run, "not run", WARN),
     ]
@@ -126,5 +215,27 @@ fn mark(status: Status) -> (Style, char) {
         Status::Passed => (PASS, '✓'),
         Status::Failed => (FAIL, '✗'),
         Status::Skipped => (DIM, '-'),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_cannot_start_another_command() {
+        let at = Location {
+            path: "a.test.ts".into(),
+            line: 3,
+            column: 5,
+        };
+        let text = "50%\n::error::other";
+        assert_eq!(
+            workflow("error", "a, b: c", text, Some(&at), "x", Path::new("/p")),
+            format!(
+                "::error file={},line=3,col=5,title=a%2C b%3A c::50%25%0A::error::other",
+                Path::new("/p").join("a.test.ts").display()
+            )
+        );
     }
 }

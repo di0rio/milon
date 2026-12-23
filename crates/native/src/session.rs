@@ -1,16 +1,17 @@
 //! Decides what runs, where and when.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
 use milon_protocol::{
-    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Settings, Shard, Status, TestError, Timings,
-    UnhandledError,
+    Command, Event, FileId, Outcome, PROTOCOL_VERSION, Settings, Shard, Status, Stream, TestError,
+    Timings, UnhandledError,
 };
 use rayon::prelude::*;
 use regex::Regex;
@@ -19,7 +20,7 @@ use sha1::{Digest, Sha1};
 use tokio::sync::mpsc;
 
 use crate::{
-    config::{Config, Project},
+    config::{Config, Left, Project},
     glob::{Matcher, relative, slashes},
     graph::{Graph, Module},
     pack,
@@ -27,6 +28,7 @@ use crate::{
     resolve::{PackageResolver, Target},
     setup::{HOST, Host, Setup},
     transform::{self, Request},
+    vite::Vite,
     watch::Watcher,
     worker::{self, Job, Order, Reply, Worker},
 };
@@ -35,6 +37,8 @@ pub enum Output {
     Event(Event),
     /// The project uses something this engine does not have. Nothing ran yet.
     Unsupported(String),
+    /// Vitest has to run these projects, next to this engine. Comes before anything else.
+    Left(Left),
     /// The teardown of `globalSetup` failed or did not end.
     ShutdownFailed,
 }
@@ -55,6 +59,30 @@ const WORKER_START_MS: f64 = 300.0;
 
 /// Above this, a worker is replaced, because some package keeps memory between files.
 const MAX_WORKER_BYTES: u64 = 1_500_000_000;
+
+/// `Math.sin` with this is what Vitest mixes files with.
+fn random(seed: f64) -> f64 {
+    let x = seed.sin() * 10_000.0;
+    x - x.floor()
+}
+
+/// The same order as Vitest for the same seed.
+fn shuffle(plan: &mut [Planned], mut seed: f64) {
+    for last in (0..plan.len()).rev() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        plan.swap(last, (random(seed) * (last + 1) as f64) as usize);
+        seed += 1.0;
+    }
+}
+
+/// The logs that wait for `onConsoleLog`, and everything that happened after them.
+#[derive(Default)]
+struct Logs {
+    /// Runs `logs.mjs` from the first log on.
+    filter: Option<Worker>,
+    /// With `true`, the next answer is about this one.
+    held: VecDeque<(Event, bool)>,
+}
 
 /// Where a file runs: a project and an environment such as `jsdom`.
 type Kind = (usize, String);
@@ -105,13 +133,32 @@ struct Selection {
     pattern: Option<String>,
 }
 
+/// Splits `a.test.ts:12`.
+fn with_line(filter: &str) -> Option<(&str, u32)> {
+    let (path, line) = filter.trim_start_matches("./").rsplit_once(':')?;
+    Some((path, line.parse().ok()?))
+}
+
 impl Selection {
     fn includes(&self, shown: &str) -> bool {
         self.filters.is_empty()
-            || self
-                .filters
-                .iter()
-                .any(|filter| shown.contains(filter.trim_start_matches("./")))
+            || self.filters.iter().any(|filter| match with_line(filter) {
+                Some((path, _)) => shown == path,
+                None => shown.contains(filter.trim_start_matches("./")),
+            })
+    }
+
+    /// Empty when all tests of the file run.
+    fn lines(&self, shown: &str) -> Vec<u32> {
+        let mut lines = Vec::new();
+        for filter in &self.filters {
+            match with_line(filter) {
+                Some((path, line)) if shown == path => lines.push(line),
+                None if shown.contains(filter.trim_start_matches("./")) => return vec![],
+                _ => {}
+            }
+        }
+        lines
     }
 }
 
@@ -154,6 +201,9 @@ pub struct Session {
     setup: Option<Setup>,
     /// The copies of [`DOM`] that Vitest finds, once a test needs them.
     dom: BTreeMap<&'static str, String>,
+    logs: RefCell<Logs>,
+    vite: Vite,
+    left: Option<Left>,
     /// Orders that arrived during a teardown.
     later: VecDeque<Command>,
 }
@@ -166,7 +216,11 @@ fn matchers(config: &Config) -> Result<Vec<Arc<Matcher>>, String> {
     config
         .projects
         .iter()
-        .map(|project| Matcher::new(&project.include, &project.exclude).map(Arc::new))
+        .map(|project| {
+            Matcher::new(&project.include, &project.exclude)?
+                .with_sources(&project.include_source)
+                .map(Arc::new)
+        })
         .collect::<Result<_, _>>()
         .map_err(|glob| format!("the file pattern {glob}"))
 }
@@ -209,16 +263,26 @@ fn take_shard(plan: &mut Vec<Planned>, Shard { index, count }: Shard) {
     plan.drain(..start(index - 1));
 }
 
+fn json(options: &serde_json::Map<String, serde_json::Value>) -> String {
+    serde_json::to_string(options).expect("options are valid JSON")
+}
+
 impl Session {
     pub async fn new(
         root: PathBuf,
         settings: Settings,
         outputs: mpsc::UnboundedSender<Output>,
+        closed: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let cache = probe::cache_folder(&root);
-        let config = probe::read(&root, &cache)
+        let options = json(&settings.options);
+        let mut config = probe::read(&root, &cache, &options)
             .await
             .map_err(|(Failure::Unsupported(reason) | Failure::Broken(reason))| reason)?;
+        let left = config.split(&settings)?;
+        if let Some(left) = &left {
+            let _ = outputs.send(Output::Left(left.clone()));
+        }
         let measures = !settings.watch && (settings.coverage || config.coverage);
         if measures {
             if let Some(blocker) = &config.coverage_blocker {
@@ -241,6 +305,7 @@ impl Session {
             .and_then(|text| serde_json::from_slice(&text).ok())
             .unwrap_or_default();
         let (sender, replies) = mpsc::unbounded_channel();
+        let vite = Vite::new(&root, &cache, &config.vitest, &settings.options, closed);
         Ok(Self {
             coverage: measures.then(|| Coverage {
                 folder: cache.join(format!("coverage-{}", std::process::id())),
@@ -278,12 +343,111 @@ impl Session {
             host: None,
             setup: None,
             dom: BTreeMap::new(),
+            logs: RefCell::default(),
+            vite,
+            left,
             later: VecDeque::new(),
         })
     }
 
     fn emit(&self, event: Event) {
-        let _ = self.outputs.send(Output::Event(event));
+        let held = &mut self.logs.borrow_mut().held;
+        if held.is_empty() {
+            let _ = self.outputs.send(Output::Event(event));
+        } else {
+            held.push_back((event, false));
+        }
+    }
+
+    /// Shows a log when `onConsoleLog` agrees. What comes later waits too, to stay in order.
+    fn emit_log(&mut self, event: Event) -> Result<(), String> {
+        let (true, Event::Log { stream, text, .. }) = (self.config.filters_logs, &event) else {
+            self.emit(event);
+            return Ok(());
+        };
+        if self.logs.borrow().filter.is_none() {
+            let id = self.next_worker;
+            self.next_worker += 1;
+            let filter = self.start_helper(id, worker::LOGS)?;
+            self.logs.borrow_mut().filter = Some(filter);
+        }
+        let mut logs = self.logs.borrow_mut();
+        if let Some(filter) = &logs.filter {
+            filter.send(&Order::Log {
+                stream: *stream,
+                // The test wrote whole lines.
+                text: format!("{text}\n"),
+            });
+        }
+        logs.held.push_back((event, true));
+        Ok(())
+    }
+
+    fn filter_said(&mut self, reply: Reply) {
+        let mut logs = self.logs.borrow_mut();
+        let mut answer = match reply {
+            Reply::Shown { shown, error } => {
+                if let Some(error) = error {
+                    let error = UnhandledError { path: None, error };
+                    // The run of this log can have ended, with its result still behind the log.
+                    let ended = logs.held.iter_mut().find_map(|(event, _)| match event {
+                        Event::RunFinished {
+                            outcome, errors, ..
+                        } => Some((outcome, errors)),
+                        _ => None,
+                    });
+                    if let Some((outcome, errors)) = ended {
+                        errors.push(error);
+                        if *outcome == Outcome::Passed && !self.config.ignores_errors() {
+                            *outcome = Outcome::Failed;
+                        }
+                    } else if let Some(run) = &mut self.run {
+                        run.errors.push(error);
+                    }
+                }
+                Some(shown)
+            }
+            // Better too many logs than none.
+            Reply::Exited | Reply::Broken { .. } => {
+                logs.filter = None;
+                for (_, asked) in &mut logs.held {
+                    *asked = false;
+                }
+                None
+            }
+            Reply::Output { stream, text } => {
+                let _ = self.outputs.send(Output::Event(Event::Log {
+                    stream,
+                    text,
+                    file: None,
+                }));
+                return;
+            }
+            _ => return,
+        };
+        while let Some((_, asked)) = logs.held.front() {
+            let shown = if *asked { answer.take() } else { Some(true) };
+            let Some(shown) = shown else { return };
+            if let Some((event, _)) = logs.held.pop_front()
+                && shown
+            {
+                let _ = self.outputs.send(Output::Event(event));
+            }
+        }
+    }
+
+    /// A process that reads the config again, with Vitest.
+    fn start_helper(&self, id: usize, code: &str) -> Result<Worker, String> {
+        let script = worker::script(&self.cache, code)
+            .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
+        let kind = (0, "helper".to_owned());
+        let helper = Worker::start(id, kind, &self.root, &[], false, &script, &self.sender)
+            .map_err(|error| format!("Node.js did not start ({error})"))?;
+        helper.send(&Order::Prepare {
+            vitest: slashes(&self.config.vitest),
+            options: &self.settings.options,
+        });
+        Ok(helper)
     }
 
     /// Returns when milon asks to stop or is gone. `Err` means that the project needs Vitest.
@@ -312,6 +476,7 @@ impl Session {
                     }
                 } => match command {
                     Some(Command::Run { files, filters, changed, name_pattern, update }) => {
+                        let filters = filters.iter().map(|it| self.local(it)).collect();
                         self.selection = Selection { filters, changed, pattern: name_pattern };
                         self.abandon();
                         let complete = files.is_empty();
@@ -341,6 +506,19 @@ impl Session {
                 }
             }
         }
+    }
+
+    /// A filter as the paths of the project are written: relative and with `/`.
+    fn local(&self, filter: &str) -> String {
+        let (path, line) = match with_line(filter) {
+            Some((path, line)) => (path, format!(":{line}")),
+            None => (filter, String::new()),
+        };
+        if !Path::new(path).is_absolute() {
+            return filter.to_owned();
+        }
+        let path = crate::real_path(Path::new(path)).unwrap_or_else(|_| path.into());
+        relative(&self.root, &path) + &line
     }
 
     fn plan(&mut self, files: &[FileId]) -> Result<Vec<Planned>, String> {
@@ -454,13 +632,9 @@ impl Session {
                     return false;
                 };
                 let changed = &changed[&kind];
-                graph.reachable(self.entries(it)).iter().any(|id| {
-                    changed.contains(id)
-                        || id
-                            .split('?')
-                            .next()
-                            .is_some_and(|file| changed.contains(file))
-                })
+                let loads = graph.reachable(self.entries(it));
+                let mut loads = loads.iter().filter_map(|id| graph.get(id));
+                loads.any(|module| module.depends_on(changed))
             })
             .map(|it| it.file.clone())
             .collect()
@@ -509,10 +683,19 @@ impl Session {
             let failed = |it: &Planned| self.failed.contains(&it.file);
             failed(b).cmp(&failed(a)).then(time(b).total_cmp(&time(a)))
         });
+        if let Some(seed) = self.config.seed.filter(|_| self.config.shuffles_files) {
+            let name =
+                |it: &Planned| (it.file.project.clone().unwrap_or_default(), it.path.clone());
+            plan.sort_by_cached_key(name);
+            shuffle(&mut plan, seed);
+        }
+        plan.sort_by_key(|it| self.group(it));
 
         // Node starts while Rust compiles.
         if !plan.is_empty() && self.workers.is_empty() {
-            for _ in 0..self.limit(plan.iter().map(|it| &it.file)) {
+            let first = self.group(&plan[0]);
+            let files = plan.iter().filter(|it| self.group(it) == first);
+            for _ in 0..self.limit(files.map(|it| (it.kind.0, &it.file))) {
                 self.add_worker(plan[0].kind.clone())?;
             }
         }
@@ -534,8 +717,14 @@ impl Session {
                     .collect()
             });
             self.host = Some(
-                Host::start(&self.root, watch, projects, &self.sender)
-                    .map_err(|error| format!("Node.js did not start ({error})"))?,
+                Host::start(
+                    &self.root,
+                    watch,
+                    projects,
+                    &self.settings.options,
+                    &self.sender,
+                )
+                .map_err(|error| format!("Node.js did not start ({error})"))?,
             );
         }
         // While watching, all files stay known, because a change can reach any of them.
@@ -558,7 +747,16 @@ impl Session {
         self.emit(Event::RunStarted {
             files: plan.iter().map(|it| it.file.clone()).collect(),
             complete,
+            joins: false,
         });
+        if let Some(seed) = self.config.seed {
+            // The way to get the same order again.
+            self.emit(Event::Log {
+                stream: Stream::Stdout,
+                text: format!("Random order, with the seed {seed}"),
+                file: None,
+            });
+        }
         self.run = Some(Run {
             started: Instant::now(),
             queue: plan.into(),
@@ -589,12 +787,18 @@ impl Session {
             let project = &self.config.projects[index];
             let graph = match self.graphs.entry((index, dom)) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => entry.insert(Graph::new(
-                    Arc::new(project.clone()),
-                    if dom { &project.client } else { &project.ssr },
-                )?),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let path = self.cache.join(format!("vite-{index}-{dom}.json"));
+                    let keeps = self
+                        .config
+                        .fingerprint
+                        .clone()
+                        .filter(|_| project.keeps_vite);
+                    let store = keeps.map(|it| (path, it));
+                    entry.insert(Graph::new(Arc::new(project.clone()), dom, store)?)
+                }
             };
-            graph.load(entries)?;
+            graph.load(entries, &mut self.vite)?;
         }
         Ok(())
     }
@@ -627,11 +831,16 @@ impl Session {
 
     /// How many workers finish these files first. Each one takes time to start, so more of
     /// them can be slower.
-    fn limit<'a>(&self, files: impl IntoIterator<Item = &'a FileId>) -> usize {
+    fn limit<'a>(&self, files: impl IntoIterator<Item = (usize, &'a FileId)>) -> usize {
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let mut allowed = usize::MAX;
         let times: Vec<_> = files
             .into_iter()
-            .map(|file| self.durations.get(&file.path).copied())
+            .map(|(project, file)| {
+                let workers = self.config.projects[project].workers();
+                allowed = allowed.min(workers.unwrap_or(allowed));
+                self.durations.get(&file.path).copied()
+            })
             .collect();
         let known: Option<Vec<f64>> = times.iter().copied().collect();
         let useful = match known {
@@ -642,24 +851,30 @@ impl Session {
             }
             None => cores / 2,
         };
-        let mut limit = useful.min(cores.saturating_sub(1)).min(times.len());
-        for project in &self.config.projects {
-            if !project.file_parallelism {
-                limit = 1;
-            }
-            limit = limit.min(project.max_workers.unwrap_or(limit));
-        }
-        limit.max(1)
+        let limit = useful.min(cores.saturating_sub(1)).min(times.len());
+        limit.min(allowed).max(1)
+    }
+
+    fn group(&self, planned: &Planned) -> i64 {
+        self.config.projects[planned.kind.0].group()
     }
 
     fn add_worker(&mut self, kind: Kind) -> Result<(), String> {
         let id = self.next_worker;
         self.next_worker += 1;
-        let exec_argv = &self.config.projects[kind.0].exec_argv;
+        let project = &self.config.projects[kind.0];
         let script = worker::script(&self.cache, worker::RUNNER)
             .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
-        let worker = Worker::start(id, kind, &self.root, exec_argv, &script, &self.sender)
-            .map_err(|error| format!("Node.js did not start ({error})"))?;
+        let worker = Worker::start(
+            id,
+            kind,
+            &self.root,
+            &project.exec_argv,
+            project.threads,
+            &script,
+            &self.sender,
+        )
+        .map_err(|error| format!("Node.js did not start ({error})"))?;
         self.workers.push(worker);
         self.init_workers();
         Ok(())
@@ -692,6 +907,7 @@ impl Session {
                 env: &setup.env,
                 provided,
                 bail,
+                silent: self.config.silent,
                 coverage: self.coverage.as_ref().map(|it| it.folder.as_path()),
             });
             worker.told = true;
@@ -701,20 +917,16 @@ impl Session {
     /// Node and Vitest start next to the tests, because the report needs them right after.
     fn start_reporter(&mut self) -> Result<(), String> {
         let id = self.next_worker;
-        let Some(coverage) = &mut self.coverage else {
+        let Some(coverage) = &self.coverage else {
             return Ok(());
         };
         self.next_worker += 1;
-        let cache = |error| format!("a cache folder that cannot be written ({error})");
-        fs::create_dir_all(&coverage.folder).map_err(cache)?;
-        let script = worker::script(&self.cache, worker::COVERAGE).map_err(cache)?;
-        let kind = (0, "coverage".to_owned());
-        let reporter = Worker::start(id, kind, &self.root, &[], &script, &self.sender)
-            .map_err(|error| format!("Node.js did not start ({error})"))?;
-        reporter.send(&Order::Prepare {
-            vitest: slashes(&self.config.vitest),
-        });
-        coverage.reporter = Some(reporter);
+        fs::create_dir_all(&coverage.folder)
+            .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
+        let reporter = self.start_helper(id, worker::COVERAGE)?;
+        if let Some(coverage) = &mut self.coverage {
+            coverage.reporter = Some(reporter);
+        }
         Ok(())
     }
 
@@ -811,15 +1023,27 @@ impl Session {
         let Some(mut run) = self.run.take() else {
             return Ok(());
         };
+        // A group starts when nothing of the one before runs any more.
+        let running = self
+            .workers
+            .iter()
+            .filter(|it| it.job.is_some())
+            .map(|it| self.config.projects[it.kind.0].group());
+        let group = running
+            .chain(run.queue.iter().map(|it| self.group(it)))
+            .min();
+        let now = |it: &Planned| Some(self.group(it)) == group;
+        let mut current: VecDeque<_> = run.queue.iter().filter(|it| now(it)).cloned().collect();
+        run.queue.drain(..current.len());
         for index in 0..self.workers.len() {
             let worker = &mut self.workers[index];
             if !worker.ready || worker.job.is_some() {
                 continue;
             }
-            let Some(next) = run.queue.iter().position(|it| it.kind == worker.kind) else {
+            let Some(next) = current.iter().position(|it| it.kind == worker.kind) else {
                 continue;
             };
-            let Some(planned) = run.queue.remove(next) else {
+            let Some(planned) = current.remove(next) else {
                 continue;
             };
             let graph = &self.graphs[&(planned.kind.0, has_dom(&planned.kind.1))];
@@ -837,6 +1061,7 @@ impl Session {
                 modules,
                 environment_options: planned.options,
                 pattern: self.selection.pattern.as_deref(),
+                lines: self.selection.lines(&planned.file.path),
                 update: run.update,
             });
             worker.job = Some(Job {
@@ -846,7 +1071,7 @@ impl Session {
         }
 
         let busy = self.workers.iter().filter(|it| it.job.is_some()).count();
-        if run.queue.is_empty() && busy == 0 {
+        if current.is_empty() && busy == 0 {
             if self.report_coverage(&mut run) {
                 self.run = Some(run);
             } else {
@@ -856,19 +1081,18 @@ impl Session {
         }
         // Some file can still wait for a kind of worker that nobody has.
         let limit = self.limit(
-            run.queue.iter().map(|it| &it.file).chain(
+            current.iter().map(|it| (it.kind.0, &it.file)).chain(
                 self.workers
                     .iter()
-                    .filter_map(|it| Some(&it.job.as_ref()?.file)),
+                    .filter_map(|it| Some((it.kind.0, &it.job.as_ref()?.file))),
             ),
         );
-        let waiting = run
-            .queue
+        let waiting = current
             .iter()
             .map(|it| it.kind.clone())
             .collect::<BTreeSet<_>>();
         for kind in waiting {
-            let wanted = run.queue.iter().filter(|it| it.kind == kind).count();
+            let wanted = current.iter().filter(|it| it.kind == kind).count();
             let coming = self
                 .workers
                 .iter()
@@ -886,6 +1110,9 @@ impl Session {
                 self.add_worker(kind.clone())?;
             }
         }
+        for planned in current.into_iter().rev() {
+            run.queue.push_front(planned);
+        }
         self.run = Some(run);
         Ok(())
     }
@@ -895,14 +1122,9 @@ impl Session {
         if let Some(coverage) = &mut self.coverage {
             coverage.reporter = None;
         }
-        let ignore = self
-            .config
-            .projects
-            .iter()
-            .any(|project| project.ignore_unhandled);
         let failed = run.failed
             || (run.empty && !self.config.pass_with_no_tests)
-            || (!run.errors.is_empty() && !ignore);
+            || (!run.errors.is_empty() && !self.config.ignores_errors());
         self.emit(Event::RunFinished {
             outcome: if run.stop_at.is_some() {
                 Outcome::Interrupted
@@ -1111,6 +1333,16 @@ impl Session {
             self.reporter_said(reply);
             return Ok(());
         }
+        if self
+            .logs
+            .borrow()
+            .filter
+            .as_ref()
+            .is_some_and(|it| it.id == id)
+        {
+            self.filter_said(reply);
+            return Ok(());
+        }
         // Late words from a worker that was dropped.
         let Some(index) = self.workers.iter().position(|it| it.id == id) else {
             return Ok(());
@@ -1122,6 +1354,9 @@ impl Session {
                 self.compiled |= compiled;
                 return self.assign();
             }
+            Reply::Event {
+                event: event @ Event::Log { .. },
+            } => return self.emit_log(event),
             Reply::Event { event } => self.report(index, event),
             Reply::Unhandled { error } => {
                 if let Some(run) = &mut self.run {
@@ -1172,6 +1407,7 @@ impl Session {
                 );
             }
             Reply::Covered { .. }
+            | Reply::Shown { .. }
             | Reply::Setup { .. }
             | Reply::SetupFailed { .. }
             | Reply::SetupWatches
@@ -1206,6 +1442,7 @@ impl Session {
                 tests: job.started.elapsed().as_secs_f64() * 1000.0,
                 ..Timings::default()
             },
+            obsolete: vec![],
         };
         self.note(&event);
         self.emit(event);
@@ -1267,7 +1504,7 @@ impl Session {
             .expect("the worker got files from it");
         let importer = importer.map_or(root.as_str(), |it| it.split('?').next().unwrap_or(it));
         let mut modules: Vec<Arc<Module>> = Vec::new();
-        let target = match graph.resolve(importer, id) {
+        let target = match graph.resolve(importer, id, &mut self.vite) {
             Some(Target::Source(id)) => {
                 if let Some(job) = &worker.job {
                     self.dynamic
@@ -1276,7 +1513,7 @@ impl Session {
                         .insert(id.clone());
                 }
                 // Too late to change engines, so the test shows what is missing.
-                if let Err(what) = graph.load([id.clone()]) {
+                if let Err(what) = graph.load([id.clone()], &mut self.vite) {
                     modules.push(Arc::new(Module {
                         id: id.clone(),
                         error: Some(format!("milon does not support {what}")),
@@ -1312,8 +1549,11 @@ impl Session {
         commands: &mut mpsc::UnboundedReceiver<Command>,
     ) -> Result<(), String> {
         self.broken = false;
+        // It has the old `onConsoleLog`.
+        self.filter_said(Reply::Exited);
         self.matchers = matchers(&config)?;
         self.config = config;
+        self.vite.restart(&self.config.vitest);
         self.dom.clear();
         self.graphs.clear();
         self.abandon();
@@ -1348,8 +1588,18 @@ impl Session {
                     || path.ends_with("tsconfig.json")
             })
         {
-            match probe::read(&self.root, &self.cache).await {
-                Ok(config) => return self.reconfigure(config, commands).await,
+            match probe::read(&self.root, &self.cache, &json(&self.settings.options)).await {
+                Ok(mut config) => {
+                    let left = config.split(&self.settings)?;
+                    // The other engine knows only the projects that it started with.
+                    if left.as_ref().map(|it| &it.projects)
+                        != self.left.as_ref().map(|it| &it.projects)
+                    {
+                        let reason = left.or(self.left.take()).map(|it| it.reason);
+                        return Err(reason.unwrap_or_default());
+                    }
+                    return self.reconfigure(config, commands).await;
+                }
                 Err(Failure::Unsupported(reason)) => return Err(reason),
                 // Often a file saved halfway. Other files can have changed with it.
                 Err(Failure::Broken(reason)) => {
@@ -1392,6 +1642,7 @@ impl Session {
                 !knows(&file) && self.unused.insert(file)
             };
         }
+        self.vite.forget();
         let mut run = self.affected(self.known.values(), &files, came_or_went);
         let mut forgotten = Vec::new();
         for graph in self.graphs.values_mut() {
@@ -1424,7 +1675,7 @@ impl Session {
                             path: shown.clone(),
                         });
                     }
-                } else if self.matchers[index].is_test(&relative(&project.dir, path))
+                } else if self.matchers[index].has_tests(&project.dir, path)
                     && self.selection.includes(&shown)
                 {
                     // Again even when known, because its environment comment can be new.

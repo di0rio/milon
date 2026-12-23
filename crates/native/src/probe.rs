@@ -166,8 +166,8 @@ pub fn installed(root: &Path) -> String {
 }
 
 /// Everything that can change what the config says.
-fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
-    const NAMES: [&str; 9] = [
+fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf], options: &str) -> String {
+    const NAMES: [&str; 13] = [
         "vitest.config.ts",
         "vitest.config.mts",
         "vitest.config.js",
@@ -176,6 +176,10 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
         "vite.config.mts",
         "vite.config.js",
         "vite.config.mjs",
+        "svelte.config.js",
+        "svelte.config.mjs",
+        "svelte.config.ts",
+        "svelte.config.mts",
         "package.json",
     ];
     let mut parts = BTreeMap::new();
@@ -232,6 +236,7 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf]) -> String {
     let mut hasher = FxBuildHasher.build_hasher();
     hasher.write(format!("{} {parts:?}", env!("CARGO_PKG_VERSION")).as_bytes());
     hasher.write(PROBE.as_bytes());
+    hasher.write(options.as_bytes());
     format!("{:016x}", hasher.finish())
 }
 
@@ -239,7 +244,8 @@ fn roots(config: &Config) -> Vec<PathBuf> {
     config.projects.iter().map(|it| it.root.clone()).collect()
 }
 
-pub async fn read(root: &Path, cache: &Path) -> Result<Config, Failure> {
+/// `options` win over the config, as JSON.
+pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Failure> {
     let path = cache.join("config.json");
     // A config can hold secrets, from variables that a package reads for it too, and a CI can
     // keep the cache where others can read it.
@@ -250,13 +256,16 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, Failure> {
     } else if let Some(cached) = fs::read(&path)
         .ok()
         .and_then(|text| serde_json::from_slice::<Cached>(&text).ok())
-        && cached.fingerprint == fingerprint(root, &cached.files, &roots(&cached.config))
+        && cached.fingerprint == fingerprint(root, &cached.files, &roots(&cached.config), options)
     {
-        return Ok(cached.config);
+        return Ok(Config {
+            fingerprint: Some(cached.fingerprint),
+            ..cached.config
+        });
     }
 
     let mut node = Command::new("node")
-        .args(["--input-type=module", "--eval", PROBE])
+        .args(["--input-type=module", "--eval", PROBE, options])
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -293,7 +302,7 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, Failure> {
                 return Ok(*config);
             }
             let cached = Cached {
-                fingerprint: fingerprint(root, &files, &roots(&config)),
+                fingerprint: fingerprint(root, &files, &roots(&config), options),
                 files,
                 config: *config,
             };
@@ -305,7 +314,10 @@ pub async fn read(root: &Path, cache: &Path) -> Result<Config, Failure> {
             });
             // A read-only home only costs time.
             drop(saved);
-            Ok(cached.config)
+            Ok(Config {
+                fingerprint: Some(cached.fingerprint),
+                ..cached.config
+            })
         }
         Err(error) => Err(Failure::Unsupported(format!(
             "a config that milon could not read ({error})"
@@ -324,7 +336,7 @@ mod tests {
         fs::create_dir_all(&vitest).unwrap();
         let fingerprint_of = |version: &str| {
             fs::write(vitest.join("package.json"), version).unwrap();
-            fingerprint(&root, &[], &[])
+            fingerprint(&root, &[], &[], "{}")
         };
         let (old, new, again) = (
             fingerprint_of("5.1.2"),
@@ -358,7 +370,7 @@ mod tests {
                 let file = fs::File::options().append(true).open(path).unwrap();
                 file.set_modified(time).unwrap();
             }
-            fingerprint(&root, &[], &[])
+            fingerprint(&root, &[], &[], "{}")
         };
         let (old, again, new) = (
             fingerprint_at(1000, "a"),
