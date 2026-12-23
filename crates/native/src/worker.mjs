@@ -222,17 +222,39 @@ async function loadPackages(path) {
 }
 
 /**
- * jsdom is about 700 files, and reading them takes most of the time that a worker needs to
- * start. Vitest imports it by itself, and finds this copy. It stays for all the test files.
+ * jsdom and happy-dom are about 700 files, and reading them takes most of the time that a worker
+ * needs to start. Vitest imports them by itself, and finds this copy. It stays for all the test
+ * files.
  */
-function loadEnvironment(id) {
+async function loadEnvironment(id) {
   try {
-    const { module } = load(id, new Map())
-    if (module) Module._cache[fileURLToPath(pathToFileURL(id))] = module
+    // Node.js 22.12 cannot take an ES module from here.
+    if (packages[id][0] === 'esm' && !Module.registerHooks) return await import(pathToFileURL(id).href)
+    const record = load(id, new Map())
+    if (record.module) Module._cache[fileURLToPath(pathToFileURL(id))] = record.module
+    else await giveToNode(id, record.namespace)
   } catch {
     // Node loads it, and reports what is wrong with it.
+  } finally {
+    dirty = false
   }
-  dirty = false
+}
+
+/** Makes `namespace` what Node imports for this ES module. */
+async function giveToNode(id, namespace) {
+  const { href } = pathToFileURL(id)
+  const names = Object.keys(namespace)
+  const source = `const it = process.milon;${names.map((name, index) => `const _${index} = it[${JSON.stringify(name)}];export { _${index} as ${JSON.stringify(name)} };`).join('')}`
+  const hooks = Module.registerHooks({
+    load: (url, context, next) => (url === href ? { format: 'module', source, shortCircuit: true } : next(url, context)),
+  })
+  process.milon = namespace
+  try {
+    await import(href)
+  } finally {
+    delete process.milon
+    hooks.deregister()
+  }
 }
 
 /** Keeps the functions that V8 already compiled. */
@@ -778,15 +800,11 @@ async function init(message) {
     else process.env[name] = value
   }
   const url = path => pathToFileURL(`${vitestRoot}/dist/${path}`).href
-  const environment = message.environment
-  const warm = environment === 'happy-dom'
-    ? import(pathToFileURL(createRequire(`${vitestRoot}/dist/x.js`).resolve(environment)).href).catch(() => {})
-    : undefined
-  ;[vitestWorker, vitestIndex] = await Promise.all([import(url('worker.js')), import(url('index.js')), warm])
+  ;[vitestWorker, vitestIndex] = await Promise.all([import(url('worker.js')), import(url('index.js'))])
   natives.set('vitest', vitestIndex)
   if (message.coverage) await countAllTheTime()
   await loadPackages(message.packages)
-  if (message.environment_package) loadEnvironment(message.environment_package)
+  if (message.environment_package) await loadEnvironment(message.environment_package)
   vitestWorker.init({
     post: fromVitest,
     on: listener => vitestListeners.add(listener),
@@ -800,7 +818,7 @@ async function init(message) {
     poolId: message.worker,
     workerId: message.worker,
     options: { reportMemory: false },
-    context: { environment: { name: environment, options: null }, config, pool: 'forks' },
+    context: { environment: { name: message.environment, options: null }, config, pool: 'forks' },
   })
   send({ type: 'ready', compiled: packageScript.cachedDataRejected === false })
 }
