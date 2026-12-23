@@ -184,7 +184,21 @@ fn native_engine_agrees_with_vitest() {
                     ));
                 }
                 "file_finished" => {
-                    results.insert(format!("{} {}", event["file"]["path"], event["status"]));
+                    // Each compiler explains these two in its own words.
+                    let compiled = !["src/glob-error.test.ts", "src/syntax-error.test.ts"]
+                        .contains(&event["file"]["path"].as_str().unwrap());
+                    let errors: Vec<_> = event["errors"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|error| {
+                            compiled.then(|| (&error["message"], &error["stack"][0]["line"]))
+                        })
+                        .collect();
+                    results.insert(format!(
+                        "{} {} {errors:?}",
+                        event["file"]["path"], event["status"]
+                    ));
                 }
                 "run_finished" => {
                     let errors = event["errors"].as_array().unwrap().iter();

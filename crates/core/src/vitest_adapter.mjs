@@ -119,7 +119,8 @@ const reporter = {
       type: 'file_finished',
       file: fileId(module.project, module.moduleId),
       status: toStatus(module.state()),
-      errors: module.errors().map(toError),
+      // A hook can also fail inside a `describe`, and then no test and no file has the error.
+      errors: [module, ...module.children.allSuites()].flatMap(suite => suite.errors()).map(toError),
       timings: {
         environment: timing.environmentSetupDuration,
         setup: timing.setupDuration,

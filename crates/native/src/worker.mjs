@@ -433,7 +433,8 @@ function reportTest(test) {
 }
 
 function reportFile(failure) {
-  const errors = (file?.result?.errors ?? []).map(toError)
+  // The file, and every `describe` in it: a hook can fail in any of them.
+  const errors = [...tasks.values()].filter(task => task.type === 'suite').flatMap(suite => suite.result?.errors ?? []).map(toError)
   if (failure) errors.push(toError(failure))
   // Vitest marks the tests it did not reach as skipped, and the file as passed.
   if (job.cancelled && errors.length === 0 && file?.result?.state !== 'fail') {
