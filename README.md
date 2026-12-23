@@ -27,7 +27,7 @@ Its engine is written in Rust and runs your tests with the `vi`, `expect` and sn
 
 Personal, open-source project (MIT, see [LICENSE](LICENSE)). milon is not affiliated with the Vitest team.
 
-> **Early work.** Coverage is not supported yet: milon turns it off and says so. [Some projects](#what-still-runs-in-vitest) still run in Vitest's own engine.
+> **Early work.** [Some projects](#what-still-runs-in-vitest) still run in Vitest's own engine.
 
 ## Quick start
 
@@ -100,6 +100,8 @@ It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64). Th
 milon                 # opens, and runs the affected tests when you save
 milon button          # only files whose path contains "button"
 milon -t 'adds two'   # only tests whose name matches
+milon -u              # writes new and changed snapshots, then exits
+milon --coverage      # runs once and measures coverage
 ```
 
 If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milon button`, `pnpm milon button`, `bunx milon button`.
@@ -123,7 +125,7 @@ In CI and in pipes, milon runs once and prints plain text. `milon run` does the 
 | Exit code | Meaning |
 |---|---|
 | `0` | passed |
-| `1` | tests failed |
+| `1` | tests failed, or coverage is below its threshold |
 | `2` | could not run |
 | `130` | interrupted |
 
@@ -153,7 +155,9 @@ Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 thre
 
 ### What still runs in Vitest
 
-milon switches to Vitest's own engine and says why when a project uses `globalSetup`, coverage, `import.meta.glob`, browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte), or Vitest 3. `--engine vitest` forces it.
+milon switches to Vitest's own engine and says why when a project uses coverage, browser mode, type tests, benchmarks, a custom environment, plugins that compile code (such as Vue or Svelte, or Babel and SWC plugins added to the React one), Vite compiler settings it does not read (`define`, `jsxInject`, old `target`s and the like), `server.deps.external`, or Vitest 3. `--engine vitest` forces it.
+
+Vitest's reporters do not run in milon. If your config has `outputFile` (a JUnit report, for example), milon says that it does not write it.
 
 ### The code
 

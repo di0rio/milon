@@ -84,6 +84,30 @@ fn unhandled_error_fails_a_run_whose_tests_passed() {
     }
 }
 
+#[test]
+fn workers_start_where_vitest_was_started() {
+    for engine in ENGINES {
+        let output = milon("cwd", &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn settings_the_native_engine_does_not_read_fall_back() {
+    let output = milon("blocked", &["--engine=native", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("Babel plugins in @vitejs/plugin-react"),
+        "{}",
+        stdout(&output)
+    );
+}
+
 /// `fixtures/parity` is full of traps: mocks, snapshots, state left behind by another file,
 /// errors of every kind.
 #[test]
@@ -138,12 +162,72 @@ fn native_engine_agrees_with_vitest() {
     assert_eq!(vitest.0, native.0);
 }
 
+/// Files run one after another in the same process, and each one leaves everything it can
+/// changed.
+#[test]
+fn files_do_not_see_what_others_changed() {
+    for fixture in ["isolation", "isolation-vitest"] {
+        let output = milon(fixture, &["--engine=native"]);
+        assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    }
+}
+
 #[test]
 fn native_engine_steps_aside_when_it_lacks_something() {
-    let output = milon("failing-teardown", &["--engine=native"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(stderr(&output).contains("because of globalSetup"));
-    assert!(stderr(&output).contains("teardown failed"));
+    let output = milon("blocker", &["--engine=native"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("because of onUnhandledError"));
+}
+
+/// Also `test.provide` and `test.execArgv`.
+#[test]
+fn global_setup_reaches_the_tests() {
+    for engine in ENGINES {
+        let output = command("global-setup")
+            .arg(engine)
+            .env("DELETE_ME", "1")
+            .output()
+            .unwrap();
+        let (text, errors) = (stdout(&output), stderr(&output));
+        assert_eq!(output.status.code(), Some(0), "{engine} {text} {errors}");
+        assert!(text.contains("Tests  3 passed"), "{engine} {text}");
+        assert!(errors.contains("global teardown ran"), "{engine} {errors}");
+        assert!(!errors.contains("own engine"), "{engine} {errors}");
+    }
+}
+
+#[test]
+fn failing_setup_stops_the_run() {
+    for engine in ENGINES {
+        let output = milon("failing-setup", &[engine]);
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{engine} {text}");
+        assert!(text.contains("setup broke"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn a_teardown_that_never_ends_does_not_fail_the_run() {
+    for engine in ENGINES {
+        let output = milon("endless-teardown", &[engine]);
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+    }
+}
+
+#[test]
+fn an_empty_run_passes_when_the_config_allows_it() {
+    for engine in ENGINES {
+        let output = milon("no-tests", &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stderr(&output)
+        );
+        // The same project asks for a report, which must not go missing in silence.
+        assert!(stderr(&output).contains("test.outputFile"), "{engine}");
+    }
 }
 
 #[cfg(unix)]
@@ -161,20 +245,26 @@ fn a_test_that_kills_its_process_fails_alone() {
 
 #[test]
 fn failing_teardown_fails_the_run() {
-    let output = milon("failing-teardown", &[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(
-        stderr(&output).contains("teardown failed"),
-        "{}",
-        stderr(&output)
-    );
+    for engine in ENGINES {
+        let output = milon("failing-teardown", &[engine]);
+        let errors = stderr(&output);
+        assert_eq!(output.status.code(), Some(1), "{engine} {errors}");
+        assert!(errors.contains("teardown failed"), "{engine} {errors}");
+    }
 }
 
 #[test]
-fn coverage_is_skipped_out_loud() {
+fn a_missed_coverage_threshold_fails_the_run() {
     let output = milon("coverage", &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(stderr(&output).contains("does not meet global threshold"));
+}
+
+#[test]
+fn coverage_can_be_asked_for() {
+    let output = milon("basic", &["--coverage", "pass"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(stderr(&output).contains("does not support coverage"));
+    assert!(stdout(&output).contains("% Stmts"), "{}", stdout(&output));
 }
 
 #[test]
@@ -217,4 +307,32 @@ fn ctrl_c_ends_a_stuck_teardown() {
     assert!(interrupted.success());
     assert_eq!(child.wait().unwrap().code(), Some(130));
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn update_writes_snapshots() {
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let name = format!("update-{index}");
+        let folder = format!("{FIXTURES}{name}");
+        std::fs::create_dir_all(format!("{folder}/__snapshots__")).unwrap();
+        std::fs::write(
+            format!("{folder}/old.test.ts"),
+            "import { expect, it } from 'vitest'\nit('a', () => expect(1).toMatchSnapshot())\nit('b', () => { expect(2).toMatchInlineSnapshot(`3`) })\n",
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{folder}/__snapshots__/old.test.ts.snap"),
+            "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n\nexports[`a 1`] = `9`;\n",
+        )
+        .unwrap();
+        let codes = [&[engine][..], &[engine, "-u"], &[engine]]
+            .map(|args| milon(&name, args).status.code());
+        let test = std::fs::read_to_string(format!("{folder}/old.test.ts")).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(codes, [Some(1), Some(0), Some(0)], "{engine}");
+        assert!(
+            test.contains("toMatchInlineSnapshot(`2`)"),
+            "{engine} {test}"
+        );
+    }
 }

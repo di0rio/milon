@@ -1,0 +1,238 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`import() with a template > finds the file 1`] = `
+{
+  "default": "default b",
+  "page": "b",
+}
+`;
+
+exports[`import() with a template > gives text 1`] = `
+"export const page = 'b'
+export default 'default b'
+"
+`;
+
+exports[`import() with a template > joins parts 1`] = `
+{
+  "page": "sub/c",
+}
+`;
+
+exports[`import() with a template > knows one level 1`] = `[Error: Unknown variable dynamic import: ./glob/pages/sub/deep/d.ts. Note that variables only represent file names one level deep.]`;
+
+exports[`import() with a template > knows the files 1`] = `[Error: Unknown variable dynamic import: ./glob/pages/nothing.ts]`;
+
+exports[`import.meta.glob > can ignore case 1`] = `
+[
+  "./glob/pages/a.ts",
+]
+`;
+
+exports[`import.meta.glob > can see everything 1`] = `
+[
+  "./glob/pages/.dot/e.ts",
+  "./glob/pages/.hidden.ts",
+  "./glob/pages/[id].ts",
+  "./glob/pages/_private.ts",
+  "./glob/pages/a.ts",
+  "./glob/pages/b.ts",
+  "./glob/pages/node_modules/f.ts",
+  "./glob/pages/sub/c.ts",
+  "./glob/pages/sub/deep/d.ts",
+]
+`;
+
+exports[`import.meta.glob > finds hidden files by name 1`] = `
+[
+  "./glob/pages/.dot/e.ts",
+  "./glob/pages/.hidden.ts",
+]
+`;
+
+exports[`import.meta.glob > follows aliases 1`] = `
+[
+  "/src/glob/pages/[id].ts",
+  "/src/glob/pages/_private.ts",
+  "/src/glob/pages/b.ts",
+]
+`;
+
+exports[`import.meta.glob > gives only names or only values 1`] = `
+[
+  "./glob/pages/[id].ts",
+  "./glob/pages/_private.ts",
+  "./glob/pages/a.ts",
+  "./glob/pages/b.ts",
+]
+`;
+
+exports[`import.meta.glob > gives only names or only values 2`] = `
+[
+  "a",
+  "b",
+]
+`;
+
+exports[`import.meta.glob > gives text 1`] = `
+{
+  "./glob/pages/a.ts": "export const page = 'a'
+export default 'default a'
+",
+}
+`;
+
+exports[`import.meta.glob > gives text 2`] = `
+{
+  "./glob/pages/a.ts": {
+    "default": "export const page = 'a'
+export default 'default a'
+",
+  },
+}
+`;
+
+exports[`import.meta.glob > gives text 3`] = `
+{
+  "./glob/pages/b.ts": "export const page = 'b'
+export default 'default b'
+",
+}
+`;
+
+exports[`import.meta.glob > gives text 4`] = `
+{
+  "./glob/pages/b.ts": {
+    "default": "default b",
+    "page": "b",
+  },
+}
+`;
+
+exports[`import.meta.glob > leaves out what is negated 1`] = `
+[
+  "./glob/more/x.tsx",
+  "./glob/more/y.js",
+  "./glob/pages/[id].ts",
+  "./glob/pages/a.ts",
+  "./glob/pages/b.ts",
+  "./glob/pages/sub/c.ts",
+]
+`;
+
+exports[`import.meta.glob > loads at once 1`] = `
+{
+  "./glob/pages/[id].ts": {
+    "page": "id",
+  },
+  "./glob/pages/_private.ts": {
+    "page": "_private",
+  },
+  "./glob/pages/a.ts": {
+    "default": "default a",
+    "page": "a",
+  },
+  "./glob/pages/b.ts": {
+    "default": "default b",
+    "page": "b",
+  },
+}
+`;
+
+exports[`import.meta.glob > loads when asked 1`] = `
+{
+  "./glob/pages/[id].ts": {
+    "page": "id",
+  },
+  "./glob/pages/_private.ts": {
+    "page": "_private",
+  },
+  "./glob/pages/a.ts": {
+    "default": "default a",
+    "page": "a",
+  },
+  "./glob/pages/b.ts": {
+    "default": "default b",
+    "page": "b",
+  },
+}
+`;
+
+exports[`import.meta.glob > starts at the root 1`] = `
+[
+  "/src/glob/pages/[id].ts",
+  "/src/glob/pages/_private.ts",
+  "/src/glob/pages/a.ts",
+  "/src/glob/pages/b.ts",
+  "/src/glob/pages/sub/c.ts",
+  "/src/glob/pages/sub/deep/d.ts",
+]
+`;
+
+exports[`import.meta.glob > takes a base 1`] = `
+{
+  "./a.ts": {
+    "default": "default a",
+    "page": "a",
+  },
+  "./b.ts": {
+    "default": "default b",
+    "page": "b",
+  },
+  "./sub/c.ts": {
+    "page": "sub/c",
+  },
+  "./sub/deep/d.ts": {
+    "page": "sub/deep/d",
+  },
+}
+`;
+
+exports[`import.meta.glob > takes a base 2`] = `
+[
+  "./more/x.tsx",
+  "./more/y.js",
+  "./pages/a.ts",
+]
+`;
+
+exports[`import.meta.glob > takes one export 1`] = `
+{
+  "./glob/pages/a.ts": "default a",
+  "./glob/pages/b.ts": "default b",
+}
+`;
+
+exports[`import.meta.glob > takes one export 2`] = `
+{
+  "./glob/pages/a.ts": "a",
+  "./glob/pages/b.ts": "b",
+}
+`;
+
+exports[`import.meta.glob > takes one export 3`] = `
+{
+  "./glob/pages/a.ts": {
+    "default": "default a",
+    "page": "a",
+  },
+}
+`;
+
+exports[`import.meta.glob > works in other files, without the file itself 1`] = `
+[
+  [
+    "./other.ts",
+  ],
+  {
+    "../data.json": {
+      "list": [
+        1,
+        2,
+      ],
+      "name": "data",
+      "not-a-name": true,
+    },
+  },
+]
+`;

@@ -10,11 +10,17 @@ pub struct Config {
     pub version: String,
     /// The answer depends only on what the fingerprint covers.
     pub cacheable: bool,
+    pub coverage: bool,
+    /// It asks for a report file, such as JUnit.
+    pub output_file: bool,
     /// The folder of the installed `vitest` package.
     pub vitest: PathBuf,
     pub node: String,
     /// The config file and everything it imports.
     pub files: Vec<PathBuf>,
+    /// The `globalSetup` files of the root and of every project.
+    pub global_setup: Vec<PathBuf>,
+    pub pass_with_no_tests: bool,
     pub projects: Vec<Project>,
 }
 
@@ -47,12 +53,18 @@ pub struct Project {
     pub jsx: Jsx,
     /// Stylesheets are compiled instead of ignored.
     pub css: bool,
+    /// CSS modules give the class name as written, without a hash.
+    pub plain_class_names: bool,
     pub tsconfig_paths: bool,
     /// Images smaller than this become part of the code.
     pub assets_inline_limit: usize,
     pub ignore_unhandled: bool,
     /// Vitest's own config for its workers. Only Node can read it.
     pub config: String,
+    /// `test.provide`, serialized like `config`.
+    pub provided: String,
+    /// Flags for the worker's `node`.
+    pub exec_argv: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

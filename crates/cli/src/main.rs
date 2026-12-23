@@ -5,6 +5,7 @@ use std::{
     path::PathBuf,
     pin::pin,
     process::ExitCode,
+    time::Duration,
 };
 
 use clap::Parser;
@@ -48,6 +49,10 @@ struct Options {
     #[arg(short = 't', long = "test-name", value_name = "PATTERN")]
     test_name: Option<String>,
 
+    /// Write new and changed snapshots, then exit
+    #[arg(short, long)]
+    update: bool,
+
     /// Project folder
     #[arg(long, default_value = ".", value_name = "DIR")]
     root: PathBuf,
@@ -56,9 +61,19 @@ struct Options {
     #[arg(long, value_enum, default_value_t, value_name = "NAME")]
     engine: EngineName,
 
+    /// Run once and measure coverage, with Vitest's own engine
+    #[arg(long)]
+    coverage: bool,
+
     /// Run once and print one JSON event per line
     #[arg(long)]
     json: bool,
+}
+
+impl Options {
+    fn runs_once(&self) -> bool {
+        self.json || self.coverage || self.update
+    }
 }
 
 #[derive(Clone, Copy, Default, clap::ValueEnum)]
@@ -74,6 +89,9 @@ const EXIT_TESTS_FAILED: u8 = 1;
 const EXIT_COULD_NOT_RUN: u8 = 2;
 const EXIT_INTERRUPTED: u8 = 130;
 
+/// When to say why milon did not end yet.
+const SLOW_TEARDOWN: Duration = Duration::from_secs(5);
+
 fn main() -> ExitCode {
     let args = Args::parse();
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -83,7 +101,7 @@ fn main() -> ExitCode {
     let result = runtime.block_on(async {
         match args.command {
             Some(Mode::Run(options)) => run(options).await,
-            None if args.options.json || !is_interactive() => run(args.options).await,
+            None if args.options.runs_once() || !is_interactive() => run(args.options).await,
             None => open(args.options).await,
         }
     });
@@ -112,6 +130,7 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         return Err(format!("{} is not a folder", root.display()));
     }
     let kind = match options.engine {
+        _ if options.coverage => Kind::Coverage,
         EngineName::Native => Kind::Native,
         EngineName::Vitest => Kind::Vitest,
     };
@@ -164,6 +183,7 @@ async fn run(args: Options) -> Result<u8, String> {
                     files: vec![],
                     filters: args.filters.clone(),
                     name_pattern: args.test_name.clone(),
+                    update: args.update,
                 };
                 send(&mut engine, &command).await?;
             }
@@ -183,11 +203,18 @@ async fn run(args: Options) -> Result<u8, String> {
     };
 
     engine.request_shutdown().await;
+    let mut slow = pin!(tokio::time::sleep(SLOW_TEARDOWN));
+    let mut warned = false;
     loop {
         let event = tokio::select! {
             event = engine.next_event() => event,
             () = &mut terminated => return Ok(EXIT_INTERRUPTED),
             _ = tokio::signal::ctrl_c() => return Ok(EXIT_INTERRUPTED),
+            () = &mut slow, if !warned => {
+                warned = true;
+                report::note("The tests ended. Waiting for the teardown of globalSetup.");
+                continue;
+            }
         };
         let Some(event) = event else { break };
         if args.json {
@@ -200,7 +227,7 @@ async fn run(args: Options) -> Result<u8, String> {
         }
     }
 
-    if state.files.is_empty() && outcome != Outcome::Interrupted {
+    if state.files.is_empty() && outcome == Outcome::Failed {
         return Err("no test files found".to_owned());
     }
     Ok(match outcome {

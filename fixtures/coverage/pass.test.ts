@@ -1,3 +1,4 @@
-import { it } from 'vitest'
+import { expect, it } from 'vitest'
+import { half } from './half'
 
-it('passes', () => {})
+it('passes', () => expect(half(true)).toBe(1))

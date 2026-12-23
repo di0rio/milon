@@ -240,6 +240,7 @@ impl App {
             files: vec![],
             filters: self.filters.clone(),
             name_pattern: self.name_pattern.clone(),
+            update: false,
         })
     }
 
@@ -262,6 +263,7 @@ impl App {
             files,
             filters: self.filters.clone(),
             name_pattern: self.name_pattern.clone(),
+            update: false,
         }))
     }
 

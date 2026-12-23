@@ -35,6 +35,21 @@ fn stamp(path: &str) -> Option<(u64, u64)> {
     Some((data.len(), modified.as_nanos() as u64))
 }
 
+/// Names the code that compiles packages, so a script from other code is never used.
+fn build() -> String {
+    let mut hasher = FxBuildHasher.build_hasher();
+    for source in [
+        include_str!("expand.rs"),
+        include_str!("graph.rs"),
+        include_str!("pack.rs"),
+        include_str!("resolve.rs"),
+        include_str!("transform.rs"),
+    ] {
+        hasher.write(source.as_bytes());
+    }
+    format!("{} {:016x}", env!("CARGO_PKG_VERSION"), hasher.finish())
+}
+
 /// Returns the script with these packages, and builds it when something changed.
 pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
     let manifest_path = cache.join("packages.json");
@@ -42,7 +57,7 @@ pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
         .ok()
         .and_then(|text| serde_json::from_slice(&text).ok());
     if let Some(old) = &old
-        && old.milon == env!("CARGO_PKG_VERSION")
+        && old.milon == build()
         && old.script.is_file()
         && {
             let known: FxHashSet<_> = old.files.iter().map(|(id, ..)| id.as_str()).collect();
@@ -82,7 +97,7 @@ pub fn prepare(cache: &Path, entries: &[String]) -> io::Result<PathBuf> {
         let _ = fs::remove_file(old.script);
     }
     let manifest = Manifest {
-        milon: env!("CARGO_PKG_VERSION").into(),
+        milon: build(),
         script: path.clone(),
         entries: wanted,
         files: modules
@@ -149,7 +164,10 @@ fn preload(modules: &[PackageModule]) -> Vec<&str> {
     let mut ids: Vec<_> = modules
         .iter()
         .flat_map(|module| &module.requests)
-        .filter(|(request, _, to)| *request == Request::Import && native.contains(to.as_str()))
+        .filter(|(request, specifier, to)| {
+            // The worker has its own `vitest`, and another copy cannot start before a test.
+            *request == Request::Import && specifier != "vitest" && native.contains(to.as_str())
+        })
         .map(|(_, _, to)| to.as_str())
         .collect();
     ids.sort_unstable();

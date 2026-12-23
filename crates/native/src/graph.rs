@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::{
     config::{Project, ResolveOptions},
+    expand,
     glob::slashes,
     resolve::{PackageResolver, SourceResolver, Target, Tsconfigs, is_builtin},
     transform::{self, JsxSettings, Package, Request},
@@ -88,6 +89,22 @@ const ASSETS: [&str; 39] = [
     "heic",
     "heif",
 ];
+
+const STYLES: [&str; 9] = [
+    "css", "scss", "sass", "less", "styl", "stylus", "pcss", "postcss", "sss",
+];
+const SCRIPTS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+
+/// Suffixes that make Vite load something other than the file's own code.
+fn special(query: &str) -> bool {
+    query.split('&').any(|part| {
+        let name = part.split('=').next().unwrap_or(part);
+        matches!(
+            name,
+            "worker" | "sharedworker" | "init" | "wasm" | "raw" | "url"
+        )
+    })
+}
 
 impl Graph {
     pub fn new(project: Arc<Project>, options: &ResolveOptions) -> Result<Self, String> {
@@ -239,24 +256,26 @@ impl Graph {
             })
         };
         let text = match query {
-            "raw" => match read() {
+            "raw" if !STYLES.contains(&extension.as_str()) => match read() {
                 Ok(text) => return Ok(value(quote(&text))),
                 Err(failed) => return Ok(*failed),
             },
-            "url" if extension != "svg" => return Ok(value(quote(&self.url(file)))),
-            "" | "url" => match extension.as_str() {
-                "css" | "scss" | "sass" | "less" | "styl" | "stylus" | "pcss" | "postcss"
-                | "sss" => {
-                    if self.project.css {
-                        return Err("compiled stylesheets (test.css)".into());
-                    }
-                    // Vitest's answer when it does not compile styles.
-                    return Ok(value(if file.contains(".module.") {
-                        "new Proxy(Object.create(null), { get(_, style) { return style } })".into()
-                    } else {
-                        "\"\"".into()
-                    }));
+            "url" if extension != "svg" && !STYLES.contains(&extension.as_str()) => {
+                return Ok(value(quote(&self.url(file))));
+            }
+            // Vitest empties stylesheets it does not compile, whatever the suffix.
+            _ if STYLES.contains(&extension.as_str()) => {
+                if self.project.css {
+                    return Err("compiled stylesheets (test.css)".into());
                 }
+                return Ok(value(self.style(id, &extension)));
+            }
+            // Any other suffix makes a second copy of a script, as in Vite.
+            _ if SCRIPTS.contains(&extension.as_str()) && !special(query) => match read() {
+                Ok(text) => text,
+                Err(failed) => return Ok(*failed),
+            },
+            "" | "url" => match extension.as_str() {
                 "svg" => match std::fs::read_to_string(path) {
                     Ok(text) if text.len() < self.project.assets_inline_limit => {
                         return Ok(value(inline_svg(&text)));
@@ -274,7 +293,7 @@ impl Graph {
                     }
                     Err(failed) => return Ok(*failed),
                 },
-                "js" | "mjs" | "cjs" | "jsx" | "ts" | "mts" | "cts" | "tsx" => match read() {
+                kind if SCRIPTS.contains(&kind) => match read() {
                     Ok(text) => text,
                     Err(failed) => return Ok(*failed),
                 },
@@ -288,11 +307,19 @@ impl Graph {
             ..Module::default()
         };
         let tsconfig = self.tsconfigs.of(path);
+        let root = slashes(&self.project.root);
+        let files = expand::Files {
+            root: &root,
+            id,
+            alias: &|specifier| self.resolver.alias(specifier),
+            tsconfig_paths: self.project.tsconfig_paths,
+        };
         let result = transform::source(
             path,
             &text,
             &self.jsx,
             tsconfig.as_ref().map(|it| &it.compiler_options),
+            &files,
             |specifier| self.link(&mut module, path, specifier),
         );
         match result {
@@ -302,6 +329,8 @@ impl Graph {
                         module.resolved.insert(path_text, to);
                     }
                 }
+                // So that a new or deleted file compiles it again while watching.
+                module.incomplete |= source.globbed;
                 module.code = source.code;
                 module.map = source.map;
             }
@@ -349,6 +378,24 @@ impl Graph {
                 None
             }
         }
+    }
+
+    /// What Vitest exports for a stylesheet it does not compile.
+    fn style(&self, id: &str, extension: &str) -> String {
+        let (file, query) = id.split_once('?').unwrap_or((id, ""));
+        let module = file[..file.len() - extension.len()].ends_with(".module.");
+        if !module || query.split('&').any(|it| it == "inline") {
+            return "\"\"".into();
+        }
+        if self.project.plain_class_names {
+            return "new Proxy(Object.create(null), { get(_, style) { return style } })".into();
+        }
+        let path = crate::glob::relative(&self.project.root, Path::new(id));
+        // Once and early, because tests can replace `createHash`.
+        format!(
+            "(hash => new Proxy(Object.create(null), {{ get(_, style) {{ return `_${{style}}_${{hash}}` }} }}))(process.getBuiltinModule('crypto').createHash('sha1').update({}).digest('hex').slice(0, 6))",
+            quote(&path)
+        )
     }
 
     /// Where Vite's server would serve a file.

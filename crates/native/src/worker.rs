@@ -1,9 +1,17 @@
 //! One Node process that runs test files.
 
-use std::{io, path::Path, process::Stdio, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    hash::{BuildHasher, Hasher},
+    io,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Instant,
+};
 
 use milon_protocol::{Event, FileId, Stream, UnhandledError};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
@@ -11,7 +19,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::graph::Module;
+use crate::{graph::Module, pack};
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -22,8 +30,14 @@ pub enum Order<'a> {
         vitest: String,
         major: u32,
         environment: &'a str,
+        /// The file of the environment, when it is one of the packages.
+        environment_package: Option<&'a str>,
         config: &'a str,
         packages: &'a Path,
+        /// Variables that `globalSetup` changed.
+        env: &'a BTreeMap<String, Option<String>>,
+        /// What `inject` returns.
+        provided: &'a str,
     },
     Run {
         file: &'a FileId,
@@ -78,6 +92,21 @@ pub enum Reply {
     },
     #[serde(skip)]
     Exited,
+    /// These come from the `globalSetup` process, see `setup.rs`.
+    Setup {
+        env: BTreeMap<String, Option<String>>,
+        provided: BTreeMap<String, String>,
+    },
+    SetupFailed {
+        name: String,
+        message: String,
+    },
+    /// The setup wants to hear about reruns.
+    SetupWatches,
+    #[serde(skip)]
+    HostExited {
+        clean: bool,
+    },
 }
 
 pub struct Job {
@@ -90,6 +119,8 @@ pub struct Worker {
     /// Which project and environment it can run.
     pub kind: (usize, String),
     pub ready: bool,
+    /// Whether it got its `Init`.
+    pub told: bool,
     pub job: Option<Job>,
     /// What it already has. The address changes when a file is compiled again.
     pub sent: FxHashMap<String, Arc<Module>>,
@@ -99,16 +130,34 @@ pub struct Worker {
     group: Option<nix::unistd::Pid>,
 }
 
+/// Puts the code of the workers in a file. As an argument it would not fit: Windows allows
+/// 32767 characters.
+pub fn script(cache: &Path) -> io::Result<PathBuf> {
+    let code = include_str!("worker.mjs");
+    let mut hasher = FxBuildHasher.build_hasher();
+    hasher.write(code.as_bytes());
+    // Another version of milon can be running in the same project.
+    let path = cache.join(format!("worker-{:016x}.mjs", hasher.finish()));
+    if !path.is_file() {
+        std::fs::create_dir_all(cache)?;
+        pack::write(&path, code.as_bytes())?;
+    }
+    Ok(path)
+}
+
 impl Worker {
     pub fn start(
         id: usize,
         kind: (usize, String),
         root: &Path,
+        exec_argv: &[String],
+        script: &Path,
         replies: &mpsc::UnboundedSender<(usize, Reply)>,
     ) -> io::Result<Self> {
         let mut command = Command::new("node");
         command
-            .args(["--input-type=module", "--eval", include_str!("worker.mjs")])
+            .args(exec_argv)
+            .arg(script)
             .current_dir(root)
             .env("TEST", "true")
             .env("VITEST", "true")
@@ -146,6 +195,7 @@ impl Worker {
             id,
             kind,
             ready: false,
+            told: false,
             job: None,
             sent: FxHashMap::default(),
             orders,
@@ -191,7 +241,7 @@ impl Drop for Worker {
     }
 }
 
-async fn read(
+pub(crate) async fn read(
     worker: usize,
     source: impl AsyncRead + Unpin,
     stream: Stream,
@@ -222,7 +272,8 @@ async fn read(
             return;
         }
     }
-    if stream == Stream::Stdout {
+    // The `globalSetup` process reports its exit by itself.
+    if stream == Stream::Stdout && worker != crate::setup::HOST {
         let _ = replies.send((worker, Reply::Exited));
     }
 }

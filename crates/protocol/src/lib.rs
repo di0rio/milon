@@ -79,6 +79,8 @@ pub enum Command {
         filters: Vec<String>,
         /// Regular expression matched against full test names.
         name_pattern: Option<String>,
+        /// Writes snapshots that differ instead of failing.
+        update: bool,
     },
     /// Runs the files with failing snapshots again and writes the new snapshots to disk.
     UpdateSnapshots,

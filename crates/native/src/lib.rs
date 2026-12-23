@@ -5,17 +5,19 @@
 //! warm, with the test runtime of the Vitest installed in the project.
 
 mod config;
+mod expand;
 mod glob;
 mod graph;
 mod pack;
 mod probe;
 mod resolve;
 mod session;
+mod setup;
 mod transform;
 mod watch;
 mod worker;
 
-use std::path::Path;
+use std::{path::Path, time::Duration};
 
 use milon_protocol::Command;
 use tokio::sync::mpsc;
@@ -25,6 +27,18 @@ pub use session::Output;
 pub struct Handle {
     pub commands: mpsc::UnboundedSender<Command>,
     pub outputs: mpsc::UnboundedReceiver<Output>,
+    /// Closes when the engine thread ends.
+    ended: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drop for Handle {
+    /// Waits a moment for the engine to kill its processes. Without this, a test that never
+    /// ends would keep its process alive after milon.
+    fn drop(&mut self) {
+        let (closed, _) = mpsc::unbounded_channel();
+        drop(std::mem::replace(&mut self.commands, closed));
+        let _ = self.ended.recv_timeout(Duration::from_secs(1));
+    }
 }
 
 /// Starts the engine on its own thread, because compiling must not stop the interface.
@@ -32,6 +46,7 @@ pub fn start(root: &Path, watch: bool) -> Handle {
     let (commands, mut orders) = mpsc::unbounded_channel();
     let (sender, outputs) = mpsc::unbounded_channel();
     let root = root.to_owned();
+    let (alive, ended) = std::sync::mpsc::channel::<()>();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -45,13 +60,23 @@ pub fn start(root: &Path, watch: bool) -> Handle {
                 None => root,
             };
             let mut session = session::Session::new(root, watch, sender.clone()).await?;
-            session.serve(&mut orders).await
+            let result = session.serve(&mut orders).await;
+            // Vitest takes over, so what the setup started must end first.
+            if result.is_err() {
+                session.stop_setup(&mut orders).await;
+            }
+            result
         });
         if let Err(reason) = result {
             let _ = sender.send(Output::Unsupported(reason));
         }
         // Workers that ignore the end of their input must not hold this thread.
         runtime.shutdown_background();
+        drop(alive);
     });
-    Handle { commands, outputs }
+    Handle {
+        commands,
+        outputs,
+        ended,
+    }
 }

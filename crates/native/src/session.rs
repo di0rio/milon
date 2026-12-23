@@ -20,15 +20,19 @@ use crate::{
     glob::{Matcher, relative, slashes},
     graph::{Graph, Module},
     pack, probe,
-    resolve::Target,
+    resolve::{PackageResolver, Target},
+    setup::{HOST, Host, Setup},
+    transform::Request,
     watch::Watcher,
-    worker::{Job, Order, Reply, Worker},
+    worker::{self, Job, Order, Reply, Worker},
 };
 
 pub enum Output {
     Event(Event),
     /// The project uses something this engine does not have. Nothing ran yet.
     Unsupported(String),
+    /// The teardown of `globalSetup` failed or did not end.
+    ShutdownFailed,
 }
 
 /// How long a cancelled test can take to end by itself.
@@ -39,6 +43,8 @@ const IDLE_WORKERS: usize = 4;
 
 /// Editors write a file in several steps.
 const SETTLE: Duration = Duration::from_millis(40);
+
+const JSDOM: &str = "jsdom";
 
 /// About what a worker needs before its first test.
 const WORKER_START_MS: f64 = 300.0;
@@ -63,6 +69,8 @@ struct Run {
     failed: bool,
     errors: Vec<UnhandledError>,
     update: bool,
+    /// There was no file to run.
+    empty: bool,
     /// Set when the user cancelled. Whatever still runs then is killed.
     stop_at: Option<Instant>,
 }
@@ -95,7 +103,15 @@ pub struct Session {
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
     watcher: Option<Watcher>,
-    saving: bool,
+    /// The worker that is saving the compiled packages.
+    saving: Option<usize>,
+    /// Runs `globalSetup`, and its teardown at the end.
+    host: Option<Host>,
+    setup: Option<Setup>,
+    /// Vitest's own jsdom, once a test needs it.
+    jsdom: Option<String>,
+    /// Orders that arrived during a teardown.
+    later: VecDeque<Command>,
 }
 
 fn has_dom(environment: &str) -> bool {
@@ -134,6 +150,9 @@ impl Session {
     ) -> Result<Self, String> {
         let cache = probe::cache_folder(&root);
         let config = probe::read(&root, &cache).await?;
+        if config.coverage && !watch {
+            return Err("coverage".into());
+        }
         let matchers = config
             .projects
             .iter()
@@ -168,7 +187,11 @@ impl Session {
             dynamic: BTreeMap::new(),
             unused: FxHashSet::default(),
             durations,
-            saving: false,
+            saving: None,
+            host: None,
+            setup: None,
+            jsdom: None,
+            later: VecDeque::new(),
         })
     }
 
@@ -186,16 +209,31 @@ impl Session {
             engine: "milon".into(),
             engine_version: env!("CARGO_PKG_VERSION").into(),
         });
+        if self.config.coverage {
+            self.emit(Event::Warning {
+                message: "Coverage is measured only by `milon run`.".into(),
+            });
+        }
+        if self.config.output_file && self.watcher.is_none() {
+            self.emit(Event::Warning {
+                message: "milon does not write the report in `test.outputFile`.".into(),
+            });
+        }
         loop {
             let stop_at = self.run.as_ref().and_then(|run| run.stop_at);
             tokio::select! {
-                command = commands.recv() => match command {
-                    Some(Command::Run { files, filters, name_pattern }) => {
+                command = async {
+                    match self.later.pop_front() {
+                        Some(command) => Some(command),
+                        None => commands.recv().await,
+                    }
+                } => match command {
+                    Some(Command::Run { files, filters, name_pattern, update }) => {
                         self.selection = Selection { filters, pattern: name_pattern };
                         self.abandon();
                         let complete = files.is_empty();
                         let plan = self.plan(&files)?;
-                        self.start(plan, complete, false)?;
+                        self.start(plan, complete, update)?;
                     }
                     Some(Command::UpdateSnapshots) => {
                         self.abandon();
@@ -203,14 +241,17 @@ impl Session {
                         self.start(plan, false, true)?;
                     }
                     Some(Command::Cancel) => self.cancel(),
-                    Some(Command::Shutdown) | None => {
-                        self.finish_saving().await;
+                    Some(Command::Shutdown) => {
+                        self.finish_saving(commands).await;
+                        self.stop_setup(commands).await;
                         return Ok(());
                     }
+                    // milon is gone, so nothing is worth waiting for.
+                    None => return Ok(()),
                 },
                 Some((worker, reply)) = self.replies.recv() => self.receive(worker, reply)?,
                 changes = async { self.watcher.as_mut().unwrap().changes(SETTLE).await }, if self.watcher.is_some() => {
-                    self.changed(changes).await?;
+                    self.changed(changes, commands).await?;
                 }
                 () = async { tokio::time::sleep_until(stop_at.unwrap().into()).await }, if stop_at.is_some() => {
                     self.abandon();
@@ -300,6 +341,7 @@ impl Session {
         if complete {
             self.known.clear();
         }
+        let empty = plan.is_empty() && !update;
         self.known
             .extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
         // The slowest first, so none is left alone at the end. New files count as slow.
@@ -319,6 +361,25 @@ impl Session {
             for _ in 0..self.limit(plan.iter().map(|it| &it.file)) {
                 self.add_worker(plan[0].kind.clone())?;
             }
+        }
+        // It runs next to the workers, which wait for its answer.
+        if !plan.is_empty()
+            && !self.config.global_setup.is_empty()
+            && self.host.is_none()
+            && self.setup.is_none()
+        {
+            let watch = self.watcher.is_some();
+            // While watching, a change can reach any project.
+            let projects = (!watch).then(|| {
+                let used: BTreeSet<_> = plan.iter().map(|it| it.kind.0).collect();
+                used.iter()
+                    .map(|&index| self.config.projects[index].name.as_deref().unwrap_or(""))
+                    .collect()
+            });
+            self.host = Some(
+                Host::start(&self.root, watch, projects, &self.sender)
+                    .map_err(|error| format!("Node.js did not start ({error})"))?,
+            );
         }
         // While watching, all files stay known, because a change can reach any of them.
         let everything: Vec<_> = if self.watcher.is_some() {
@@ -366,6 +427,7 @@ impl Session {
             failed: false,
             errors: Vec::new(),
             update,
+            empty,
             stop_at: None,
         });
         self.assign()
@@ -373,6 +435,13 @@ impl Session {
 
     fn prepare_packages(&mut self) -> Result<(), String> {
         let mut entries: Vec<_> = self.graphs.values().flat_map(Graph::packages).collect();
+        if self.known.values().any(|it| it.kind.1 == JSDOM) {
+            if self.jsdom.is_none() {
+                let vitest = self.config.vitest.join("dist/index.js");
+                self.jsdom = PackageResolver::default().resolve(&vitest, Request::Import, JSDOM);
+            }
+            entries.extend(self.jsdom.clone());
+        }
         entries.sort();
         entries.dedup();
         let packages = pack::prepare(&self.cache, &entries)
@@ -383,9 +452,7 @@ impl Session {
                 self.workers.clear();
             }
             self.packages = packages;
-            for worker in &self.workers {
-                self.init(worker);
-            }
+            self.init_workers();
         }
         Ok(())
     }
@@ -420,26 +487,44 @@ impl Session {
     fn add_worker(&mut self, kind: Kind) -> Result<(), String> {
         let id = self.next_worker;
         self.next_worker += 1;
-        let worker = Worker::start(id, kind, &self.config.projects[0].root, &self.sender)
+        let exec_argv = &self.config.projects[kind.0].exec_argv;
+        let script = worker::script(&self.cache)
+            .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
+        let worker = Worker::start(id, kind, &self.root, exec_argv, &script, &self.sender)
             .map_err(|error| format!("Node.js did not start ({error})"))?;
-        if !self.packages.as_os_str().is_empty() {
-            self.init(&worker);
-        }
         self.workers.push(worker);
+        self.init_workers();
         Ok(())
     }
 
-    fn init(&self, worker: &Worker) {
-        let project = &self.config.projects[worker.kind.0];
-        worker.send(&Order::Init {
-            worker: worker.id,
-            root: slashes(&self.root),
-            vitest: slashes(&self.config.vitest),
-            major: self.config.major(),
-            environment: &worker.kind.1,
-            config: &project.config,
-            packages: &self.packages,
-        });
+    /// Tells the new workers what they need, once all of it is known.
+    fn init_workers(&mut self) {
+        let waiting = !self.config.global_setup.is_empty() && self.setup.is_none();
+        if self.packages.as_os_str().is_empty() || waiting {
+            return;
+        }
+        let none = Setup::default();
+        let setup = self.setup.as_ref().unwrap_or(&none);
+        for worker in self.workers.iter_mut().filter(|it| !it.told) {
+            let project = &self.config.projects[worker.kind.0];
+            let provided = setup
+                .provided
+                .get(project.name.as_deref().unwrap_or(""))
+                .unwrap_or(&project.provided);
+            worker.send(&Order::Init {
+                worker: worker.id,
+                root: slashes(&self.root),
+                vitest: slashes(&self.config.vitest),
+                major: self.config.major(),
+                environment: &worker.kind.1,
+                environment_package: self.jsdom.as_deref().filter(|_| worker.kind.1 == JSDOM),
+                config: &project.config,
+                packages: &self.packages,
+                env: &setup.env,
+                provided,
+            });
+            worker.told = true;
+        }
     }
 
     /// Gives files to free workers, and ends the run when nothing is left.
@@ -528,7 +613,9 @@ impl Session {
             .projects
             .iter()
             .any(|project| project.ignore_unhandled);
-        let failed = run.failed || (!run.errors.is_empty() && !ignore);
+        let failed = run.failed
+            || (run.empty && !self.config.pass_with_no_tests)
+            || (!run.errors.is_empty() && !ignore);
         self.emit(Event::RunFinished {
             outcome: if run.stop_at.is_some() {
                 Outcome::Interrupted
@@ -545,30 +632,129 @@ impl Session {
         }
         let compiled = self.packages.with_extension("js.v8");
         if !compiled.is_file()
-            && !self.saving
+            && !self.workers.iter().any(|it| self.saving == Some(it.id))
             && let Some(worker) = self.workers.iter().find(|it| it.ready)
         {
             worker.send(&Order::SavePackages);
-            self.saving = true;
+            self.saving = Some(worker.id);
         }
         let mut idle = 0;
-        self.workers.retain(|_| {
+        self.workers.retain(|worker| {
             idle += 1;
-            idle <= IDLE_WORKERS
+            idle <= IDLE_WORKERS || self.saving == Some(worker.id)
         });
     }
 
     /// The first run leaves the compiled packages for the next ones.
-    async fn finish_saving(&mut self) {
+    async fn finish_saving(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) {
         let end = Instant::now() + Duration::from_secs(5);
-        while self.saving {
-            match tokio::time::timeout_at(end.into(), self.replies.recv()).await {
-                Ok(Some((_, Reply::Saved | Reply::Exited | Reply::Broken { .. })))
-                | Err(_)
-                | Ok(None) => return,
-                Ok(Some(_)) => {}
+        while let Some(saving) = self.saving
+            && self.workers.iter().any(|it| it.id == saving)
+        {
+            tokio::select! {
+                biased;
+                command = commands.recv() => if command.is_none() { return },
+                reply = tokio::time::timeout_at(end.into(), self.replies.recv()) => match reply {
+                    Ok(Some((HOST, reply))) => drop(self.host_said(reply)),
+                    // Others can end at the same time.
+                    Ok(Some((id, Reply::Saved | Reply::Exited | Reply::Broken { .. })))
+                        if id == saving => return,
+                    Err(_) | Ok(None) => return,
+                    Ok(Some(_)) => {}
+                },
             }
         }
+    }
+
+    /// No test can run. The next run tries the setup again.
+    fn setup_failed(&mut self, name: String, message: String) {
+        self.host = None;
+        self.workers.clear();
+        let Some(mut run) = self.run.take() else {
+            return;
+        };
+        run.failed = true;
+        run.queue.clear();
+        run.errors.push(UnhandledError {
+            path: None,
+            error: TestError {
+                name,
+                message,
+                diff: None,
+                stack: vec![],
+            },
+        });
+        self.finish(run);
+    }
+
+    /// Ends the workers, then runs the teardown of `globalSetup` and shows what it says.
+    /// It can take as long as it needs, as with Vitest. Returns `false` when milon is gone,
+    /// which also ends the wait.
+    pub async fn stop_setup(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) -> bool {
+        self.workers.clear();
+        self.setup = None;
+        let Some(mut host) = self.host.take() else {
+            return true;
+        };
+        host.stdin = None;
+        loop {
+            tokio::select! {
+                biased;
+                command = commands.recv() => match command {
+                    Some(command) => self.later.push_back(command),
+                    None => return false,
+                },
+                reply = self.replies.recv() => match reply {
+                    Some((HOST, Reply::Output { stream, text })) => {
+                        self.emit(Event::Log { stream, text, file: None });
+                    }
+                    Some((HOST, Reply::HostExited { clean })) => {
+                        if !clean {
+                            let _ = self.outputs.send(Output::ShutdownFailed);
+                        }
+                        return true;
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn host_said(&mut self, reply: Reply) -> Result<(), String> {
+        // Late words from a process that was stopped.
+        if self.host.is_none() {
+            return Ok(());
+        }
+        match reply {
+            Reply::Output { stream, text } => self.emit(Event::Log {
+                stream,
+                text,
+                file: None,
+            }),
+            Reply::Setup { env, provided } => {
+                self.setup = Some(Setup { env, provided });
+                self.init_workers();
+            }
+            Reply::SetupWatches => return Err("a globalSetup that uses onTestsRerun".into()),
+            Reply::SetupFailed { name, message } => self.setup_failed(name, message),
+            Reply::HostExited { .. } if self.setup.is_none() => {
+                self.emit(Event::Fatal {
+                    message: "the globalSetup process ended before it finished".into(),
+                });
+                self.host = None;
+                self.workers.clear();
+                self.run = None;
+            }
+            // Its teardown can no longer run.
+            Reply::HostExited { clean } => {
+                self.host = None;
+                if !clean {
+                    let _ = self.outputs.send(Output::ShutdownFailed);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn cancel(&mut self) {
@@ -606,6 +792,9 @@ impl Session {
     }
 
     fn receive(&mut self, id: usize, reply: Reply) -> Result<(), String> {
+        if id == HOST {
+            return self.host_said(reply);
+        }
         // Late words from a worker that was dropped.
         let Some(index) = self.workers.iter().position(|it| it.id == id) else {
             return Ok(());
@@ -634,7 +823,7 @@ impl Session {
                 }
                 return self.assign();
             }
-            Reply::Saved => self.saving = false,
+            Reply::Saved => self.saving = None,
             Reply::Output { stream, text } => {
                 let file = worker.job.as_ref().map(|job| job.file.clone());
                 self.emit(Event::Log { stream, text, file });
@@ -646,6 +835,10 @@ impl Session {
                     "The Node.js process ended while this file was running.",
                 );
             }
+            Reply::Setup { .. }
+            | Reply::SetupFailed { .. }
+            | Reply::SetupWatches
+            | Reply::HostExited { .. } => {}
         }
         Ok(())
     }
@@ -765,21 +958,29 @@ impl Session {
         Ok(())
     }
 
-    async fn changed(&mut self, paths: BTreeSet<PathBuf>) -> Result<(), String> {
+    async fn changed(
+        &mut self,
+        paths: BTreeSet<PathBuf>,
+        commands: &mut mpsc::UnboundedReceiver<Command>,
+    ) -> Result<(), String> {
         if self.known.is_empty() && self.run.is_none() {
             return Ok(());
         }
         if paths.iter().any(|path| {
             self.config.files.contains(path)
+                || self.config.global_setup.contains(path)
                 || path
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().starts_with(".env"))
                 || path.ends_with("tsconfig.json")
         }) {
             self.config = probe::read(&self.root, &self.cache).await?;
+            self.jsdom = None;
             self.graphs.clear();
             self.abandon();
-            self.workers.clear();
+            if !self.stop_setup(commands).await {
+                return Ok(());
+            }
             let plan = self.plan(&[])?;
             return self.start(plan, self.selection.filters.is_empty(), false);
         }
