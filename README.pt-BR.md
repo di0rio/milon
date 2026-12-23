@@ -105,7 +105,7 @@ milon -u              # grava snapshots novos e alterados e sai
 milon --coverage      # roda uma vez e mede coverage
 ```
 
-Se o milon está só no projeto, coloque `npx`, `pnpm` ou `bunx` na frente: `npx milon-cli button`, `pnpm milon button`, `bunx milon-cli button`. Com `npx` e `bunx`, escreva `milon-cli`: onde ele não está instalado, eles baixam o pacote com o nome que você digitou, e `milon` não é este projeto.
+Se o milon está só no projeto, coloque `npx`, `pnpm` ou `bunx` na frente: `npx milon-cli button`, `pnpm milon button`, `bunx milon-cli button`. O `npx` e o `bunx` procuram um pacote com o nome que você digita, então neles é `milon-cli`.
 
 | Tecla | O que faz |
 |---|---|
@@ -174,7 +174,7 @@ Medianas de 2 a 5 rodadas alternadas com o cache quente, num computador com 16 t
 
 ### O que ainda roda no Vitest
 
-O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa modo browser, testes de tipo, benchmarks, um ambiente próprio, plugins que compilam código (como Vue ou Svelte, ou plugins de Babel e SWC colocados no do React), configurações do compilador do Vite que ele não lê (`define`, `jsxInject`, `target` antigo e afins), `server.deps.external`, coverage com um provider que não seja o V8, ou um Vitest anterior ao 4.1. O `--engine vitest` força isso.
+O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa modo browser, testes de tipo, benchmarks, `isolate: false`, um pool que não seja `forks` ou `threads`, um ambiente próprio, plugins que compilam código (como Vue ou Svelte, ou plugins de Babel e SWC colocados no do React), configurações do compilador do Vite que ele não lê (`define`, `jsxInject`, `target` antigo e afins), `server.deps.external`, coverage com um provider que não seja o V8, ou um Vitest anterior ao 4.1. O `--engine vitest` força isso.
 
 Os reporters do Vitest não rodam no milon. O relatório JUnit é o próprio milon que grava, e ele diz o nome de qualquer outro reporter que a sua config pede.
 
@@ -192,7 +192,7 @@ Os reporters do Vitest não rodam no milon. O relatório JUnit é o próprio mil
 
 Mílon de Crotona foi um lutador da Grécia antiga. Dizem que ele carregou um bezerro todo dia até o bicho virar touro. O logo é esse touro em pé num disco, e os chifres, as pernas e a cabeça formam um M.
 
-## Rodar do código
+## Contribuir
 
 ```sh
 npm ci --prefix fixtures
@@ -204,6 +204,8 @@ Antes de commitar (o CI roda o mesmo):
 ```sh
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
+
+O [AGENTS.md](AGENTS.md) mapeia o código, para pessoas e para agentes, e diz como sai uma versão. Vulnerabilidades vão pelo caminho do [SECURITY.md](SECURITY.md), não por uma issue. Os dois estão em inglês.
 
 ## Licença
 

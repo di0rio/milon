@@ -26,7 +26,7 @@ copyFileSync(join(root, 'LICENSE'), join(folder, 'LICENSE'))
 const repo = 'di0rio/milon'
 const readme = readFileSync(join(root, 'README.md'), 'utf8')
   .replaceAll(/(["(])((?:design|\.github)\/)/g, `$1https://raw.githubusercontent.com/${repo}/main/$2`)
-  .replaceAll(/\]\((README\.pt-BR\.md|LICENSE)\)/g, `](https://github.com/${repo}/blob/main/$1)`)
+  .replaceAll(/\]\((README\.pt-BR\.md|AGENTS\.md|SECURITY\.md|LICENSE)\)/g, `](https://github.com/${repo}/blob/main/$1)`)
 writeFileSync(join(folder, 'README.md'), readme)
 
 for (const target of only ? [only] : targets) {

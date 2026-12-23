@@ -1,0 +1,124 @@
+# AGENTS.md
+
+Map of this repository for coding agents. `README.md` explains milon to its users. If this file and the code disagree, the code wins: fix this file in the same change.
+
+## What it is
+
+milon runs the tests of Vitest projects. One Rust binary finds, compiles and schedules the tests and shows the results. Node.js processes run them with the `vi`, `expect` and snapshots of the Vitest in the user's project.
+
+- npm package: `milon-cli`. Command: `milon`, with `milon-cli` as a second name for `npx` and `bunx`.
+- Needs Node.js 22.12 and Vitest 3. The native engine needs Vitest 4.1, and older ones run in Vitest's own engine.
+- Two modes: the interface (`milon`), which watches, and one run with plain text (`milon run`, CI, pipes and flags such as `--json`).
+
+## Commands
+
+```sh
+npm ci --prefix fixtures                  # once, the tests need it
+cargo run -- --root path/to/a/project     # the interface
+cargo run -- run --root fixtures/basic    # one run. This fixture has failures on purpose
+cargo test -p milon-native                # one crate
+cargo test --test vitest junit            # end-to-end tests with "junit" in the name
+```
+
+Before you call a change done (CI runs the same on Linux, macOS and Windows):
+
+```sh
+cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
+```
+
+## Map
+
+Dependencies go one way: `cli` > `tui` > `core` > `native` > `protocol`.
+
+| Path | What |
+|---|---|
+| `crates/protocol/src/lib.rs` | `Event`, `Command`, `Settings`. No I/O |
+| `crates/core/src/engine.rs` | Starts an engine, and falls back to Vitest |
+| `crates/core/src/state.rs` | `RunState`, built only from events. No clock, no I/O |
+| `crates/core/src/text.rs` | Wording shared by the plain output and the interface |
+| `crates/core/src/vitest_adapter.mjs` | Vitest's own engine, translated to the protocol |
+| `crates/tui/src/app.rs` | What the interface knows and how it reacts. No terminal, no clock |
+| `crates/tui/src/view.rs` | Turns the state into lines |
+| `crates/tui/src/theme.rs` | Every colour, mark and distance |
+| `crates/cli/src/main.rs` | Flags, exit codes, and the run without the interface |
+| `crates/cli/src/report.rs`, `junit.rs`, `git.rs` | Plain text, `--junit`, `--changed` |
+| `npm/` | The package: `pack.mjs` builds it, `targets.json` lists the systems |
+| `fixtures/` | Small Vitest projects for the tests |
+| `design/`, `DESIGN.md` | Rules of the interface, the logo, and the log of decisions |
+
+The native engine, `crates/native/src`:
+
+| File | What |
+|---|---|
+| `session.rs` | Decides what runs, where and when. Start here |
+| `probe.rs`, `probe.mjs` | Reads the config through Node.js, says what is not supported, and caches the answer |
+| `config.rs` | The answer of `probe.mjs` as Rust types |
+| `glob.rs` | Finds the test files |
+| `resolve.rs` | Finds the file behind an import |
+| `transform.rs`, `expand.rs` | Compile one file. `expand.rs` does `import.meta.glob` and `import()` with a template |
+| `graph.rs` | Every file that a test can load, compiled |
+| `pack.rs` | All code of packages in one cached script |
+| `worker.rs`, `worker.mjs` | One Node.js process that runs test files. The `.mjs` is the part inside Node.js |
+| `setup.rs`, `setup.mjs` | `globalSetup` and its teardown, in a process of their own |
+| `coverage.mjs`, `reports.mjs` | The coverage report, and the reporters of the config |
+| `watch.rs` | Notices saved files |
+
+## How a run goes
+
+1. `cli` starts `Engine`, which starts the native engine on its own thread.
+2. `probe` reads the config. When something is not supported, `Engine` starts Vitest instead, repeats the orders, and warns with the reason.
+3. `session` finds the files, compiles them with their imports, and sends them to workers that stay warm.
+4. Workers send events back, one JSON per line after the character `\x1e`. Any other line is output of a test.
+5. `RunState` applies the events. The interface and the plain output only read it.
+
+## Rules
+
+- **Same result as Vitest.** When milon cannot do what Vitest does, it must fall back and say why. Never give a different answer in silence. The checks are `blockers`, `customCompiler` and `compilerSetting` in `probe.mjs`.
+- **Nothing passes between test files.** Workers are reused, so new global state has to be restored in `worker.mjs`, or the worker marked `dirty`.
+- **No secrets in the cache of a CI.** Where `CI` is set, `config.json` is never read or written. Do not cache anything else that comes from the config or from variables.
+- **The cache holds code that runs.** Never put it in a folder that other users can write to.
+- **No process stays behind.** Workers have their own process group and end with milon. Look at `Drop` before you change how one starts.
+- **Paths use `/`** in ids and events, also on Windows. See `glob::slashes` and `real_path`.
+- **Changes to messages:** raise `PROTOCOL_VERSION` when an older side would misread them, and change `vitest_adapter.mjs` too.
+- **Two copies of the shard logic:** `take_shard` in `session.rs` and `vitest_adapter.mjs` must agree.
+- **`build()` in `pack.rs`** lists the sources that decide how packages are compiled. Add a new one there, or old caches stay in use.
+
+## Interface
+
+Read `DESIGN.md` and `design/system.md` before you change how it looks or reacts. In short:
+
+- It must work in 60 x 12, with 256 colours, with `NO_COLOR`, and on light and dark themes.
+- Only `theme.rs` names colours. Lime means a passed test and nothing else.
+- Plain keys only, because editors keep the shortcuts. The exception is Ctrl-C.
+- Show places as `path:line:column`, so that the editor makes a link.
+
+## Tests
+
+- `crates/cli/tests/vitest.rs` runs the real binary on `fixtures`. Most behaviour belongs here, with both `ENGINES`.
+- `fixtures/parity` compares both engines in detail. Add a case there when you fix a difference.
+- Unit tests stay at the end of their file. Names say the behaviour: `a_package_installed_later_is_found`.
+- Many fixtures fail, hang or crash on purpose. Do not fix them.
+- Tests run at the same time, so each one needs its own temporary folder and `XDG_CACHE_HOME` when it looks at the cache.
+
+## Style
+
+- Simple English in code, comments, errors and docs. Short sentences.
+- Comments say why, not what.
+- The smallest correct change. No option or dependency without a need today.
+- Errors say what happened, then what to do.
+- When users notice a change, update `README.md` and `README.pt-BR.md` together.
+- Commits follow Conventional Commits, in English: `fix(native): ...`, `feat: ...`, `ci: ...`.
+- `main` only takes pull requests.
+
+## Release
+
+`.github/workflows/release.yml` publishes each version of `Cargo.toml` that has no tag yet.
+
+1. Change `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and merge both.
+2. The workflow tests, builds for every system, and tries the package on each one.
+3. The job `publish` waits for an approval in the environment `npm`.
+4. It publishes to npm without a token, then creates the tag and the GitHub release.
+
+npm accepts it because of a trusted publisher: repository `di0rio/milon`, workflow `release.yml`, environment `npm`, with direct publishing allowed. A `404` on the `PUT` means that npm did not accept that identity. Never add an npm token instead, and never publish by hand.
+
+Versions such as `1.0.0-rc.1` are not supported. Actions are pinned by commit, and updated by hand.
