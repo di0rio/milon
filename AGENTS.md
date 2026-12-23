@@ -60,22 +60,25 @@ The native engine, `crates/native/src`:
 | `pack.rs` | All code of packages in one cached script |
 | `worker.rs`, `worker.mjs` | One Node.js process that runs test files. The `.mjs` is the part inside Node.js |
 | `setup.rs`, `setup.mjs` | `globalSetup` and its teardown, in a process of their own |
+| `vite.rs`, `vite.mjs` | Compiles with the project's own Vite what Rust cannot, and `graph.rs` keeps the result |
+| `thread.mjs` | Runs `worker.mjs` in a thread, for `pool: 'threads'` |
+| `logs.mjs` | Asks the `onConsoleLog` of the config about each log |
 | `coverage.mjs`, `reports.mjs` | The coverage report, and the reporters of the config |
 | `watch.rs` | Notices saved files |
 
 ## How a run goes
 
 1. `cli` starts `Engine`, which starts the native engine on its own thread.
-2. `probe` reads the config. When something is not supported, `Engine` starts Vitest instead, repeats the orders, and warns with the reason.
+2. `probe` reads the config. When something is not supported, `Engine` starts Vitest instead, repeats the orders, and warns with the reason. When only some projects need it, Vitest runs those next to the native engine, and `Side` in `engine.rs` makes one run of both.
 3. `session` finds the files, compiles them with their imports, and sends them to workers that stay warm.
 4. Workers send events back, one JSON per line after the character `\x1e`. Any other line is output of a test.
 5. `RunState` applies the events. The interface and the plain output only read it.
 
 ## Rules
 
-- **Same result as Vitest.** When milon cannot do what Vitest does, it must fall back and say why. Never give a different answer in silence. The checks are `blockers`, `customCompiler` and `compilerSetting` in `probe.mjs`.
+- **Same result as Vitest.** When milon cannot do what Vitest does, it must fall back and say why. Never give a different answer in silence. The checks are in `probe.mjs`: `blockers` sends a project to Vitest, and `viteFiles` sends files to its Vite.
 - **Nothing passes between test files.** Workers are reused, so new global state has to be restored in `worker.mjs`, or the worker marked `dirty`.
-- **No secrets in the cache of a CI.** Where `CI` is set, `config.json` is never read or written. Do not cache anything else that comes from the config or from variables.
+- **No secrets in the cache of a CI.** Where `CI` is set, `config.json` is never read or written. Do not cache anything else that comes from the config or from variables, such as what plugins compiled.
 - **The cache holds code that runs.** Never put it in a folder that other users can write to.
 - **No process stays behind.** Workers have their own process group and end with milon. Look at `Drop` before you change how one starts.
 - **Paths use `/`** in ids and events, also on Windows. See `glob::slashes` and `real_path`.

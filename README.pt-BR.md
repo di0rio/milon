@@ -103,7 +103,13 @@ milon -t 'adds two'   # só testes com esse nome
 milon --bail 1        # para no primeiro teste que falhar
 milon -u              # grava snapshots novos e alterados e sai
 milon --coverage      # roda uma vez e mede coverage
+milon a.test.ts:12    # só o teste daquela linha
+milon --project unit  # só esse projeto da config
+milon --inspect-brk   # um arquivo por vez, e espera o seu debugger
+milon related src/cart.ts   # roda uma vez, só os testes que carregam o arquivo
 ```
+
+O `milon --help` mostra o resto: `--config`, `--exclude`, `--tags-filter`, `--max-workers`, `--test-timeout`, `--retry`, `--silent` e `--pass-with-no-tests`. Elas valem mais que a config.
 
 Se o milon está só no projeto, coloque `npx`, `pnpm` ou `bunx` na frente: `npx milon-cli button`, `pnpm milon button`, `bunx milon-cli button`. O `npx` e o `bunx` procuram um pacote com o nome que você digita, então neles é `milon-cli`.
 
@@ -122,6 +128,8 @@ Um teste que nunca termina não trava o milon. O `/stop` troca o motor depois de
 ## No CI
 
 No CI e em pipe, o milon roda uma vez e imprime texto puro. O `milon run` faz o mesmo em qualquer lugar, e o `--json` imprime um evento por linha.
+
+No GitHub Actions, as falhas também aparecem do lado do código no pull request.
 
 Para a página de testes do seu CI, o `milon run --junit report.xml` grava um relatório JUnit. Sem a opção, ele vai pra onde a sua config diz: o `outputFile` do reporter `junit`, ou o `test.outputFile`. As outras opções desse reporter não são lidas.
 
@@ -157,6 +165,8 @@ No macOS a pasta é `~/Library/Caches/milon`, e no Windows `~/AppData/Local/milo
 
 O Rust acha os arquivos de teste, compila TypeScript e JSX, segue os imports, guarda o resultado em cache, decide o que roda onde e vigia as mudanças. O Node.js só executa o código compilado, em processos que ficam quentes. Cada arquivo de teste continua com os seus módulos, globais e página, então nada passa de um pro outro.
 
+Alguns arquivos precisam dos plugins do seu projeto: `.vue`, `.svelte`, `?worker`, ou qualquer arquivo quando um plugin pode mudar ele. Quem compila esses é o seu próprio Vite, num processo separado, e o resto é com o Rust. Com Vue, Svelte e sufixos, o resultado vai pro cache. Com outros plugins, e com Svelte com opções na config, não, porque o milon não tem como saber o que eles leem, então esse processo abre em toda rodada.
+
 Um teste que trava ou quebra derruba o processo dele, não a interface.
 
 ### Velocidade
@@ -174,7 +184,9 @@ Medianas de 2 a 5 rodadas alternadas com o cache quente, num computador com 16 t
 
 ### O que ainda roda no Vitest
 
-O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa modo browser, testes de tipo, benchmarks, `isolate: false`, um pool que não seja `forks` ou `threads`, um ambiente próprio, plugins que compilam código (como Vue ou Svelte, ou plugins de Babel e SWC colocados no do React), configurações do compilador do Vite que ele não lê (`define`, `jsxInject`, `target` antigo e afins), `server.deps.external`, coverage com um provider que não seja o V8, ou um Vitest anterior ao 4.1. O `--engine vitest` força isso.
+O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa modo browser, testes de tipo, benchmarks, `isolate: false`, um pool que não seja `forks` ou `threads`, um ambiente próprio, um `sequence.sequencer` próprio, `server.deps.external`, coverage com um provider que não seja o V8, ou um Vitest anterior ao 4.1. O `--engine vitest` força isso.
+
+Quando a config tem vários projetos e só alguns precisam disso, os outros continuam no motor do milon. Todos vão pro Vitest quando um precisa esperar o outro ou quando dividem algo: `groupOrder`, um limite em `maxWorkers`, ordem aleatória, um `globalSetup`, `--coverage`, `--shard`, `--bail` ou `--inspect-brk`.
 
 Os reporters do Vitest não rodam no milon. O relatório JUnit é o próprio milon que grava, e ele diz o nome de qualquer outro reporter que a sua config pede.
 
