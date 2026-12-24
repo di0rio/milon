@@ -134,7 +134,8 @@ impl App {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
+        // Windows sends AltGr as Ctrl and Alt, and some keyboards need it for `/`.
+        if key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT) == KeyModifiers::CONTROL {
             return (key.code == KeyCode::Char('c')).then_some(Effect::Quit);
         }
         match self.screen {
@@ -579,6 +580,17 @@ mod tests {
         assert_eq!(names(&app), ["a.test.ts", "a.test.ts:adds"]);
         press(&mut app, KeyCode::Esc);
         assert_eq!(names(&app).len(), 3);
+    }
+
+    #[test]
+    fn a_letter_typed_with_alt_gr_is_a_letter() {
+        let mut app = finished();
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        app.on_key(KeyEvent::new(KeyCode::Char('/'), alt_gr));
+        type_text(&mut app, "quit");
+        assert_eq!(press(&mut app, KeyCode::Enter), Some(Effect::Quit));
+        let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.on_key(ctrl_c), Some(Effect::Quit));
     }
 
     #[test]
