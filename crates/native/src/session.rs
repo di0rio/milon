@@ -1632,6 +1632,9 @@ impl Session {
             .cloned()
             .collect::<Vec<_>>()
         {
+            if let Some(watcher) = &mut self.watcher {
+                watcher.forget(&folder);
+            }
             for (index, project) in self.config.projects.iter().enumerate() {
                 if let Some(watcher) = &mut self.watcher {
                     watcher.follow(&project.root, &self.matchers[index]);

@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _};
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher as _, event::ModifyKind};
 use rustc_hash::FxHashSet;
 use tokio::sync::mpsc;
 
@@ -31,8 +31,16 @@ impl Watcher {
                     if matches!(event.kind, EventKind::Access(_)) {
                         return;
                     }
+                    // Windows says that a folder changed when a file comes to it or leaves it.
+                    // The file has its own event, and the folder must not look like a new one.
+                    let content = matches!(
+                        event.kind,
+                        EventKind::Modify(kind) if !matches!(kind, ModifyKind::Name(_))
+                    );
                     for path in event.paths {
-                        let _ = sender.send(path);
+                        if !(content && path.is_dir()) {
+                            let _ = sender.send(path);
+                        }
                     }
                 });
             self.inner = watcher.ok().map(|watcher| (watcher, changes));
@@ -47,6 +55,15 @@ impl Watcher {
         for folder in folders {
             if self.folders.insert(folder.clone()) {
                 let _ = watcher.watch(&folder, RecursiveMode::NonRecursive);
+            }
+        }
+    }
+
+    /// A folder that came back after it was removed. Its old watch ended with the old one.
+    pub fn forget(&mut self, folder: &Path) {
+        if let Some((watcher, _)) = &mut self.inner {
+            for old in self.folders.extract_if(|it| it.starts_with(folder)) {
+                let _ = watcher.unwatch(&old);
             }
         }
     }
