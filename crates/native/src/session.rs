@@ -1042,9 +1042,11 @@ impl Session {
         let group = running
             .chain(run.queue.iter().map(|it| self.group(it)))
             .min();
-        let now = |it: &Planned| Some(self.group(it)) == group;
-        let mut current: VecDeque<_> = run.queue.iter().filter(|it| now(it)).cloned().collect();
-        run.queue.drain(..current.len());
+        let now = |it: &&Planned| Some(self.group(it)) == group;
+        // The groups are in order, so this one is at the front.
+        let count = run.queue.iter().take_while(now).count();
+        let later = run.queue.split_off(count);
+        let mut current = std::mem::replace(&mut run.queue, later);
         for index in 0..self.workers.len() {
             let worker = &mut self.workers[index];
             if !worker.ready || worker.job.is_some() {
@@ -1097,32 +1099,28 @@ impl Session {
                     .filter_map(|it| Some((it.kind.0, &it.job.as_ref()?.file))),
             ),
         );
-        let waiting = current
-            .iter()
-            .map(|it| it.kind.clone())
-            .collect::<BTreeSet<_>>();
+        let waiting: BTreeSet<_> = current.iter().map(|it| &it.kind).collect();
         for kind in waiting {
-            let wanted = current.iter().filter(|it| it.kind == kind).count();
+            let wanted = current.iter().filter(|it| it.kind == *kind).count();
             let coming = self
                 .workers
                 .iter()
-                .filter(|it| it.kind == kind && !it.ready)
+                .filter(|it| it.kind == *kind && !it.ready)
                 .count();
             for _ in coming..wanted {
                 if self.workers.len() >= limit {
                     let idle = self
                         .workers
                         .iter()
-                        .position(|it| it.ready && it.job.is_none() && it.kind != kind);
+                        .position(|it| it.ready && it.job.is_none() && it.kind != *kind);
                     let Some(idle) = idle else { break };
                     self.workers.swap_remove(idle);
                 }
                 self.add_worker(kind.clone())?;
             }
         }
-        for planned in current.into_iter().rev() {
-            run.queue.push_front(planned);
-        }
+        current.append(&mut run.queue);
+        run.queue = current;
         self.run = Some(run);
         Ok(())
     }
