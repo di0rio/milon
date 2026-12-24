@@ -779,11 +779,11 @@ function restoreGlobals() {
   const state = vitestIndex.expect.getState()
   for (const key of Reflect.ownKeys(state)) if (!keptStateKeys.has(key)) delete state[key]
   for (const key of Reflect.ownKeys(globalThis)) {
-    if (!keptGlobals.has(key)) Reflect.deleteProperty(globalThis, key)
+    if (!keptGlobals.has(key) && !Reflect.deleteProperty(globalThis, key)) dirty = true
   }
   for (const [key, old] of keptGlobals) {
     const now = Object.getOwnPropertyDescriptor(globalThis, key)
-    if (!now || now.value !== old.value || now.get !== old.get || now.set !== old.set) Reflect.defineProperty(globalThis, key, old)
+    if (!now || now.value !== old.value || now.get !== old.get || now.set !== old.set) dirty = !Reflect.defineProperty(globalThis, key, old) || dirty
   }
   keptGlobals = undefined
   for (const timer of timers) {

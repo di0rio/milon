@@ -1631,6 +1631,38 @@ fn a_filter_can_be_a_whole_path() {
     }
 }
 
+/// Not in `isolation`, because such a global ends the process, and that would hide what
+/// else leaks there.
+#[test]
+fn a_global_that_cannot_be_deleted_stays_in_its_file() {
+    let test = "import { expect, it } from 'vitest'
+it('is the first one', () => {
+  expect('FIXED' in globalThis).toBe(false)
+  Object.defineProperty(globalThis, 'FIXED', { value: 1 })
+})
+";
+    let project = project(
+        "fixed-global",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { maxWorkers: 1 } }\n",
+            ),
+            ("a.test.ts", test),
+            ("b.test.ts", test),
+        ],
+    );
+    for engine in ENGINES {
+        let output = milon(&project.0, &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stdout(&output)
+        );
+    }
+}
+
 fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_milon"))
         .arg("merge")
