@@ -836,6 +836,7 @@ fn a_broken_coverage_report_fails_the_run_and_keeps_the_teardown() {
     assert_eq!(output.status.code(), Some(1), "{text} {errors}");
     assert!(text.contains("no-such-reporter"), "{text}");
     assert!(text.contains("teardown ran"), "{text}");
+    assert_eq!(coverage_locks("coverage-broken"), Vec::<String>::new());
 }
 
 #[test]
