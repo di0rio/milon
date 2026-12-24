@@ -48,6 +48,8 @@ pub struct Engine {
     side: Option<Side>,
     /// Comes before what the engine says.
     pending: Option<Event>,
+    /// No other engine has to take over any more.
+    leaving: bool,
 }
 
 /// Vitest with some of the projects. Whoever reads the events sees a single run.
@@ -198,6 +200,7 @@ impl Engine {
             inner,
             side: None,
             pending: None,
+            leaving: false,
         })
     }
 
@@ -228,7 +231,7 @@ impl Engine {
                         let Some(event) = event else {
                             side.gone = true;
                             // Its runs will never end.
-                            if side.owed[1] > 0 {
+                            if side.owed[1] > 0 && !self.leaving {
                                 return Some(Event::Fatal {
                                     message: "Vitest stopped before its projects finished".into(),
                                 });
@@ -253,6 +256,8 @@ impl Engine {
                             None => continue,
                         }
                     }
+                    Some(milon_native::Output::Left(_) | milon_native::Output::Unsupported(_))
+                        if self.leaving => {}
                     Some(milon_native::Output::Left(left)) => {
                         let mut settings = settings.clone();
                         settings
@@ -385,6 +390,7 @@ impl Engine {
     /// Asks the engine to exit. Keep reading events until `None`: a teardown can still
     /// print, and takes as long as it needs. Dropping the engine kills it.
     pub async fn request_shutdown(&mut self) {
+        self.leaving = true;
         match &mut self.inner {
             Inner::Process(process) => process.request_shutdown().await,
             // The engine may already be gone, and gone is what we want.

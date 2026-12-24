@@ -121,7 +121,7 @@ If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milo
 | `Tab` | run that file again |
 | `/` | commands: `all`, `failed`, `slow`, `output`, `update`, `stop`, `quit` |
 | `Esc` | clear or go back |
-| `Ctrl-C` | quit |
+| `Ctrl-C` | quit, after the teardown of `globalSetup`. Press it again to quit at once |
 
 A test that never ends does not lock milon. `/stop` replaces the engine after 3 seconds and names the file.
 
