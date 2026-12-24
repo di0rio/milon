@@ -1730,6 +1730,51 @@ fn coverage_locks(project: &str) -> Vec<String> {
         .collect()
 }
 
+/// Another run holds the folder of the report. This one stops, and leaves the files of that run.
+#[test]
+fn a_report_folder_in_use_is_left_alone() {
+    let package = std::fs::read_to_string(format!("{FIXTURES}node_modules/vitest/package.json"));
+    let package: Value = serde_json::from_str(&package.unwrap()).unwrap();
+    let major = package["version"]
+        .as_str()
+        .unwrap()
+        .split('.')
+        .next()
+        .unwrap();
+    // Older ones have no lock.
+    if major.parse::<u32>().unwrap() < 5 {
+        return;
+    }
+    // The lock of Vitest, as if this test were the run that holds the folder.
+    let hold = r#"
+        const { createHash } = require('node:crypto')
+        const [folder, pid] = process.argv.slice(1)
+        const reports = require('node:path').resolve(folder).replaceAll('\\', '/')
+        const hash = createHash('sha256').update(reports).digest('hex').slice(0, 16)
+        const lock = require('node:path').join(require('node:os').tmpdir(), `vitest-coverage-${hash}.lock`)
+        require('node:fs').writeFileSync(lock, JSON.stringify({ pid: Number(pid), reportsDirectory: reports }))
+        process.stdout.write(lock)
+    "#;
+    for engine in ENGINES {
+        let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+        let files = [("a.test.js", test), ("coverage/.tmp/other.json", "{}")];
+        let it = project(&format!("in-use{engine}"), &files);
+        let pid = std::process::id().to_string();
+        let lock = Command::new("node")
+            .args(["-e", hold, &it.path("coverage"), &pid])
+            .output()
+            .unwrap();
+        let output = milon(&it.0, &[engine, "--coverage"]);
+        let _ = std::fs::remove_file(String::from_utf8(lock.stdout).unwrap());
+        let text = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(text.contains("already in use"), "{engine} {text}");
+        assert!(
+            std::path::Path::new(&it.path("coverage/.tmp/other.json")).exists(),
+            "{engine}"
+        );
+    }
+}
+
 #[test]
 fn require_gives_the_same_packages_as_import() {
     let shares = "import { expect, it } from 'vitest'
