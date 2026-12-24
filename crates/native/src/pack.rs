@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     graph::{self, PackageModule},
+    probe,
     resolve::PackageResolver,
     transform::{Package, Request},
 };
@@ -151,7 +152,7 @@ pub fn prepare(cache: &Path, installed: &str, entries: &[String]) -> io::Result<
     let code = script(&modules);
     let mut hasher = FxBuildHasher.build_hasher();
     hasher.write(code.as_bytes());
-    fs::create_dir_all(cache)?;
+    probe::create_folder(cache)?;
     let path = cache.join(format!("packages-{:016x}.js", hasher.finish()));
     write(&path, code.as_bytes())?;
     remove_unused(cache, &path);

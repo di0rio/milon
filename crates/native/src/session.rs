@@ -937,7 +937,7 @@ impl Session {
             return Ok(());
         };
         self.next_worker += 1;
-        fs::create_dir_all(&coverage.folder)
+        probe::create_folder(&coverage.folder)
             .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
         let reporter = self.start_helper(id, worker::COVERAGE)?;
         if let Some(coverage) = &mut self.coverage {

@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     hash::{BuildHasher, Hasher},
+    io,
     path::{Path, PathBuf},
     process::Stdio,
     sync::LazyLock,
@@ -75,6 +76,33 @@ pub fn cache_folder(root: &Path) -> PathBuf {
     // measure its coverage and `worker.mjs` leaves it out of stack traces.
     base.join("milon/node_modules")
         .join(format!("{:016x}", hasher.finish()))
+}
+
+/// Makes a folder of the cache. The config in it can hold secrets, so on Unix only the owner
+/// can open the `milon` folder, which closes everything below it.
+pub fn create_folder(folder: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let milon = folder
+            .ancestors()
+            .find(|it| it.file_name().is_some_and(|name| name == "milon"));
+        // What is above belongs to others too, so it gets the usual mode.
+        if let Some(above) = milon.and_then(Path::parent) {
+            fs::create_dir_all(above)?;
+        }
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(folder)?;
+        // Older versions left it open. A failure here must not stop the run.
+        if let Some(milon) = milon {
+            let _ = fs::set_permissions(milon, fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    fs::create_dir_all(folder)
 }
 
 /// What a config file looks at besides other files that it imports.
@@ -249,6 +277,8 @@ fn roots(config: &Config) -> Vec<PathBuf> {
 
 /// `options` win over the config, as JSON.
 pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Failure> {
+    // Also when the config comes from the cache, to close what an older milon left open.
+    let _ = create_folder(cache);
     let path = cache.join("config.json");
     // A config can hold secrets, from variables that a package reads for it too, and a CI can
     // keep the cache where others can read it.
@@ -302,7 +332,6 @@ pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Fa
             });
             if public || !config.cacheable || !certain {
                 let _ = fs::remove_file(&path);
-                let _ = fs::create_dir_all(cache);
                 return Ok(*config);
             }
             let cached = Cached {
@@ -310,7 +339,7 @@ pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Fa
                 files,
                 config: *config,
             };
-            let saved = fs::create_dir_all(cache).and_then(|()| {
+            let saved = create_folder(cache).and_then(|()| {
                 write(
                     &path,
                     &serde_json::to_vec(&cached).expect("config is valid JSON"),
@@ -433,5 +462,23 @@ mod tests {
         ];
         fs::remove_dir_all(&root).unwrap();
         assert_eq!(found, [true, true, false]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_open_the_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("milon-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let milon = base.join("milon");
+        let folder = milon.join("node_modules/hash");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        create_folder(&folder).unwrap();
+        assert_eq!((mode(&milon), mode(&folder)), (0o700, 0o700));
+        // As an older version left it.
+        fs::set_permissions(&milon, fs::Permissions::from_mode(0o755)).unwrap();
+        create_folder(&folder).unwrap();
+        assert_eq!(mode(&milon), 0o700);
+        fs::remove_dir_all(&base).unwrap();
     }
 }
