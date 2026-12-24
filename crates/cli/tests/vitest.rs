@@ -1699,6 +1699,8 @@ fn parts_can_be_inside_the_folder_of_the_coverage() {
             "{engine} {}",
             stderr(&output)
         );
+        // Here too: the merge would take a lock left behind, and hide it.
+        assert_eq!(coverage_locks(&it.0), Vec::<String>::new(), "{engine}");
         let output = merge(&it.0, &folder, "");
         assert_eq!(
             output.status.code(),
