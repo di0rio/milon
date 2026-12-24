@@ -1,7 +1,7 @@
 //! What the interface knows and how it reacts. No terminal and no clock here.
 
 use milon_core::{
-    state::{Counts, FilePhase, Phase, RunState},
+    state::{Counts, FilePhase, FileState, Phase, RunState},
     text::{duration, file_name, plural},
 };
 use milon_protocol::{Command, Event, FileId, Outcome, Status, TestError, TestReport, Timings};
@@ -212,11 +212,11 @@ impl App {
         match action {
             Action::All => Some(self.run_all()),
             Action::Failed => {
-                let failed = |phase| phase == FilePhase::Finished(Status::Failed);
+                let failed = FilePhase::Finished(Status::Failed);
                 let files = self.run.files.iter();
                 self.run_files(
                     files
-                        .filter(|(_, file)| failed(file.phase))
+                        .filter(|(id, file)| self.phase(id, file) == failed)
                         .map(|(id, _)| id.clone())
                         .collect(),
                 )
@@ -300,7 +300,7 @@ impl App {
         let query = self.query.to_lowercase();
         let matches = |text: &str| text.to_lowercase().contains(&query);
         let mut files: Vec<_> = self.run.files.iter().collect();
-        files.sort_by_key(|(_, file)| match file.phase {
+        files.sort_by_key(|(id, file)| match self.phase(id, file) {
             FilePhase::Finished(Status::Failed) => 0,
             FilePhase::Running => 1,
             FilePhase::Queued => 2,
@@ -390,9 +390,40 @@ impl App {
         failures
     }
 
-    /// Failing tests, plus files and errors that broke outside any test.
+    /// Failing tests, and files that failed without one.
     pub fn failure_count(&self) -> usize {
-        self.failures().len() + self.run.errors.len()
+        self.failures().len()
+    }
+
+    /// The errors thrown outside any test while this file was running.
+    pub fn unhandled<'a>(&'a self, file: &'a FileId) -> impl Iterator<Item = &'a TestError> {
+        // They have no project, so the path is all there is to match.
+        let errors = self.run.errors.iter();
+        errors
+            .filter(move |unhandled| unhandled.path.as_ref() == Some(&file.path))
+            .map(|unhandled| &unhandled.error)
+    }
+
+    /// A file whose tests passed still broke the run when an error came while it ran.
+    pub fn phase(&self, id: &FileId, file: &FileState) -> FilePhase {
+        match self.unhandled(id).next() {
+            Some(_) => FilePhase::Finished(Status::Failed),
+            None => file.phase,
+        }
+    }
+
+    /// What is broken, such as `3 failed` and `1 error`. Unhandled errors are not tests,
+    /// so they are counted apart.
+    pub fn broken(&self) -> Vec<String> {
+        let failed = self.failure_count();
+        let errors = self.run.errors.len();
+        [
+            (failed > 0).then(|| format!("{failed} failed")),
+            (errors > 0).then(|| plural(errors, "error")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 
     pub fn test(&self, key: &Key) -> Option<&TestReport> {
@@ -411,10 +442,7 @@ impl App {
             return (Status::Skipped, "stopped".to_owned());
         };
         let time = duration(duration_ms);
-        let counts = summary(Counts {
-            failed: self.failure_count(),
-            ..self.run.test_counts()
-        });
+        let counts = summary(self.broken(), self.run.test_counts());
         let not_run = self.not_run();
         match outcome {
             _ if self.is_failing() => {
@@ -435,13 +463,13 @@ impl App {
 
     /// A rerun can pass while another file is still broken from before.
     pub fn is_failing(&self) -> bool {
-        self.failure_count() > 0
+        !self.broken().is_empty()
     }
 }
 
-pub fn summary(counts: Counts) -> String {
-    let parts: Vec<_> = [
-        (counts.failed, "failed"),
+/// `broken` comes first. It replaces `counts.failed`, which misses files without tests.
+pub fn summary(mut parts: Vec<String>, counts: Counts) -> String {
+    let rest = [
         (counts.passed, "passed"),
         (counts.expected_failures, "expected failure"),
         (counts.skipped, "skipped"),
@@ -450,8 +478,8 @@ pub fn summary(counts: Counts) -> String {
     ]
     .into_iter()
     .filter(|(count, _)| *count > 0)
-    .map(|(count, label)| format!("{count} {label}"))
-    .collect();
+    .map(|(count, label)| format!("{count} {label}"));
+    parts.extend(rest);
     if parts.is_empty() {
         "no test ran".to_owned()
     } else {
@@ -699,7 +727,37 @@ mod tests {
         });
         assert_eq!(
             app.outcome(),
-            (Status::Failed, "1 failed  1 passed  5ms".into())
+            (Status::Failed, "1 error  1 passed  5ms".into())
+        );
+        assert!(app.is_failing());
+    }
+
+    #[test]
+    fn a_file_with_an_unhandled_error_is_shown_and_rerun_as_failed() {
+        let mut app = finished();
+        app.on_event(Event::RunFinished {
+            outcome: Outcome::Failed,
+            duration_ms: 5.0,
+            errors: vec![UnhandledError {
+                path: Some("a.test.ts".into()),
+                error: TestError {
+                    name: "Error".into(),
+                    message: "late".into(),
+                    diff: None,
+                    stack: vec![],
+                },
+            }],
+        });
+        assert_eq!(
+            app.outcome(),
+            (Status::Failed, "1 failed  1 error  2 passed  5ms".into())
+        );
+        assert_eq!(names(&app), ["a.test.ts", "b.test.ts", "b.test.ts:saves"]);
+        assert_eq!(app.failures().len(), 1);
+        type_text(&mut app, "/failed");
+        assert_eq!(
+            reruns(press(&mut app, KeyCode::Enter)),
+            ["a.test.ts", "b.test.ts"]
         );
     }
 }

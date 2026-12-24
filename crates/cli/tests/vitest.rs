@@ -394,7 +394,13 @@ fn unhandled_error_fails_a_run_whose_tests_passed() {
     for engine in ENGINES {
         let output = milon("unhandled-error", &[engine]);
         assert_eq!(output.status.code(), Some(1), "{engine}");
-        assert!(stdout(&output).contains("thrown too late"), "{engine}");
+        let text = stdout(&output);
+        assert!(text.contains("thrown too late"), "{engine} {text}");
+        assert!(
+            text.contains("Unhandled error while late.test.ts was running"),
+            "{engine} {text}"
+        );
+        assert!(text.contains("Errors  1"), "{engine} {text}");
     }
 }
 

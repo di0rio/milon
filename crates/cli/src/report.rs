@@ -82,8 +82,11 @@ pub fn summary(state: &RunState, duration_ms: f64) {
             }
         }
     }
-    for error in &state.errors {
-        failure("Unhandled error", &error.error);
+    for UnhandledError { path, error } in &state.errors {
+        let title = path.as_ref().map_or("Unhandled error".to_owned(), |path| {
+            format!("Unhandled error while {path} was running")
+        });
+        failure(&title, error);
     }
 
     println!();
@@ -93,6 +96,9 @@ pub fn summary(state: &RunState, duration_ms: f64) {
         counts(state.file_counts(), not_run)
     );
     println!("{BOLD}Tests{BOLD:#}  {}", counts(state.test_counts(), 0));
+    if !state.errors.is_empty() {
+        println!("{BOLD}Errors{BOLD:#}  {FAIL}{}{FAIL:#}", state.errors.len());
+    }
     let obsolete = state.obsolete().count();
     if obsolete > 0 {
         println!(
