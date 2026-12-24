@@ -28,6 +28,7 @@ use crate::{
 #[serde(untagged)]
 enum Answer {
     Unsupported { unsupported: String },
+    Invalid { invalid: String },
     Broken { broken: String },
     Config(Box<Config>),
 }
@@ -38,7 +39,9 @@ const PROBE: &str = concat!(include_str!("reports.mjs"), include_str!("probe.mjs
 pub enum Failure {
     /// The project needs Vitest itself.
     Unsupported(String),
-    /// The config does not load.
+    /// Vitest cannot load the config either. Holds what it said.
+    Invalid(String),
+    /// The config does not load here.
     Broken(String),
 }
 
@@ -289,6 +292,7 @@ pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Fa
     // The full answer has `unsupported: null`, which does not match the first variant.
     match serde_json::from_slice(answer) {
         Ok(Answer::Unsupported { unsupported }) => Err(Failure::Unsupported(unsupported)),
+        Ok(Answer::Invalid { invalid }) => Err(Failure::Invalid(invalid)),
         Ok(Answer::Broken { broken }) => Err(Failure::Broken(broken)),
         Ok(Answer::Config(config)) => {
             let files = config.files.clone();

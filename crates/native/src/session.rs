@@ -279,12 +279,19 @@ impl Session {
         settings: Settings,
         outputs: mpsc::UnboundedSender<Output>,
         closed: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
+    ) -> Result<Option<Self>, String> {
         let cache = probe::cache_folder(&root);
         let options = json(&settings.options);
-        let mut config = probe::read(&root, &cache, &options)
-            .await
-            .map_err(|(Failure::Unsupported(reason) | Failure::Broken(reason))| reason)?;
+        let mut config = match probe::read(&root, &cache, &options).await {
+            Ok(config) => config,
+            // Vitest would only fail in the same way, so there is no fallback.
+            Err(Failure::Invalid(message)) => {
+                let message = format!("Vitest could not start: {message}");
+                let _ = outputs.send(Output::Event(Event::Fatal { message }));
+                return Ok(None);
+            }
+            Err(Failure::Unsupported(reason) | Failure::Broken(reason)) => return Err(reason),
+        };
         let left = config.split(&settings)?;
         if let Some(left) = &left {
             let _ = outputs.send(Output::Left(left.clone()));
@@ -312,7 +319,7 @@ impl Session {
             .unwrap_or_default();
         let (sender, replies) = mpsc::unbounded_channel();
         let vite = Vite::new(&root, &cache, &config.vitest, &settings.options, closed);
-        Ok(Self {
+        Ok(Some(Self {
             coverage: measures.then(|| Coverage {
                 folder: cache.join(format!("coverage-{}", std::process::id())),
                 reporter: None,
@@ -353,7 +360,7 @@ impl Session {
             vite,
             left,
             later: VecDeque::new(),
-        })
+        }))
     }
 
     fn emit(&self, event: Event) {
@@ -1611,8 +1618,14 @@ impl Session {
                 }
                 Err(Failure::Unsupported(reason)) => return Err(reason),
                 // Often a file saved halfway. Other files can have changed with it.
-                Err(Failure::Broken(reason)) => {
+                Err(failure @ (Failure::Invalid(_) | Failure::Broken(_))) => {
                     if !self.broken {
+                        let reason = match failure {
+                            Failure::Invalid(message) => {
+                                format!("a config that Vitest could not load ({message})")
+                            }
+                            Failure::Broken(reason) | Failure::Unsupported(reason) => reason,
+                        };
                         let reason = reason.lines().next().unwrap_or_default();
                         self.emit(Event::Warning {
                             message: format!("milon keeps the old config, because of {reason}"),

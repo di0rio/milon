@@ -132,7 +132,11 @@ pub fn start(root: &Path, settings: Settings) -> Handle {
             .expect("the system can start an async runtime");
         let result = runtime.block_on(async {
             let root = real_path(&root).map_err(|error| error.to_string())?;
-            let mut session = session::Session::new(root, settings, sender.clone(), stop).await?;
+            let new = session::Session::new(root, settings, sender.clone(), stop).await?;
+            // It already said why it cannot run.
+            let Some(mut session) = new else {
+                return Ok(());
+            };
             let result = session.serve(&mut orders).await;
             // Vitest takes over, so what the setup started must end first.
             if result.is_err() {
