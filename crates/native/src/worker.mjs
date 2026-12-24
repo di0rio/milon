@@ -3,7 +3,7 @@
 // Vitest's own worker code runs the tests, so `vi`, `expect`, hooks and snapshots are the
 // real ones. This file answers what that code would ask Vitest's server, loads packages,
 // and gives every test file a clean process without starting a new one.
-import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rm, writeFileSync } from 'node:fs'
 import { createRequire, isBuiltin, Module, syncBuiltinESMExports } from 'node:module'
 import { Socket } from 'node:net'
 import { dirname, relative, sep } from 'node:path'
@@ -311,8 +311,9 @@ function savePackages(path) {
     writeFileSync(temporary, packageScript.createCachedData())
     renameSync(temporary, compiledPackages(path))
   } catch {
-    // Only a cache. On Windows another process can hold the file open.
-    rmSync(temporary, { force: true })
+    // Only a cache. On Windows another process can hold the file open, and then removing it
+    // fails too. Without a callback that error would kill the worker.
+    rm(temporary, { force: true }, () => {})
   }
 }
 
