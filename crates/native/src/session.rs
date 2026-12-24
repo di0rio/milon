@@ -139,12 +139,18 @@ fn with_line(filter: &str) -> Option<(&str, u32)> {
     Some((path, line.parse().ok()?))
 }
 
+/// As in Vitest, without looking at the case.
+fn contains(shown: &str, filter: &str) -> bool {
+    let filter = filter.trim_start_matches("./").to_lowercase();
+    shown.to_lowercase().contains(&filter)
+}
+
 impl Selection {
     fn includes(&self, shown: &str) -> bool {
         self.filters.is_empty()
             || self.filters.iter().any(|filter| match with_line(filter) {
                 Some((path, _)) => shown == path,
-                None => shown.contains(filter.trim_start_matches("./")),
+                None => contains(shown, filter),
             })
     }
 
@@ -154,7 +160,7 @@ impl Selection {
         for filter in &self.filters {
             match with_line(filter) {
                 Some((path, line)) if shown == path => lines.push(line),
-                None if shown.contains(filter.trim_start_matches("./")) => return vec![],
+                None if contains(shown, filter) => return vec![],
                 _ => {}
             }
         }
@@ -511,6 +517,8 @@ impl Session {
 
     /// A filter as the paths of the project are written: relative and with `/`.
     fn local(&self, filter: &str) -> String {
+        let filter = slashes(Path::new(filter));
+        let filter = filter.as_str();
         let (path, line) = match with_line(filter) {
             Some((path, line)) => (path, format!(":{line}")),
             None => (filter, String::new()),

@@ -1631,6 +1631,22 @@ fn a_filter_can_be_a_whole_path() {
     }
 }
 
+#[test]
+fn a_filter_does_not_look_at_the_case() {
+    let mut filters = vec!["PASS", "./SRC/pass"];
+    // What the Tab key of PowerShell writes.
+    if cfg!(windows) {
+        filters.extend([r"src\pass", r".\src\pass.test.ts"]);
+    }
+    for engine in ENGINES {
+        for filter in &filters {
+            let output = milon("basic", &[engine, filter]);
+            let text = stdout(&output);
+            assert!(text.contains("Files  1 passed"), "{engine} {filter} {text}");
+        }
+    }
+}
+
 /// Not in `isolation`, because such a global ends the process, and that would hide what
 /// else leaks there.
 #[test]
