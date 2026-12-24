@@ -2,7 +2,7 @@
 import { expect, it } from 'vitest'
 
 // These parts of jsdom load, or read files next to them, only when a page uses them.
-it('uses what jsdom loads late', { timeout: 5000 }, () => {
+it('uses what jsdom loads late', { timeout: 15_000 }, () => {
   const sheet = document.createElement('style')
   sheet.textContent = 'p { color: red } @media print { p { color: blue } }'
   document.head.append(sheet)

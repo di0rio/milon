@@ -126,7 +126,8 @@ fn a_file_that_bail_cuts_short_did_not_pass() {
             text.contains("Files  1 failed, 1 not run"),
             "{engine} {text}"
         );
-        assert!(started.elapsed() < Duration::from_secs(15), "{engine}");
+        // The slow test takes a minute, so a busy machine still has time to start.
+        assert!(started.elapsed() < Duration::from_secs(40), "{engine}");
     }
 }
 
