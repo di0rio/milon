@@ -441,6 +441,8 @@ impl Process {
         // so a stuck engine can be killed together with its workers.
         #[cfg(unix)]
         command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
 
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().expect("stdin is piped");

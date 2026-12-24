@@ -245,6 +245,8 @@ impl Worker {
         // Tests can start processes of their own, and they must end with the worker.
         #[cfg(unix)]
         command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
         let mut child = command.spawn()?;
         let mut stdin = child.stdin.take().expect("stdin is piped");
         let (orders, mut waiting) = mpsc::unbounded_channel::<Vec<u8>>();
