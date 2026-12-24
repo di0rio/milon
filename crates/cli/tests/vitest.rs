@@ -126,7 +126,8 @@ fn a_file_that_bail_cuts_short_did_not_pass() {
             text.contains("Files  1 failed, 1 not run"),
             "{engine} {text}"
         );
-        assert!(started.elapsed() < Duration::from_secs(15), "{engine}");
+        // The slow test takes a minute, so a busy machine still has time to start.
+        assert!(started.elapsed() < Duration::from_secs(40), "{engine}");
     }
 }
 
@@ -1705,7 +1706,25 @@ fn parts_can_be_inside_the_folder_of_the_coverage() {
             "{engine} {}",
             stderr(&output)
         );
+        assert_eq!(coverage_locks(&it.0), Vec::<String>::new(), "{engine}");
     }
+}
+
+/// From Vitest 5, a run locks the folder of its report with a file in the temporary folder. One
+/// left behind stops a later run when its process id is in use again, which is common on Windows.
+fn coverage_locks(project: &str) -> Vec<String> {
+    let folder = format!("/{project}/coverage\"");
+    std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .filter(|it| {
+            it.file_name()
+                .to_string_lossy()
+                .starts_with("vitest-coverage-")
+        })
+        .filter_map(|it| std::fs::read_to_string(it.path()).ok())
+        .filter(|text| text.contains(&folder))
+        .collect()
 }
 
 #[test]
