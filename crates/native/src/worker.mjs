@@ -3,7 +3,7 @@
 // Vitest's own worker code runs the tests, so `vi`, `expect`, hooks and snapshots are the
 // real ones. This file answers what that code would ask Vitest's server, loads packages,
 // and gives every test file a clean process without starting a new one.
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { createRequire, isBuiltin, Module, syncBuiltinESMExports } from 'node:module'
 import { Socket } from 'node:net'
 import { dirname, relative, sep } from 'node:path'
@@ -307,8 +307,13 @@ async function giveToNode(id, namespace) {
 /** Keeps the functions that V8 already compiled. */
 function savePackages(path) {
   const temporary = `${compiledPackages(path)}.${process.pid}`
-  writeFileSync(temporary, packageScript.createCachedData())
-  renameSync(temporary, compiledPackages(path))
+  try {
+    writeFileSync(temporary, packageScript.createCachedData())
+    renameSync(temporary, compiledPackages(path))
+  } catch {
+    // Only a cache. On Windows another process can hold the file open.
+    rmSync(temporary, { force: true })
+  }
 }
 
 // Compiled decorators call these.
