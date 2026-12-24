@@ -1647,6 +1647,30 @@ fn a_filter_does_not_look_at_the_case() {
     }
 }
 
+/// Some old projects are in Latin-1. Node.js reads their files without an error.
+#[test]
+fn code_that_is_not_utf_8_runs() {
+    let project = project("latin-1", &[("package.json", "{}\n")]);
+    let test = b"// @vitest-environment jsdom
+// pre\xe7o
+import { expect, it } from 'vitest'
+import { price } from './price'
+it('runs in jsdom', () => expect([price, typeof document]).toEqual([1, 'object']))
+";
+    std::fs::write(project.path("a.test.ts"), test).unwrap();
+    let code = b"// pre\xe7o\nexport const price = 1\n";
+    std::fs::write(project.path("price.ts"), code).unwrap();
+    for engine in ENGINES {
+        let output = milon(&project.0, &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stdout(&output)
+        );
+    }
+}
+
 /// Not in `isolation`, because such a global ends the process, and that would hide what
 /// else leaks there.
 #[test]

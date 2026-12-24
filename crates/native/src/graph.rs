@@ -487,7 +487,7 @@ impl Graph {
             ..Module::default()
         };
         let read = || {
-            std::fs::read_to_string(path).map_err(|error| {
+            crate::read_code(path).map_err(|error| {
                 Box::new(Module {
                     id: id.to_owned(),
                     error: Some(format!("Cannot read {file}: {error}")),
@@ -517,7 +517,7 @@ impl Graph {
                 Err(failed) => return Some(*failed),
             },
             "" | "url" => match extension.as_str() {
-                "svg" => match std::fs::read_to_string(path) {
+                "svg" => match crate::read_code(path) {
                     Ok(text) if text.len() < self.project.assets_inline_limit => {
                         return Some(value(inline_svg(&text)));
                     }
@@ -737,11 +737,11 @@ fn package(resolver: &PackageResolver, id: &str) -> Option<PackageModule> {
     let code = match extension {
         _ if is_vitest(id) => Package::Native,
         "json" => {
-            let text = std::fs::read_to_string(&path).ok()?;
+            let text = crate::read_code(&path).ok()?;
             Package::Cjs(format!("module.exports = JSON.parse({})", quote(&text)))
         }
         "js" | "mjs" | "cjs" => {
-            let text = std::fs::read_to_string(&path).ok()?;
+            let text = crate::read_code(&path).ok()?;
             transform::package(&text, resolver.is_module(&path), &mut found)
         }
         _ => Package::Native,

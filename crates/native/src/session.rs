@@ -571,7 +571,7 @@ impl Session {
         path: &Path,
         shown: String,
     ) -> Result<Planned, String> {
-        let text = fs::read_to_string(path).unwrap_or_default();
+        let text = crate::read_code(path).unwrap_or_default();
         let (environment, options) = environment_of(&text, project);
         if !has_dom(&environment) && environment != "node" {
             return Err(format!("the environment \"{environment}\""));
