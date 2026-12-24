@@ -166,8 +166,7 @@ impl Matcher {
         self.is_test(&path)
             || (self.sources.is_match(&path)
                 && !self.exclude.is_match(&path)
-                && std::fs::read_to_string(file)
-                    .is_ok_and(|text| text.contains("import.meta.vitest")))
+                && crate::read_code(file).is_ok_and(|text| text.contains("import.meta.vitest")))
     }
 
     /// `path` is relative to the project folder, with `/`.

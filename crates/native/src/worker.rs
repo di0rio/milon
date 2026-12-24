@@ -245,7 +245,11 @@ impl Worker {
         // Tests can start processes of their own, and they must end with the worker.
         #[cfg(unix)]
         command.process_group(0);
+        #[cfg(windows)]
+        command.creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
         let mut child = command.spawn()?;
+        #[cfg(windows)]
+        job::keep(&child);
         let mut stdin = child.stdin.take().expect("stdin is piped");
         let (orders, mut waiting) = mpsc::unbounded_channel::<Vec<u8>>();
         tokio::spawn(async move {
@@ -348,6 +352,44 @@ pub(crate) async fn read(
     // The `globalSetup` process reports its exit by itself.
     if stream == Stream::Stdout && worker != crate::setup::HOST {
         let _ = replies.send((worker, Reply::Exited));
+    }
+}
+
+/// Windows ends the workers when milon is gone, also when milon had no chance to do it.
+#[cfg(windows)]
+mod job {
+    use std::{mem::size_of, ptr::null, sync::LazyLock};
+
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    /// Never closed here, so Windows closes it with milon. A number, because threads cannot
+    /// share a pointer.
+    static JOB: LazyLock<usize> = LazyLock::new(|| {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `limits` is what this class of information needs, and it outlives the call.
+        unsafe {
+            let job = CreateJobObjectW(null(), null());
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            job as usize
+        }
+    });
+
+    /// Without a job the worker runs all the same, so errors are ignored.
+    pub fn keep(child: &tokio::process::Child) {
+        if let Some(process) = child.raw_handle() {
+            // SAFETY: `child` keeps its handle open during the call.
+            unsafe { AssignProcessToJobObject(*JOB as _, process) };
+        }
     }
 }
 

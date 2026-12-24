@@ -39,6 +39,9 @@ const SPINNER: Duration = Duration::from_millis(120);
 /// A test in an endless loop blocks its worker, and Vitest then waits for it forever.
 const STOP_GRACE: Duration = Duration::from_secs(3);
 
+/// When to say why milon did not end yet.
+const SLOW_EXIT: Duration = Duration::from_secs(1);
+
 /// Runs until the user leaves. `Err` is a message for the user.
 ///
 /// `start` can be called again, to replace an engine that does not react.
@@ -123,6 +126,8 @@ impl Session<'_> {
         let mut terminated = pin!(terminated());
         let mut drawn = Instant::now();
         let mut changed = true;
+        let mut leaving = false;
+        let mut explain_at = None::<Instant>;
         loop {
             let still = matches!(self.app.run.phase, Phase::Finished { .. });
             let next_frame = drawn + if changed { FRAME } else { SPINNER };
@@ -130,6 +135,9 @@ impl Session<'_> {
             let effect = tokio::select! {
                 biased;
                 () = async { sleep_until(stop_by.unwrap().into()).await }, if stop_by.is_some() => {
+                    if leaving {
+                        return Ok(());
+                    }
                     self.stop_by = None;
                     engine = start()?;
                     self.app.on_forced_stop();
@@ -142,6 +150,10 @@ impl Session<'_> {
                     continue;
                 }
                 () = &mut terminated => return Ok(()),
+                () = async { sleep_until(explain_at.unwrap().into()).await }, if explain_at.is_some() => {
+                    explain_at = None;
+                    Some(Effect::Warn(milon_core::text::STILL_FINISHING.to_owned()))
+                }
                 input = inputs.recv() => match input {
                     Some(Input::Key(key)) if key.kind != KeyEventKind::Release => self.app.on_key(key),
                     // A resize needs a new frame, and nothing else.
@@ -150,6 +162,7 @@ impl Session<'_> {
                 },
                 event = engine.next_event() => match event {
                     Some(event) => self.on_event(event),
+                    None if leaving => return Ok(()),
                     None => return Err(self.engine_stopped()),
                 },
             };
@@ -169,7 +182,13 @@ impl Session<'_> {
                     .history
                     .push(Line::styled(format!("- {message}"), self.theme.muted)),
                 Some(Effect::Fail(message)) => return Err(message),
-                Some(Effect::Quit) => return Ok(()),
+                Some(Effect::Quit) if leaving => return Ok(()),
+                // The teardown of `globalSetup` can have containers to stop.
+                Some(Effect::Quit) => {
+                    leaving = true;
+                    explain_at = Some(Instant::now() + SLOW_EXIT);
+                    engine.request_shutdown().await;
+                }
                 None => {}
             }
         }

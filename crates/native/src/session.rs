@@ -139,12 +139,18 @@ fn with_line(filter: &str) -> Option<(&str, u32)> {
     Some((path, line.parse().ok()?))
 }
 
+/// As in Vitest, without looking at the case.
+fn contains(shown: &str, filter: &str) -> bool {
+    let filter = filter.trim_start_matches("./").to_lowercase();
+    shown.to_lowercase().contains(&filter)
+}
+
 impl Selection {
     fn includes(&self, shown: &str) -> bool {
         self.filters.is_empty()
             || self.filters.iter().any(|filter| match with_line(filter) {
                 Some((path, _)) => shown == path,
-                None => shown.contains(filter.trim_start_matches("./")),
+                None => contains(shown, filter),
             })
     }
 
@@ -154,7 +160,7 @@ impl Selection {
         for filter in &self.filters {
             match with_line(filter) {
                 Some((path, line)) if shown == path => lines.push(line),
-                None if shown.contains(filter.trim_start_matches("./")) => return vec![],
+                None if contains(shown, filter) => return vec![],
                 _ => {}
             }
         }
@@ -511,6 +517,8 @@ impl Session {
 
     /// A filter as the paths of the project are written: relative and with `/`.
     fn local(&self, filter: &str) -> String {
+        let filter = slashes(Path::new(filter));
+        let filter = filter.as_str();
         let (path, line) = match with_line(filter) {
             Some((path, line)) => (path, format!(":{line}")),
             None => (filter, String::new()),
@@ -563,7 +571,7 @@ impl Session {
         path: &Path,
         shown: String,
     ) -> Result<Planned, String> {
-        let text = fs::read_to_string(path).unwrap_or_default();
+        let text = crate::read_code(path).unwrap_or_default();
         let (environment, options) = environment_of(&text, project);
         if !has_dom(&environment) && environment != "node" {
             return Err(format!("the environment \"{environment}\""));
@@ -1034,9 +1042,11 @@ impl Session {
         let group = running
             .chain(run.queue.iter().map(|it| self.group(it)))
             .min();
-        let now = |it: &Planned| Some(self.group(it)) == group;
-        let mut current: VecDeque<_> = run.queue.iter().filter(|it| now(it)).cloned().collect();
-        run.queue.drain(..current.len());
+        let now = |it: &&Planned| Some(self.group(it)) == group;
+        // The groups are in order, so this one is at the front.
+        let count = run.queue.iter().take_while(now).count();
+        let later = run.queue.split_off(count);
+        let mut current = std::mem::replace(&mut run.queue, later);
         for index in 0..self.workers.len() {
             let worker = &mut self.workers[index];
             if !worker.ready || worker.job.is_some() {
@@ -1089,32 +1099,28 @@ impl Session {
                     .filter_map(|it| Some((it.kind.0, &it.job.as_ref()?.file))),
             ),
         );
-        let waiting = current
-            .iter()
-            .map(|it| it.kind.clone())
-            .collect::<BTreeSet<_>>();
+        let waiting: BTreeSet<_> = current.iter().map(|it| &it.kind).collect();
         for kind in waiting {
-            let wanted = current.iter().filter(|it| it.kind == kind).count();
+            let wanted = current.iter().filter(|it| it.kind == *kind).count();
             let coming = self
                 .workers
                 .iter()
-                .filter(|it| it.kind == kind && !it.ready)
+                .filter(|it| it.kind == *kind && !it.ready)
                 .count();
             for _ in coming..wanted {
                 if self.workers.len() >= limit {
                     let idle = self
                         .workers
                         .iter()
-                        .position(|it| it.ready && it.job.is_none() && it.kind != kind);
+                        .position(|it| it.ready && it.job.is_none() && it.kind != *kind);
                     let Some(idle) = idle else { break };
                     self.workers.swap_remove(idle);
                 }
                 self.add_worker(kind.clone())?;
             }
         }
-        for planned in current.into_iter().rev() {
-            run.queue.push_front(planned);
-        }
+        current.append(&mut run.queue);
+        run.queue = current;
         self.run = Some(run);
         Ok(())
     }
@@ -1624,6 +1630,9 @@ impl Session {
             .cloned()
             .collect::<Vec<_>>()
         {
+            if let Some(watcher) = &mut self.watcher {
+                watcher.forget(&folder);
+            }
             for (index, project) in self.config.projects.iter().enumerate() {
                 if let Some(watcher) = &mut self.watcher {
                     watcher.follow(&project.root, &self.matchers[index]);

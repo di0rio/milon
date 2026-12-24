@@ -397,7 +397,7 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
             _ = tokio::signal::ctrl_c() => return Ok(EXIT_INTERRUPTED),
             () = &mut slow, if !warned => {
                 warned = true;
-                report::note("The tests ended. Waiting for the teardown of globalSetup.");
+                report::note(milon_core::text::STILL_FINISHING);
                 continue;
             }
         };

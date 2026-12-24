@@ -2,6 +2,9 @@
 
 use milon_protocol::{FileId, Kind, TestReport};
 
+/// milon can wait for a teardown or for its cache, so this names neither.
+pub const STILL_FINISHING: &str = "Still finishing. Ctrl-C leaves without waiting.";
+
 pub fn duration(ms: f64) -> String {
     if ms < 1000.0 {
         format!("{ms:.0}ms")

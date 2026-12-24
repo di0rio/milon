@@ -81,7 +81,7 @@ The native engine, `crates/native/src`:
 - **No secrets in the cache of a CI.** Where `CI` is set, `config.json` is never read or written. Do not cache anything else that comes from the config or from variables, such as what plugins compiled.
 - **The cache holds code that runs.** Never put it in a folder that other users can write to.
 - **A failed cache write never stops a run.** On Windows another process, such as an antivirus, can hold a file open, and then removing it fails too. Ignore the error, without a `catch` that can throw again. See `savePackages` in `worker.mjs`.
-- **No process stays behind.** Workers have their own process group and end with milon. Look at `Drop` before you change how one starts.
+- **No process stays behind.** Workers have their own process group and end with milon. On Windows a job (`job` in `worker.rs`) ends them when milon is killed. Look at `Drop` before you change how one starts.
 - **Paths use `/`** in ids and events, also on Windows. See `glob::slashes` and `real_path`.
 - **Changes to messages:** raise `PROTOCOL_VERSION` when an older side would misread them, and change `vitest_adapter.mjs` too.
 - **Two copies of the shard logic:** `take_shard` in `session.rs` and `vitest_adapter.mjs` must agree.

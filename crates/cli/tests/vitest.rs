@@ -1631,6 +1631,155 @@ fn a_filter_can_be_a_whole_path() {
     }
 }
 
+#[test]
+fn a_filter_does_not_look_at_the_case() {
+    let mut filters = vec!["PASS", "./SRC/pass"];
+    // What the Tab key of PowerShell writes.
+    if cfg!(windows) {
+        filters.extend([r"src\pass", r".\src\pass.test.ts"]);
+    }
+    for engine in ENGINES {
+        for filter in &filters {
+            let output = milon("basic", &[engine, filter]);
+            let text = stdout(&output);
+            assert!(text.contains("Files  1 passed"), "{engine} {filter} {text}");
+        }
+    }
+}
+
+/// Some old projects are in Latin-1. Node.js reads their files without an error.
+#[test]
+fn code_that_is_not_utf_8_runs() {
+    let project = project("latin-1", &[("package.json", "{}\n")]);
+    let test = b"// @vitest-environment jsdom
+// pre\xe7o
+import { expect, it } from 'vitest'
+import { price } from './price'
+it('runs in jsdom', () => expect([price, typeof document]).toEqual([1, 'object']))
+";
+    std::fs::write(project.path("a.test.ts"), test).unwrap();
+    let code = b"// pre\xe7o\nexport const price = 1\n";
+    std::fs::write(project.path("price.ts"), code).unwrap();
+    for engine in ENGINES {
+        let output = milon(&project.0, &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stdout(&output)
+        );
+    }
+}
+
+#[test]
+fn an_image_has_the_address_that_vite_gives_it() {
+    let test = r"import { expect, it } from 'vitest'
+import outside from '../app-assets/logo.png'
+import publicFolder from './public/logo.png'
+import samePrefix from './public-images/logo.png'
+it('has an address', () => {
+  expect(publicFolder).toBe('/public/logo.png')
+  expect(samePrefix).toBe('/public-images/logo.png')
+  expect(outside).toMatch(/^\/@fs\/[^/].*\/app-assets\/logo\.png$/)
+})
+";
+    let project = project(
+        "images",
+        &[
+            ("app/vitest.config.mjs", "export default {}\n"),
+            ("app/a.test.ts", test),
+            ("app/public/logo.png", "x"),
+            ("app/public-images/logo.png", "x"),
+            ("app-assets/logo.png", "x"),
+        ],
+    );
+    for engine in ENGINES {
+        let output = milon(&format!("{}/app", project.0), &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stdout(&output)
+        );
+    }
+}
+
+/// Not in `isolation`, because such a global ends the process, and that would hide what
+/// else leaks there.
+#[test]
+fn a_global_that_cannot_be_deleted_stays_in_its_file() {
+    let test = "import { expect, it } from 'vitest'
+it('is the first one', () => {
+  expect('FIXED' in globalThis).toBe(false)
+  Object.defineProperty(globalThis, 'FIXED', { value: 1 })
+})
+";
+    let project = project(
+        "fixed-global",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { maxWorkers: 1 } }\n",
+            ),
+            ("a.test.ts", test),
+            ("b.test.ts", test),
+        ],
+    );
+    for engine in ENGINES {
+        let output = milon(&project.0, &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stdout(&output)
+        );
+    }
+}
+
+/// milon gets no chance to end its workers, so Windows has to do it.
+#[cfg(windows)]
+#[test]
+fn a_stuck_test_ends_with_a_killed_milon() {
+    let test = "import { writeFileSync } from 'node:fs'
+import { it } from 'vitest'
+it('blocks its process', () => {
+  writeFileSync(new URL('./pid', import.meta.url), `${process.pid}.`)
+  // Longer than the waits below, but not forever when this test fails.
+  const end = Date.now() + 90_000
+  while (Date.now() < end);
+})
+";
+    let project = project("killed", &[("a.test.ts", test)]);
+    let mut child = command(&project.0)
+        .arg("--engine=native")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let mut pid = String::new();
+    wait("the test never started", &mut || {
+        pid = std::fs::read_to_string(project.path("pid")).unwrap_or_default();
+        pid.ends_with('.')
+    });
+    let pid = pid.trim_end_matches('.');
+    child.kill().unwrap();
+    child.wait().unwrap();
+    wait("the worker still runs", &mut || {
+        let list = Command::new("tasklist")
+            .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+            .output()
+            .unwrap();
+        !String::from_utf8_lossy(&list.stdout).contains(&format!("\"{pid}\""))
+    });
+}
+
 fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_milon"))
         .arg("merge")

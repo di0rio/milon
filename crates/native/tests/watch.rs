@@ -208,6 +208,53 @@ async fn a_new_test_runs_under_a_filter_with_a_dot() {
     assert_eq!(next(&mut engine).await.1, ["src/b.test.ts"]);
 }
 
+/// Windows says that the folder changed too, which is not a reason to run what is in it.
+#[tokio::test]
+async fn a_new_file_does_not_run_its_whole_folder() {
+    let project = Project::new(
+        "folder",
+        &[
+            ("vitest.config.mjs", "export default {}\n"),
+            ("src/a.test.ts", PASSES),
+            ("src/b.test.ts", READS_N),
+            ("src/n.ts", "export const n = 1\n"),
+        ],
+    );
+    let mut engine = milon_native::start(&project.0, watching());
+    engine.commands.send(run(&[])).unwrap();
+    assert_eq!(next(&mut engine).await.1.len(), 2);
+    tokio::time::sleep(NOTICED).await;
+    project.write("src/notes.txt", "hi\n");
+    tokio::time::sleep(NOTICED).await;
+    project.write("src/n.ts", "export const n = 1 // same\n");
+    assert_eq!(next(&mut engine).await.1, ["src/b.test.ts"]);
+}
+
+#[tokio::test]
+async fn a_folder_that_comes_back_is_watched_again() {
+    let project = Project::new(
+        "comes-back",
+        &[
+            ("vitest.config.mjs", "export default {}\n"),
+            ("a.test.ts", PASSES),
+            ("src/b.test.ts", PASSES),
+        ],
+    );
+    let mut engine = milon_native::start(&project.0, watching());
+    engine.commands.send(run(&[])).unwrap();
+    assert_eq!(next(&mut engine).await.1.len(), 2);
+    fs::remove_dir_all(project.0.join("src")).unwrap();
+    tokio::time::sleep(NOTICED).await;
+    for text in [
+        PASSES,
+        "import { it } from 'vitest'\nit('is new', () => {})\n",
+    ] {
+        project.write("src/b.test.ts", text);
+        assert_eq!(next(&mut engine).await.1, ["src/b.test.ts"]);
+        tokio::time::sleep(NOTICED).await;
+    }
+}
+
 #[tokio::test]
 async fn bail_does_not_reach_the_next_run() {
     let fails = "import { it } from 'vitest'\nit('fails', () => { throw new Error('no') })\nit('comes after', () => {})\n";

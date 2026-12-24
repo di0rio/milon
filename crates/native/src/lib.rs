@@ -54,6 +54,11 @@ impl Drop for Handle {
     }
 }
 
+/// The code in a file as Node.js reads it. Bytes that are not UTF-8 are not an error.
+fn read_code(path: &Path) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&std::fs::read(path)?).into_owned())
+}
+
 /// The path without links, in the form that Node and git use too.
 pub fn real_path(path: &Path) -> io::Result<PathBuf> {
     let path = std::fs::canonicalize(path)?;
