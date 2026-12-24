@@ -43,5 +43,7 @@ function keepForMerge(provider, file) {
     // Vitest empties the folder of the report, which can hold this one.
     mkdirSync(dirname(file), { recursive: true })
     writeFileSync(file, JSON.stringify({ root: process.cwd(), untested, coverage }))
+    // As in Vitest's own. From Vitest 5 this frees the folder of the report for the next run.
+    await provider.cleanAfterRun?.()
   }
 }

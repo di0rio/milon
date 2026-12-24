@@ -24,6 +24,7 @@ const next = async () => {
   return JSON.parse(value)
 }
 
+let provider
 try {
   const { vitest: folder, options, merge } = await next()
   // Before the folder of the report is cleaned, because they can be in it.
@@ -31,13 +32,15 @@ try {
   const { createVitest } = await import(pathToFileURL(`${folder}/dist/node.js`).href)
   const vitest = await createVitest('test', { root: process.cwd(), watch: false, ...options, coverage: { enabled: true } }, { plugins: [replaceReporters({})] })
   await vitest.initCoverageProvider()
-  const provider = vitest.coverageProvider
-  await provider.clean(vitest.config.coverage.clean)
+  // Only once it owns the folder of the report. Another run can hold it.
+  await vitest.coverageProvider.clean(vitest.config.coverage.clean)
+  provider = vitest.coverageProvider
   await provider.onTestRunStart?.([])
   if (saved) {
     const maps = saved.map(it => it.coverage)
     if (saved.some(it => it.untested)) maps.push(await provider.getCoverageMapForUncoveredFiles(maps.flatMap(Object.keys)))
     await provider.mergeReports(maps)
+    await provider.cleanAfterRun?.()
     send({ type: 'covered', passed: !process.exitCode })
     await new Promise(() => {})
   }
@@ -56,6 +59,8 @@ try {
   // A missed threshold only sets the exit code.
   send({ type: 'covered', passed: !process.exitCode })
 } catch (error) {
+  // Vitest frees the folder of the report only after a report that worked.
+  await provider?.cleanAfterRun?.().catch(() => {})
   send({ type: 'broken', message: stripVTControlCharacters(String(error?.message ?? error)) })
 }
 
