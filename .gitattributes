@@ -1,0 +1,2 @@
+# Vitest writes snapshots with LF. With CRLF in the checkout, every run rewrites them.
+*.snap text eol=lf
