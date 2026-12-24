@@ -640,8 +640,8 @@ impl Graph {
     /// Where Vite's server would serve a file.
     fn url(&self, file: &str) -> String {
         match file.strip_prefix(&slashes(&self.project.root)) {
-            Some(rest) => rest.strip_prefix("/public").unwrap_or(rest).to_owned(),
-            None => format!("/@fs{file}"),
+            Some(rest) if rest.starts_with('/') => rest.to_owned(),
+            _ => format!("/@fs/{}", file.trim_start_matches('/')),
         }
     }
 }

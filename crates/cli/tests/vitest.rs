@@ -1671,6 +1671,39 @@ it('runs in jsdom', () => expect([price, typeof document]).toEqual([1, 'object']
     }
 }
 
+#[test]
+fn an_image_has_the_address_that_vite_gives_it() {
+    let test = r"import { expect, it } from 'vitest'
+import outside from '../app-assets/logo.png'
+import publicFolder from './public/logo.png'
+import samePrefix from './public-images/logo.png'
+it('has an address', () => {
+  expect(publicFolder).toBe('/public/logo.png')
+  expect(samePrefix).toBe('/public-images/logo.png')
+  expect(outside).toMatch(/^\/@fs\/[^/].*\/app-assets\/logo\.png$/)
+})
+";
+    let project = project(
+        "images",
+        &[
+            ("app/vitest.config.mjs", "export default {}\n"),
+            ("app/a.test.ts", test),
+            ("app/public/logo.png", "x"),
+            ("app/public-images/logo.png", "x"),
+            ("app-assets/logo.png", "x"),
+        ],
+    );
+    for engine in ENGINES {
+        let output = milon(&format!("{}/app", project.0), &[engine]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{engine} {}",
+            stdout(&output)
+        );
+    }
+}
+
 /// Not in `isolation`, because such a global ends the process, and that would hide what
 /// else leaks there.
 #[test]
