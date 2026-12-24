@@ -64,6 +64,7 @@ fn filters_by_file_and_test_name() {
             text.contains("Tests  1 passed, 2 skipped"),
             "{engine} {text}"
         );
+        assert!(text.contains(" 3 tests, 2 skipped "), "{engine} {text}");
     }
 }
 

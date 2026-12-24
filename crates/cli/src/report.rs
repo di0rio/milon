@@ -8,7 +8,7 @@ use milon_core::{
     state::{Counts, RunState},
     text::{duration, file_name, plural},
 };
-use milon_protocol::{Event, Location, Status, Stream, TestError, UnhandledError};
+use milon_protocol::{Event, Kind, Location, Status, Stream, TestError, UnhandledError};
 
 const PASS: Style = AnsiColor::Green.on_default();
 const FAIL: Style = AnsiColor::Red.on_default();
@@ -46,10 +46,18 @@ pub fn progress(event: &Event, state: &RunState) {
         Event::FileFinished { file, status, .. } => {
             let (style, mark) = mark(*status);
             let result = &state.files[file];
+            let skipped = result
+                .tests
+                .iter()
+                .filter(|test| test.kind == Kind::Usual && test.status == Status::Skipped)
+                .count();
+            let mut tests = plural(result.tests.len(), "test");
+            if skipped > 0 {
+                tests += &format!(", {skipped} skipped");
+            }
             println!(
-                "{style}{mark}{style:#} {} {DIM}{} {}{DIM:#}",
+                "{style}{mark}{style:#} {} {DIM}{tests} {}{DIM:#}",
                 file_name(file),
-                plural(result.tests.len(), "test"),
                 duration(result.duration_ms())
             );
         }
