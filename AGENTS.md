@@ -80,11 +80,13 @@ The native engine, `crates/native/src`:
 - **Nothing passes between test files.** Workers are reused, so new global state has to be restored in `worker.mjs`, or the worker marked `dirty`.
 - **No secrets in the cache of a CI.** Where `CI` is set, `config.json` is never read or written. Do not cache anything else that comes from the config or from variables, such as what plugins compiled.
 - **The cache holds code that runs.** Never put it in a folder that other users can write to.
+- **A failed cache write never stops a run.** On Windows another process, such as an antivirus, can hold a file open, and then removing it fails too. Ignore the error, without a `catch` that can throw again. See `savePackages` in `worker.mjs`.
 - **No process stays behind.** Workers have their own process group and end with milon. Look at `Drop` before you change how one starts.
 - **Paths use `/`** in ids and events, also on Windows. See `glob::slashes` and `real_path`.
 - **Changes to messages:** raise `PROTOCOL_VERSION` when an older side would misread them, and change `vitest_adapter.mjs` too.
 - **Two copies of the shard logic:** `take_shard` in `session.rs` and `vitest_adapter.mjs` must agree.
 - **`build()` in `pack.rs`** lists the sources that decide how packages are compiled. Add a new one there, or old caches stay in use.
+- **Replace a method of Vitest's coverage provider only with its last step kept.** `reportCoverage` ends with `cleanAfterRun`, which frees the lock that Vitest 5 keeps on the folder of the report. `keepForMerge` in `reports.mjs` calls it too. A lock left behind stops a later run when its process id comes back, which is common on Windows.
 
 ## Interface
 
