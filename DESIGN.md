@@ -49,6 +49,7 @@ Font: whatever the terminal uses.
 - 2026-12-22 — `milon` stays open and watches; `milon run`, CI and pipes run once (assumed) — watching is what the reference does.
 - 2026-12-22 — The npm package is `milon-cli`, the command stays `milon` — npm refuses `milon` as too similar to milio, jison and sinon.
 - 2026-12-22 — One npm package holds the binary of every system — one page, easier to understand; it costs 3.8 MB per download.
+- 2026-12-24 — Ctrl-C in the interface exits with 130, `/quit` with 0 — like the watch mode of Vitest and `milon run`.
 
 ## Open questions
 - Everything marked "(assumed)" above.

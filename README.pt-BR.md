@@ -121,7 +121,7 @@ Se o milon está só no projeto, coloque `npx`, `pnpm` ou `bunx` na frente: `npx
 | `Tab` | roda aquele arquivo de novo |
 | `/` | comandos: `all`, `failed`, `slow`, `output`, `update`, `stop`, `quit` |
 | `Esc` | limpa ou volta |
-| `Ctrl-C` | sai, depois do teardown do `globalSetup`. Aperte de novo pra sair na hora |
+| `Ctrl-C` | sai com código `130`, depois do teardown do `globalSetup`. Aperte de novo pra sair na hora |
 
 Um teste que nunca termina não trava o milon. O `/stop` troca o motor depois de 3 segundos e diz qual era o arquivo.
 
@@ -163,7 +163,7 @@ No macOS a pasta é `~/Library/Caches/milon`, e no Windows `~/AppData/Local/milo
 | `0` | passou |
 | `1` | teste falhou, ou coverage abaixo do limite |
 | `2` | não conseguiu rodar |
-| `130` | interrompido |
+| `130` | interrompido, também com `Ctrl-C` na interface |
 
 ## Como funciona
 

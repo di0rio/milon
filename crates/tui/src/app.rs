@@ -46,7 +46,10 @@ pub enum Effect {
     Send(Command),
     Warn(String),
     Fail(String),
+    /// `/quit`.
     Quit,
+    /// Ctrl-C. It leaves like `Quit`, and the exit code says that the user interrupted.
+    Interrupt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -136,7 +139,7 @@ impl App {
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Effect> {
         // Windows sends AltGr as Ctrl and Alt, and some keyboards need it for `/`.
         if key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT) == KeyModifiers::CONTROL {
-            return (key.code == KeyCode::Char('c')).then_some(Effect::Quit);
+            return (key.code == KeyCode::Char('c')).then_some(Effect::Interrupt);
         }
         match self.screen {
             Screen::List => self.on_list_key(key.code),
@@ -618,7 +621,7 @@ mod tests {
         type_text(&mut app, "quit");
         assert_eq!(press(&mut app, KeyCode::Enter), Some(Effect::Quit));
         let ctrl_c = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(app.on_key(ctrl_c), Some(Effect::Quit));
+        assert_eq!(app.on_key(ctrl_c), Some(Effect::Interrupt));
     }
 
     #[test]
