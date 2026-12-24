@@ -1679,6 +1679,50 @@ it('is the first one', () => {
     }
 }
 
+/// milon gets no chance to end its workers, so Windows has to do it.
+#[cfg(windows)]
+#[test]
+fn a_stuck_test_ends_with_a_killed_milon() {
+    let test = "import { writeFileSync } from 'node:fs'
+import { it } from 'vitest'
+it('blocks its process', () => {
+  writeFileSync(new URL('./pid', import.meta.url), `${process.pid}.`)
+  // Longer than the waits below, but not forever when this test fails.
+  const end = Date.now() + 90_000
+  while (Date.now() < end);
+})
+";
+    let project = project("killed", &[("a.test.ts", test)]);
+    let mut child = command(&project.0)
+        .arg("--engine=native")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            assert!(Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let mut pid = String::new();
+    wait("the test never started", &mut || {
+        pid = std::fs::read_to_string(project.path("pid")).unwrap_or_default();
+        pid.ends_with('.')
+    });
+    let pid = pid.trim_end_matches('.');
+    child.kill().unwrap();
+    child.wait().unwrap();
+    wait("the worker still runs", &mut || {
+        let list = Command::new("tasklist")
+            .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+            .output()
+            .unwrap();
+        !String::from_utf8_lossy(&list.stdout).contains(&format!("\"{pid}\""))
+    });
+}
+
 fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_milon"))
         .arg("merge")
