@@ -18,6 +18,8 @@ pub struct Config {
     pub coverage: bool,
     /// Why only Vitest can measure the coverage of this project.
     pub coverage_blocker: Option<String>,
+    /// Whether the source maps of the project's Vite have a position for every line.
+    pub fills_lines: bool,
     pub reports: Reports,
     /// The folder of the installed `vitest` package.
     pub vitest: PathBuf,

@@ -955,6 +955,7 @@ impl Session {
         else {
             return false;
         };
+        let filled = self.config.fills_lines;
         let sources: Vec<_> = self
             .graphs
             .iter()
@@ -964,7 +965,7 @@ impl Session {
                     .collect::<Vec<_>>()
                     .into_par_iter()
                     .map(|it| {
-                        let map = transform::map_of_own_code(&it.code, &it.map);
+                        let map = transform::map_of_own_code(&it.code, &it.map, filled);
                         (&it.id, (&it.code, map))
                     })
                     .collect();

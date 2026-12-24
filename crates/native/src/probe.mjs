@@ -149,6 +149,16 @@ function resolveOptions(environment, vite) {
   return { conditions, mainFields, extensions, preserveSymlinks, dedupe: dedupe ?? [] }
 }
 
+// Since 8.4.6, Vite gives a line without a position the one of the line before, and a coverage
+// report counts it. Asked for, and not read from the version, which could change it again.
+async function fillsLines(vitestRoot) {
+  const vite = await import(pathToFileURL(createRequire(`${vitestRoot}/x.js`).resolve('vite')).href)
+  // The third line of the result, `return A`, is in no source. A broken tsconfig.json makes
+  // this fail, which is no reason to stop a project that never needs that file.
+  const compiled = await vite.transformWithOxc?.('enum A { B }', 'a.ts').catch(() => {})
+  return !!compiled?.map?.mappings.split(';')[2]
+}
+
 // Vite 8 compiles with Oxc and older versions with esbuild. Both can hold the JSX settings.
 function jsxOptions({ oxc, esbuild }) {
   const runtimes = { transform: 'classic', automatic: 'automatic' }
@@ -230,7 +240,7 @@ try {
     const mixes = shuffles || vitest.projects.some(({ config }) => config.sequence.shuffle)
     const cacheable = !globs && !(mixes && vitest.vite.config.test?.sequence?.seed === undefined)
     const silent = vitest.config.silent === 'passed-only' ? 'passed-only' : vitest.config.silent ? 'yes' : 'no'
-    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, coverage_blocker: coverageBlocker(vitest.config.coverage), reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, silent, filters_logs: typeof vitest.config.onConsoleLog === 'function', seed: mixes ? seed : null, shuffles_files: shuffles, projects, unsupported: unsupported ?? null })
+    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, coverage_blocker: coverageBlocker(vitest.config.coverage), fills_lines: await fillsLines(vitestRoot), reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, silent, filters_logs: typeof vitest.config.onConsoleLog === 'function', seed: mixes ? seed : null, shuffles_files: shuffles, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
   write({ broken: `a config that Vitest could not load here (${error.message})` })

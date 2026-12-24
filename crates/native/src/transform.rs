@@ -404,8 +404,8 @@ fn protect_exports<'a>(program: &mut Program<'a>, ast: &AstBuilder<'a>) {
 }
 
 /// The source map as Vite has it, for a coverage report: positions that belong to no code of
-/// the project would show up as code of the project.
-pub fn map_of_own_code(code: &str, map: &str) -> String {
+/// the project would show up as code of the project. `fills_lines` is what that Vite does.
+pub fn map_of_own_code(code: &str, map: &str, fills_lines: bool) -> String {
     // Data and assets have no map, because none of their code is the project's.
     const NOTHING: &str = r#"{"version":3,"sources":[],"names":[],"mappings":""}"#;
     let Ok(map) = SourceMap::from_json_string(map) else {
@@ -432,7 +432,8 @@ pub fn map_of_own_code(code: &str, map: &str) -> String {
             // Oxc fills a line that has no position with the one before.
             let filled = token.get_dst_col() == 0 && source == last;
             last = source;
-            !filled && !exports.get(token.get_dst_line() as usize).unwrap_or(&false)
+            (fills_lines || !filled)
+                && !exports.get(token.get_dst_line() as usize).unwrap_or(&false)
         })
         .copied()
         .collect();
