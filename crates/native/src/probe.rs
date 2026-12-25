@@ -23,6 +23,7 @@ use crate::{
     pack::{self, write},
     resolve::PackageResolver,
     transform::Request,
+    worker,
 };
 
 #[derive(Deserialize)]
@@ -33,8 +34,6 @@ enum Answer {
     Broken { broken: String },
     Config(Box<Config>),
 }
-
-const PROBE: &str = concat!(include_str!("reports.mjs"), include_str!("probe.mjs"));
 
 /// Why there is no config to work with.
 pub enum Failure {
@@ -118,13 +117,25 @@ enum Reads {
 impl Reads {
     fn of(text: &str) -> Self {
         static ANYTHING: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"['"](?:node:)?(?:fs|fs/promises|child_process|os|http|https)['"]|\bglob(?:Sync)?\b|fast-glob|tinyglobby|fetch\(|Date\b|Math\.random|readFile"#).unwrap()
+            Regex::new(r#"['"](?:node:)?(?:fs|fs/promises|child_process|os|http|https)['"]|\bglob(?:Sync)?\b|fast-glob|tinyglobby|fetch\(|Date\b|Math\.random|readFile|dotenv[\s\S]*\bpath\b|createRequire|loadEnv\s+as\b"#).unwrap()
         });
         static ENV: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r#"\benv\b(?:\??\.([A-Za-z_]\w*)|\[['"](\w+)['"]\]|(\s*:))?"#).unwrap()
+            Regex::new(r#"\benv\b(?:\??\.([A-Za-z_]\w*)|\[['"](\w+)['"]\]|(\s*:\s*\{))?"#).unwrap()
         });
-        if ANYTHING.is_match(text) {
+        // Only the `.env` files of the known folders are watched.
+        static LOAD_ENV: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"loadEnv\(\s*[^,()]+,\s*process\.cwd\(\)\s*[,)]").unwrap()
+        });
+        // `const { env: { NAME } } = process`
+        static PROCESS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"[=(,]\s*process\s*(?:[^\s.?\[]|$)").unwrap());
+        if ANYTHING.is_match(text)
+            || text.matches("loadEnv(").count() != LOAD_ENV.find_iter(text).count()
+        {
             return Self::Anything;
+        }
+        if PROCESS.is_match(text) {
+            return Self::AnyVariable;
         }
         let mut names = Vec::new();
         for found in ENV.captures_iter(text) {
@@ -197,16 +208,28 @@ pub fn installed(root: &Path) -> String {
 }
 
 /// Everything that can change what the config says.
-fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf], options: &str) -> String {
-    const NAMES: [&str; 13] = [
+fn fingerprint(
+    root: &Path,
+    files: &[PathBuf],
+    folders: &[PathBuf],
+    prefixes: &[String],
+    options: &str,
+) -> String {
+    const CONFIGS: [&str; 12] = [
         "vitest.config.ts",
         "vitest.config.mts",
+        "vitest.config.cts",
         "vitest.config.js",
         "vitest.config.mjs",
+        "vitest.config.cjs",
         "vite.config.ts",
         "vite.config.mts",
+        "vite.config.cts",
         "vite.config.js",
         "vite.config.mjs",
+        "vite.config.cjs",
+    ];
+    const NAMES: [&str; 5] = [
         "svelte.config.js",
         "svelte.config.mjs",
         "svelte.config.ts",
@@ -220,19 +243,20 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf], options: &s
             parts.insert(path.to_string_lossy().into_owned(), hash.to_string());
         }
     };
-    for folder in projects.iter().map(PathBuf::as_path).chain([root]) {
-        NAMES.iter().for_each(|name| add(folder.join(name)));
-    }
-    files.iter().cloned().for_each(&mut add);
-    for folder in root.ancestors() {
-        add(folder.join("tsconfig.json"));
-    }
-    if let Ok(entries) = fs::read_dir(root) {
-        for entry in entries.flatten() {
+    for folder in folders.iter().map(PathBuf::as_path).chain([root]) {
+        let names = CONFIGS.iter().chain(&NAMES);
+        names.for_each(|name| add(folder.join(name)));
+        for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
             if entry.file_name().to_string_lossy().starts_with(".env") {
                 add(entry.path());
             }
         }
+    }
+    files.iter().cloned().for_each(&mut add);
+    for folder in root.ancestors() {
+        add(folder.join("tsconfig.json"));
+        // Vitest 4 also looks for the config in the folders above.
+        CONFIGS.iter().for_each(|name| add(folder.join(name)));
     }
 
     // Not every package manager leaves such a file, and the config is only good for the
@@ -247,7 +271,9 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf], options: &s
     names.extend(
         std::env::vars_os()
             .filter_map(|(name, _)| name.into_string().ok())
-            .filter(|name| name.starts_with("VITE")),
+            .filter(|name| {
+                name.starts_with("VITE") || prefixes.iter().any(|it| name.starts_with(it))
+            }),
     );
     for file in files {
         match Reads::of(&fs::read_to_string(file).unwrap_or_default()) {
@@ -266,13 +292,27 @@ fn fingerprint(root: &Path, files: &[PathBuf], projects: &[PathBuf], options: &s
     }
     let mut hasher = FxBuildHasher.build_hasher();
     hasher.write(format!("{} {parts:?}", env!("CARGO_PKG_VERSION")).as_bytes());
-    hasher.write(PROBE.as_bytes());
+    for name in ["config.mjs", "probe.mjs", "vite.mjs"] {
+        hasher.write(worker::code_of(name).as_bytes());
+    }
     hasher.write(options.as_bytes());
     format!("{:016x}", hasher.finish())
 }
 
-fn roots(config: &Config) -> Vec<PathBuf> {
-    config.projects.iter().map(|it| it.root.clone()).collect()
+/// Where each project has its files, and its `.env` files.
+fn folders(config: &Config) -> Vec<PathBuf> {
+    let projects = config.projects.iter();
+    let mut folders: Vec<_> = projects
+        .flat_map(|it| it.env_dirs.iter().chain([&it.root]).cloned())
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+fn prefixes(config: &Config) -> Vec<String> {
+    let projects = config.projects.iter();
+    projects.flat_map(|it| it.env_prefixes.clone()).collect()
 }
 
 /// `options` win over the config, as JSON.
@@ -289,7 +329,14 @@ pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Fa
     } else if let Some(cached) = fs::read(&path)
         .ok()
         .and_then(|text| serde_json::from_slice::<Cached>(&text).ok())
-        && cached.fingerprint == fingerprint(root, &cached.files, &roots(&cached.config), options)
+        && cached.fingerprint
+            == fingerprint(
+                root,
+                &cached.files,
+                &folders(&cached.config),
+                &prefixes(&cached.config),
+                options,
+            )
     {
         return Ok(Config {
             fingerprint: Some(cached.fingerprint),
@@ -297,8 +344,12 @@ pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Fa
         });
     }
 
+    let script = worker::helper(cache, "probe.mjs").map_err(|error| {
+        Failure::Unsupported(format!("a cache folder that cannot be written ({error})"))
+    })?;
     let mut node = Command::new("node")
-        .args(["--input-type=module", "--eval", PROBE, options])
+        .arg(script)
+        .arg(options)
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -335,7 +386,13 @@ pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Fa
                 return Ok(*config);
             }
             let cached = Cached {
-                fingerprint: fingerprint(root, &files, &roots(&config), options),
+                fingerprint: fingerprint(
+                    root,
+                    &files,
+                    &folders(&config),
+                    &prefixes(&config),
+                    options,
+                ),
                 files,
                 config: *config,
             };
@@ -369,7 +426,7 @@ mod tests {
         fs::create_dir_all(&vitest).unwrap();
         let fingerprint_of = |version: &str| {
             fs::write(vitest.join("package.json"), version).unwrap();
-            fingerprint(&root, &[], &[], "{}")
+            fingerprint(&root, &[], &[], &[], "{}")
         };
         let (old, new, again) = (
             fingerprint_of("5.1.2"),
@@ -403,7 +460,7 @@ mod tests {
                 let file = fs::File::options().append(true).open(path).unwrap();
                 file.set_modified(time).unwrap();
             }
-            fingerprint(&root, &[], &[], "{}")
+            fingerprint(&root, &[], &[], &[], "{}")
         };
         let (old, again, new) = (
             fingerprint_at(1000, "a"),
@@ -423,8 +480,25 @@ mod tests {
             Reads::Variables(vec!["B".into(), "D".into()])
         );
         assert_eq!(names("const { FLAG } = process.env"), Reads::AnyVariable);
-        assert_eq!(names("process.env[name]"), Reads::AnyVariable);
+        for text in [
+            "process.env[name]",
+            "const { env: vars } = process",
+            "const { env: { FLAG } } = process\nexport default {}",
+            "loadEnv(mode, process.cwd(), '')",
+        ] {
+            assert_eq!(names(text), Reads::AnyVariable, "{text}");
+        }
         assert_eq!(names("import 'dotenv/config'"), Reads::AnyVariable);
+        // Nothing notices a change of these files.
+        for text in [
+            "dotenv.config({ path: '../.env' })",
+            "loadEnv(mode, '../..')",
+            "loadEnv(mode, './env', '')",
+            "loadEnv(mode, process.cwd()); loadEnv(mode, folder)",
+            "createRequire(import.meta.url)('./settings.json')",
+        ] {
+            assert_eq!(names(text), Reads::Anything, "{text}");
+        }
         assert_eq!(
             names("import { readdirSync } from 'node:fs'"),
             Reads::Anything

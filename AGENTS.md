@@ -4,10 +4,10 @@ Map of this repository for coding agents. `README.md` explains milon to its user
 
 ## What it is
 
-milon runs the tests of Vitest projects. One Rust binary finds, compiles and schedules the tests and shows the results. Node.js processes run them with the `vi`, `expect` and snapshots of the Vitest in the user's project.
+milon runs the tests of Vitest projects. One Rust binary finds, compiles and schedules the tests and shows the results. Node.js processes run them with milon's own `vi`, `expect` and snapshots.
 
 - npm package: `milon-cli`. Command: `milon`, with `milon-cli` as a second name for `npx` and `bunx`.
-- Needs Node.js 22.12 and Vitest 3. The native engine needs Vitest 4.1, and older ones run in Vitest's own engine.
+- Needs Node.js 22.12 and the Vite of the project. The native engine follows the rules of Vitest 4.1 or 5, whichever the project has, and of 5 when it has none. Older ones, and what milon does not support, run in Vitest's own engine.
 - Two modes: the interface (`milon`), which watches, and one run with plain text (`milon run`, CI, pipes and flags such as `--json`).
 
 ## Commands
@@ -44,6 +44,7 @@ Dependencies go one way: `cli` > `tui` > `core` > `native` > `protocol`.
 | `crates/cli/src/report.rs`, `junit.rs`, `git.rs`, `merge.rs` | Plain text, `--junit`, `--changed`, `milon merge` |
 | `npm/` | The package: `pack.mjs` builds it, `targets.json` lists the systems |
 | `fixtures/` | Small Vitest projects for the tests |
+| `docs/gaps.md` | Where milon and Vitest still differ. Keep it true |
 | `design/`, `DESIGN.md` | Rules of the interface, the logo, and the log of decisions |
 
 The native engine, `crates/native/src`:
@@ -51,14 +52,17 @@ The native engine, `crates/native/src`:
 | File | What |
 |---|---|
 | `session.rs` | Decides what runs, where and when. Start here |
-| `probe.rs`, `probe.mjs` | Reads the config through Node.js, says what is not supported, and caches the answer |
+| `config.mjs` | Opens a project as Vitest does: its Vite, its config, defaults and `test.projects`. `probe`, `setup`, `vite`, `logs` and `coverage` share it |
+| `probe.rs`, `probe.mjs` | Asks `config.mjs` for the config, says what is not supported, and caches the answer |
 | `config.rs` | The answer of `probe.mjs` as Rust types |
 | `glob.rs` | Finds the test files |
 | `resolve.rs` | Finds the file behind an import |
 | `transform.rs`, `expand.rs` | Compile one file. `expand.rs` does `import.meta.glob` and `import()` with a template |
+| `mocks.rs` | Moves `vi.mock()` and `vi.hoisted()` above the imports |
 | `graph.rs` | Every file that a test can load, compiled |
 | `pack.rs` | All code of packages in one cached script |
 | `worker.rs`, `worker.mjs` | One Node.js process that runs test files. The `.mjs` is the part inside Node.js |
+| `runtime/` | What a test file uses: `runner`, `expect`, `spy`, `timers`, `snapshot`, `modules` (runs compiled files and mocks), `environment` (jsdom and others). `chai.mjs` is a copy of chai |
 | `setup.rs`, `setup.mjs` | `globalSetup` and its teardown, in a process of their own |
 | `vite.rs`, `vite.mjs` | Compiles with the project's own Vite what Rust cannot, and `graph.rs` keeps the result |
 | `thread.mjs` | Runs `worker.mjs` in a thread, for `pool: 'threads'` |
@@ -77,6 +81,11 @@ The native engine, `crates/native/src`:
 ## Rules
 
 - **Same result as Vitest.** When milon cannot do what Vitest does, it must fall back and say why. Never give a different answer in silence. The checks are in `probe.mjs`: `blockers` sends a project to Vitest, and `viteFiles` sends files to its Vite.
+- **No code of Vitest runs in the native engine.** `projects_run_without_the_code_of_vitest` breaks it and checks. The exceptions are a config that imports `vitest/config`, and the libraries of `@vitest/coverage-v8`.
+- **Vitest 4 and 5 have different rules.** `config.major` in the runtime, `opened.major` in the other scripts. Copy what each version does, and run the tests with both, as the CI does.
+- **Read `setTimeout`, `Date`, `Promise` and others once, when a runtime file loads.** Tests replace them.
+- **`OWN` is in three places:** `graph.rs`, `worker.mjs` and `config.mjs`. They are the packages that milon answers by itself.
+- **Packages that Node.js cannot load are compiled like the project**, as in Vitest: `.ts`, `.css` and ES modules without `"type": "module"`. See `is_loadable` in `resolve.rs`.
 - **Nothing passes between test files.** Workers are reused, so new global state has to be restored in `worker.mjs`, or the worker marked `dirty`.
 - **No secrets in the cache of a CI.** Where `CI` is set, `config.json` is never read or written. Do not cache anything else that comes from the config or from variables, such as what plugins compiled.
 - **The cache holds code that runs.** Never put it in a folder that other users can write to.
@@ -86,7 +95,7 @@ The native engine, `crates/native/src`:
 - **Changes to messages:** raise `PROTOCOL_VERSION` when an older side would misread them, and change `vitest_adapter.mjs` too.
 - **Two copies of the shard logic:** `take_shard` in `session.rs` and `vitest_adapter.mjs` must agree.
 - **`build()` in `pack.rs`** lists the sources that decide how packages are compiled. Add a new one there, or old caches stay in use.
-- **Replace a method of Vitest's coverage provider only with its last step kept.** `reportCoverage` ends with `cleanAfterRun`, which frees the lock that Vitest 5 keeps on the folder of the report. `keepForMerge` in `reports.mjs` calls it too. A lock left behind stops a later run when its process id comes back, which is common on Windows.
+- **The adapter replaces a method of Vitest's coverage provider only with its last step kept.** `reportCoverage` ends with `cleanAfterRun`, which frees the lock that Vitest 5 keeps on the folder of the report. `keepForMerge` in `reports.mjs` calls it too. `coverage.mjs` takes and frees the same lock by itself. A lock left behind stops a later run when its process id comes back, which is common on Windows.
 
 ## Interface
 

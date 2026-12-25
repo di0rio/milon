@@ -24,6 +24,14 @@ fn milon(fixture: &str, args: &[&str]) -> Output {
 /// Both engines must give the same answer.
 const ENGINES: [&str; 2] = ["--engine=vitest", "--engine=native"];
 
+/// The Vitest of the fixtures. The CI also runs these tests with an older one.
+fn vitest_major() -> u32 {
+    let package = std::fs::read_to_string(format!("{FIXTURES}node_modules/vitest/package.json"));
+    let package: Value = serde_json::from_str(&package.unwrap()).unwrap();
+    let version = package["version"].as_str().unwrap();
+    version.split('.').next().unwrap().parse().unwrap()
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).unwrap()
 }
@@ -72,6 +80,8 @@ fn filters_by_file_and_test_name() {
 fn no_matching_file_is_an_error() {
     for engine in ENGINES {
         let output = milon("basic", &[engine, "no-such-file"]);
+        assert_eq!(output.status.code(), Some(2), "{engine}");
+        let output = milon("basic", &[engine, "--update", "no-such-file"]);
         assert_eq!(output.status.code(), Some(2), "{engine}");
     }
 }
@@ -260,7 +270,7 @@ fn changed_runs_only_the_affected_tests() {
         project.write("src/a.ts", "export const a = 2\n");
         check(&["--changed"], &["a.test.ts"], "");
         // The filter still counts, and so does the part of this machine.
-        check(&["--changed", "b.test"], &[], nothing);
+        check(&["b.test", "--changed"], &[], nothing);
         let parts: Vec<_> = ["--shard=1/2", "--shard=2/2"]
             .iter()
             .map(|shard| project.run(&["--changed", shard, engine]))
@@ -272,6 +282,8 @@ fn changed_runs_only_the_affected_tests() {
         project.commit();
         check(&["--changed"], &[], nothing);
         check(&["--changed=main"], &["a.test.ts"], "");
+        // `main` is no filter here, or the change would be missed without a word.
+        check(&["test", "--changed", "main"], &["a.test.ts"], "");
         project.write("src/b.ts", "export const b = 2\n");
         check(&["--changed=main"], &["a.test.ts", "b.test.ts"], "");
         check(&["--changed"], &["b.test.ts"], "");
@@ -294,6 +306,47 @@ fn changed_runs_only_the_affected_tests() {
         let (code, files, text) = project.run(&["--changed=no-such-branch", engine]);
         assert_eq!((code, files.len()), (Some(2), 0), "{engine} {text}");
         assert!(text.contains("no-such-branch"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn changed_notices_the_dependencies_of_another_package() {
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let it = Repository::new(&format!("changed-sibling-{index}"));
+        it.write(
+            "packages/a/x.test.ts",
+            "import { it } from 'vitest'\nit('x', () => {})\n",
+        );
+        it.write("packages/a/vitest.config.mjs", "export default {}\n");
+        it.write("packages/b/package.json", "{}\n");
+        it.commit();
+        it.write("packages/b/package.json", "{ }\n");
+        let output = milon(&format!("{}/packages/a", it.0), &[engine, "--changed"]);
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+        assert!(text.contains("x.test.ts"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn coverage_of_changed_files_leaves_out_the_others() {
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let it = Repository::new(&format!("changed-coverage-{index}"));
+        it.write(
+            "vitest.config.mjs",
+            "export default { test: { coverage: { include: ['src/**'], reporter: ['json'] } } }\n",
+        );
+        it.write(".gitignore", "coverage\n");
+        it.commit();
+        it.write("src/a.ts", "export const a = 2\n");
+        let output = milon(&it.0, &[engine, "--changed", "--coverage"]);
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+        let report = std::fs::read(it.path("coverage/coverage-final.json")).unwrap();
+        let report: Value = serde_json::from_slice(&report).unwrap();
+        let files: Vec<_> = report.as_object().unwrap().keys().collect();
+        assert_eq!(files.len(), 1, "{engine} {files:?}");
+        assert!(files[0].ends_with("a.ts"), "{engine} {files:?}");
     }
 }
 
@@ -456,6 +509,8 @@ fn a_ci_keeps_no_values_of_variables() {
 /// errors of every kind.
 #[test]
 fn native_engine_agrees_with_vitest() {
+    // milon says what Vitest 5 says. With an older one, only the results are the same.
+    let same_text = vitest_major() >= 5;
     let results = |engine| {
         let output = milon("parity", &[engine, "--json"]);
         let mut results = BTreeSet::new();
@@ -468,6 +523,7 @@ fn native_engine_agrees_with_vitest() {
                         .as_array()
                         .unwrap()
                         .iter()
+                        .filter(|_| same_text)
                         .map(|error| {
                             (
                                 &error["message"],
@@ -545,7 +601,7 @@ fn vitest_4_0_runs_in_its_own_engine() {
     std::fs::create_dir_all(&package).unwrap();
     std::fs::write(
         format!("{package}/package.json"),
-        r#"{ "name": "vitest", "type": "module", "exports": { "./node": "./node.js" } }"#,
+        r#"{ "name": "vitest", "type": "module", "version": "4.0.18", "exports": { "./node": "./node.js", "./package.json": "./package.json" } }"#,
     )
     .unwrap();
     std::fs::write(
@@ -643,7 +699,7 @@ fn global_setup_reaches_the_tests() {
             .unwrap();
         let (text, errors) = (stdout(&output), stderr(&output));
         assert_eq!(output.status.code(), Some(0), "{engine} {text} {errors}");
-        assert!(text.contains("Tests  3 passed"), "{engine} {text}");
+        assert!(text.contains("Tests  5 passed"), "{engine} {text}");
         assert!(errors.contains("global teardown ran"), "{engine} {errors}");
         assert!(!errors.contains("own engine"), "{engine} {errors}");
     }
@@ -1153,6 +1209,654 @@ fn options_win_over_the_config() {
         let nothing = [options.as_slice(), &["nope", "--pass-with-no-tests"]].concat();
         assert_eq!(it.run(&nothing).0, Some(0), "{engine}");
     }
+}
+
+/// Mocks move above the imports, so Vitest refuses the places where that would surprise.
+#[test]
+fn mocks_in_a_wrong_place_fail_as_in_vitest() {
+    let plugin = "export default { plugins: [{ name: 'own', transform: (code, id) => (id.endsWith('.ts') ? `${code}\n/* own */` : undefined) }] }";
+    let cases = [
+        ("nested", "it('y', () => { vi.mock('./b'); vi.unmock('./c') })"),
+        ("block", "{ vi.mock('./b') }"),
+        ("hook", "beforeAll(() => { vi.hoisted(() => 1) })"),
+        ("awaited", "await vi.mock('./b')"),
+        ("constant", "const m = vi.mock('./b')"),
+        ("exported", "export const m = vi.hoisted(() => 1)"),
+        ("default", "export default await vi.hoisted(async () => 1)"),
+        ("inside", "vi.hoisted(() => { vi.mock('./b') })"),
+        ("other-name", "import { vi as other } from 'vitest'\nimport { b } from './b'\nother.mock('./b', () => ({ b: 5 }))\nif (b === 5) throw new Error('moved')"),
+        ("namespace", "import * as vitest from 'vitest'\nimport { b } from './b'\nvitest.vi.mock('./b', () => ({ b: 5 }))\nif (b === 5) throw new Error('moved')"),
+        ("right", "const m = vi.hoisted(() => 5)\nvi.mock('./b', () => ({ b: m }))\nimport { b } from './b'\nit('y', () => { if (b !== 5) throw b })"),
+    ]
+    .map(|(name, code)| {
+        let start = "import { beforeAll, it, vi } from 'vitest'\n";
+        (format!("{name}.test.ts"), format!("{start}{code}\nit('x', () => {{}})\n"))
+    });
+    for (index, config) in ["export default {}", plugin].iter().enumerate() {
+        let mut files: Vec<_> = cases.iter().map(|(a, b)| (&**a, &**b)).collect();
+        files.extend([
+            ("vitest.config.mjs", *config),
+            ("b.ts", "export const b = 1\n"),
+        ]);
+        let it = project(&format!("misplaced{index}"), &files);
+        let [ours, vitest] = ENGINES.map(|engine| {
+            let output = milon(&it.0, &[engine, "--json"]);
+            let mut said: Vec<_> = stdout(&output)
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|event| event["type"] == "file_finished")
+                .map(|it| {
+                    let error = &it["errors"][0];
+                    let parts = [
+                        &it["file"]["path"],
+                        &it["status"],
+                        &error["name"],
+                        &error["message"],
+                    ];
+                    parts.map(ToString::to_string).join(" ")
+                })
+                .collect();
+            said.sort();
+            said
+        });
+        assert_eq!(ours, vitest);
+        // Vitest 4 only warns about the ones that are not at the top level.
+        let wrong = if vitest_major() < 5 { 3 } else { 8 };
+        assert_eq!(
+            ours.iter().filter(|it| it.contains("failed")).count(),
+            wrong
+        );
+    }
+}
+
+#[test]
+fn what_vite_compiles_reads_the_environment_of_the_test() {
+    let it = project(
+        "vite-env",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { plugins: [{ name: 'own', transform: () => undefined }] }\n",
+            ),
+            (
+                "b.ts",
+                "#!/usr/bin/env node\nexport const env = () => process.env\n",
+            ),
+            (
+                "a.test.ts",
+                "import { expect, it, vi } from 'vitest'
+import { env } from './b'
+it('x', () => {
+  vi.stubEnv('FOO', 'x')
+  process.env.BAR = 'y'
+  import.meta.env.VITE_OWN = 'z'
+  const { FOO, BAR, MODE, DEV } = import.meta.env
+  expect([FOO, BAR, env().VITE_OWN, MODE, DEV]).toEqual(['x', 'y', 'z', 'test', true])
+})
+",
+            ),
+        ],
+    );
+    for engine in ENGINES {
+        let output = milon(&it.0, &[engine]);
+        assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    }
+}
+
+/// The root runs its setup once, and nothing else runs the one of a config that projects share.
+#[test]
+fn projects_run_the_setup_of_the_config_that_they_extend() {
+    let setup = |name: &str| {
+        format!(
+            "import {{ appendFileSync }} from 'node:fs'
+export default project => {{
+  appendFileSync('order.txt', `+{name}:${{project.name}}:${{project.config.mode}}:${{project.config.watch}} `)
+  return () => appendFileSync('order.txt', `-{name}:${{project.name}} `)
+}}
+"
+        )
+    };
+    let (root, shared) = (setup("root"), setup("shared"));
+    let config = "export default { test: { globalSetup: './root.ts', projects: [
+  { extends: true, test: { name: 'a' } },
+  { extends: './shared.config.mjs', test: { name: 'b' } },
+] } }";
+    let orders = ENGINES.map(|engine| {
+        let it = project(
+            "shared-setup",
+            &[
+                ("vitest.config.mjs", config),
+                (
+                    "shared.config.mjs",
+                    "export default { test: { globalSetup: './shared.ts' } }",
+                ),
+                ("root.ts", &root),
+                ("shared.ts", &shared),
+                (
+                    "a.test.ts",
+                    "import { it } from 'vitest'\nit('x', () => {})\n",
+                ),
+            ],
+        );
+        let output = milon(&it.0, &[engine]);
+        assert_eq!(stderr(&output), "");
+        std::fs::read_to_string(it.path("order.txt")).unwrap()
+    });
+    assert_eq!(orders[0], orders[1]);
+    // Each setup and its end. In Vitest 4, `extends: true` runs the one of the root once more.
+    let steps = if vitest_major() < 5 { 6 } else { 4 };
+    assert_eq!(orders[0].split_whitespace().count(), steps, "{}", orders[0]);
+}
+
+#[test]
+fn a_setup_that_needs_more_than_milon_has_runs_in_vitest() {
+    for (index, setup) in [
+        "export default project => { project.config.testTimeout = 9 }",
+        "export default project => { project.config.sequence.hooks = 'list' }",
+        "export default project => { if (!project.config.api) throw new Error('no api') }",
+        "export default project => { ({ ...project.config }) }",
+        "export default project => project.vitest.projects[0].provide('a', 1)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let it = project(
+            &format!("setup-unfit-{index}"),
+            &[
+                (
+                    "vitest.config.mjs",
+                    "export default { test: { globalSetup: './setup.ts' } }",
+                ),
+                ("setup.ts", setup),
+                (
+                    "a.test.ts",
+                    "import { it } from 'vitest'\nit('x', () => {})\n",
+                ),
+            ],
+        );
+        let output = milon(&it.0, &[]);
+        assert_eq!(output.status.code(), Some(0), "{setup} {}", stderr(&output));
+        // The last one has all that it needs.
+        assert_eq!(
+            stderr(&output).contains("a globalSetup that"),
+            index < 4,
+            "{setup} {}",
+            stderr(&output)
+        );
+    }
+}
+
+/// Node.js loads `late` by itself, because its name is only known while the test runs.
+#[test]
+fn a_package_that_node_loads_can_import_one_that_milon_has() {
+    let it = project(
+        "late-package",
+        &[
+            ("vitest.config.mjs", "export default {}\n"),
+            (
+                "node_modules/tool/index.js",
+                "module.exports = () => 'tool'\n",
+            ),
+            (
+                "node_modules/late/package.json",
+                r#"{ "type": "module", "exports": "./index.js" }"#,
+            ),
+            (
+                "node_modules/late/index.js",
+                "import tool from 'tool'\nexport default tool()\n",
+            ),
+            (
+                "node_modules/entry/package.json",
+                r#"{ "type": "module", "exports": "./index.js" }"#,
+            ),
+            (
+                "node_modules/entry/index.js",
+                "export const get = name => import(name)\nexport const tool = () => import('tool')\n",
+            ),
+            (
+                "a.test.ts",
+                "import { get, tool } from 'entry'
+import { expect, it } from 'vitest'
+it('x', async () => {
+  expect((await get('late')).default).toBe('tool')
+  expect((await tool()).default()).toBe('tool')
+})
+",
+            ),
+        ],
+    );
+    for engine in ENGINES {
+        let output = milon(&it.0, &[engine]);
+        assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    }
+}
+
+/// All code of Vitest is broken here, so nothing of milon can use it.
+#[test]
+fn projects_run_without_the_code_of_vitest() {
+    let config = "export default {
+  plugins: [{ name: 'own', transform: (code, id) => (id.endsWith('/b.ts') ? code.replace('ONE', '1') : undefined) }],
+  test: {
+    globalSetup: 'setup.ts',
+    onConsoleLog: text => !text.includes('hidden'),
+    coverage: { enabled: true, include: ['b.ts'], reporter: 'json-summary' },
+    projects: [
+      { extends: true, test: { name: 'node' } },
+      { extends: true, test: { name: 'dom', environment: 'jsdom', env: { DOM: 'yes' } } },
+    ],
+  },
+}
+";
+    let test = "import { expect, inject, it, vi } from 'vitest'
+import { b, twice } from './b'
+vi.mock(import('./b'), async original => ({ ...(await original()), b: 5 }))
+it('x', () => {
+  console.log('hidden')
+  console.error('shown')
+  expect([b, twice(vi.fn(() => 2)), inject('port')]).toEqual([5, 4, 80])
+  expect(typeof document).toBe(process.env.DOM ? 'object' : 'undefined')
+  expect({ b }).toMatchInlineSnapshot(`
+    {
+      \"b\": 5,
+    }
+  `)
+})
+";
+    let it = project(
+        "broken-vitest",
+        &[
+            ("vitest.config.mjs", config),
+            (
+                "setup.ts",
+                "export default ({ provide }) => provide('port', 80)\n",
+            ),
+            (
+                "b.ts",
+                "export const b: number = ONE\nexport const twice = (it: () => number) => it() * 2\n",
+            ),
+            ("a.test.ts", test),
+        ],
+    );
+    for name in ["vitest", "@vitest"] {
+        let to = it.path(&format!("node_modules/{name}"));
+        copy(format!("{FIXTURES}node_modules/{name}"), &to);
+    }
+    // The libraries of Istanbul have a copy with this name.
+    for name in [
+        "vitest",
+        "@vitest/coverage-v8",
+        "@vitest/mocker",
+        "@vitest/spy",
+    ] {
+        break_code(it.path(&format!("node_modules/{name}")).as_ref());
+    }
+    let output = milon(&it.0, &["--engine=native", "--json"]);
+    let text = stdout(&output);
+    assert_eq!(stderr(&output), "");
+    assert_eq!(text.matches(r#""status":"passed""#).count(), 4, "{text}");
+    assert!(text.contains("shown") && !text.contains("hidden"), "{text}");
+    let report = std::fs::read_to_string(it.path("coverage/coverage-summary.json")).unwrap();
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["total"]["lines"]["pct"], 100, "{report}");
+}
+
+/// Vitest 4 and 5 differ in all of these, so the CI has to run it with both.
+#[test]
+fn rules_of_the_installed_vitest_are_kept() {
+    let test = "import * as module from 'estree-walker'
+import * as script from 'picomatch'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+let running = 0
+const alone = async () => {
+  running += 1
+  await new Promise(done => setTimeout(done, 20))
+  const most = running
+  await new Promise(done => setTimeout(done, 20))
+  running -= 1
+  expect(most).toBe(1)
+}
+describe.concurrent('test', () => {
+  it('a', { sequential: true } as any, alone)
+  it('b', { sequential: true } as any, alone)
+})
+describe.concurrent('suite', () => {
+  describe('in', { sequential: true } as any, () => { it('a', alone); it('b', alone) })
+})
+describe('', () => { it('no name', () => {}) })
+it('empty text', () => expect(() => { throw new Error('boom') }).toThrow(''))
+it('late poll', () => expect.poll(() => new Promise(done => setTimeout(done, 90, 1)), { timeout: 30 }).toBe(1))
+it('not awaited', () => { expect(Promise.resolve(1)).resolves.toBe(1) })
+it('class', () => { const Dog = vi.fn(class { bark() {} }); expect(new Dog().bark).toBeTypeOf('function') })
+it('returned', () => { expect(vi.fn()).returned })
+it('spy on a module', () => { vi.spyOn(module, 'walk') })
+it('spy on a script', () => { vi.spyOn(script, 'scan') })
+describe('hook', () => {
+  let ready = false
+  it('late', () => { beforeEach(() => { ready = true }) })
+  it('ready', () => expect(ready).toBe(true))
+})
+it('hook in a hook', ({ onTestFinished }) => onTestFinished(it => it.onTestFinished(() => {})))
+const tries = [0, 0, 0]
+it.fails('fails, retry', { retry: 1 }, () => expect(++tries[0]).toBe(2))
+it.fails('fails, repeats', { repeats: 2 }, () => expect(++tries[1]).toBe(2))
+it('repeats, retry', { repeats: 1, retry: 1 }, () => expect(++tries[2]).toBeGreaterThan(2))
+it('not faked', () => {
+  vi.useFakeTimers({ toNotFake: ['Date'] })
+  const start = Date.now()
+  vi.advanceTimersByTime(60_000)
+  vi.useRealTimers()
+  expect(Date.now() - start).toBeLessThan(60_000)
+})
+";
+    let it = project("rules", &[("a.test.ts", test)]);
+    let runs = ENGINES.map(|engine| {
+        ["", "^ no", "^no", "test > a", "test a"].map(|name| {
+            let mut args = vec![engine, "--json"];
+            if !name.is_empty() {
+                args.extend(["-t", name]);
+            }
+            let mut results: Vec<_> = stdout(&milon(&it.0, &args))
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .filter(|event| event["type"] == "test_finished")
+                .map(|it| format!("{} {}", it["test"]["path"], it["test"]["status"]))
+                .collect();
+            results.sort();
+            results
+        })
+    });
+    assert_eq!(runs[0][0].len(), 19);
+    assert_eq!(runs[0], runs[1]);
+}
+
+/// Vitest 4 reads it, and Vitest 5 does not.
+#[test]
+fn a_new_config_in_a_folder_above_is_noticed() {
+    let it = project(
+        "above",
+        &[
+            ("sub/package.json", "{}"),
+            (
+                "sub/a.test.ts",
+                "import { expect, it } from 'vitest'\nit('x', () => expect(process.env.STRICT).toBeUndefined())\n",
+            ),
+        ],
+    );
+    let folder = format!("{}/sub", it.0);
+    let run = |engine| {
+        let mut command = command(&folder);
+        command.arg(engine).env_remove("CI");
+        command.env("XDG_CACHE_HOME", it.path("cache"));
+        command.output().unwrap().status.code()
+    };
+    assert_eq!(run("--engine=native"), Some(0));
+    let config = "export default { test: { env: { STRICT: '1' } } }";
+    std::fs::write(it.path("vitest.config.mjs"), config).unwrap();
+    let codes = ENGINES.map(run);
+    assert_eq!(codes[0], codes[1]);
+    assert_eq!(codes[0], Some(i32::from(vitest_major() < 5)));
+}
+
+#[test]
+fn a_variable_with_an_own_prefix_is_never_an_old_one() {
+    let it = project(
+        "prefix",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { envPrefix: 'APP_' }\n",
+            ),
+            (
+                "a.test.ts",
+                "import { expect, it } from 'vitest'\nit('x', () => expect((import.meta as any).env.APP_X).toBe('one'))\n",
+            ),
+        ],
+    );
+    let codes = ["one", "two"].map(|value| {
+        let mut command = command(&it.0);
+        command.arg("--engine=native").env_remove("CI");
+        command.env("APP_X", value);
+        command.env("XDG_CACHE_HOME", it.path("cache"));
+        command.output().unwrap().status.code()
+    });
+    assert_eq!(codes, [Some(0), Some(1)]);
+}
+
+/// Nothing knows which snapshots such a file still uses.
+#[test]
+fn an_update_keeps_the_snapshots_of_a_file_that_does_not_load() {
+    let test = "import { expect, it } from 'vitest'\nimport './none'\nit('a', () => expect(1).toMatchSnapshot())\n";
+    let saved = "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n\nexports[`a 1`] = `1`;\n\nexports[`b 1`] = `1`;\n";
+    let file = "__snapshots__/a.test.ts.snap";
+    for engine in ENGINES {
+        let it = project(
+            &format!("unloaded{engine}"),
+            &[("a.test.ts", test), (file, saved)],
+        );
+        let output = milon(&it.0, &[engine, "-u"]);
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+        let now = std::fs::read_to_string(it.path(file)).unwrap();
+        assert_eq!(now, saved, "{engine}");
+    }
+}
+
+#[test]
+fn a_snapshot_in_a_test_that_has_to_fail_is_a_mistake() {
+    let test = "import { it } from 'vitest'\nit.fails('x', ({ expect }) => { expect(1).toMatchSnapshot() })\n";
+    for engine in ENGINES {
+        let it = project(&format!("must-fail{engine}"), &[("a.test.ts", test)]);
+        assert_eq!(milon(&it.0, &[engine]).status.code(), Some(1), "{engine}");
+    }
+}
+
+#[test]
+fn projects_follow_the_root_config() {
+    let test = |body: &str| {
+        format!("import {{ expect, it }} from 'vitest'\nit('x', async () => {{ {body} }})\n")
+    };
+    let late = "Promise.reject(new Error('late')); await new Promise(done => setTimeout(done, 20))";
+    let config = |root: &str, a: &str| {
+        format!(
+            "export default {{ test: {{ {root} env: {{ FROM: 'root' }}, projects: [
+  {{ test: {{ name: 'a', include: ['a.test.ts'], {a} }} }},
+  {{ test: {{ name: 'b', include: ['b.test.ts'] }} }},
+] }} }}\n"
+        )
+    };
+    let it = project(
+        "root-rules",
+        &[
+            ("a.test.ts", &test("expect(process.env.FROM).toBe('root')")),
+            ("b.test.ts", &test(late)),
+        ],
+    );
+    let ignore = "dangerouslyIgnoreUnhandledErrors: true,";
+    for (root, a, expected) in [("", ignore, Some(1)), (ignore, "", Some(0))] {
+        std::fs::write(it.path("vitest.config.mjs"), config(root, a)).unwrap();
+        let codes = ENGINES.map(|engine| milon(&it.0, &[engine]).status.code());
+        assert_eq!(codes, [expected; 2], "{root}{a}");
+    }
+    // Vitest 4 runs a project that fits one of the two.
+    let not_both = ["--project", "!a", "--project", "!b"];
+    let codes = ENGINES.map(|engine| {
+        let args = [&[engine], &not_both[..]].concat();
+        milon(&it.0, &args).status.success()
+    });
+    assert_eq!(codes, [vitest_major() < 5; 2]);
+}
+
+/// Vite reads the config and compiles, and milon does the rest.
+#[test]
+fn a_project_without_vitest_runs() {
+    let folder = std::env::temp_dir().join(format!("milon-alone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    std::fs::create_dir_all(folder.join("node_modules")).unwrap();
+    for (name, text) in [
+        ("package.json", "{ \"type\": \"module\" }"),
+        (
+            "vitest.config.ts",
+            "import { configDefaults, defineConfig } from 'vitest/config'
+export default defineConfig({
+  test: { globalSetup: './setup.ts', exclude: [...configDefaults.exclude, 'left-out.test.ts'] },
+})
+",
+        ),
+        (
+            "setup.ts",
+            "export default ({ provide }: any) => provide('port', 80)\n",
+        ),
+        ("left-out.test.ts", "throw new Error('excluded')\n"),
+        (
+            "a.test.ts",
+            "import { expect, inject, it, vi } from 'vitest'
+it('x', () => {
+  const mock = vi.fn(() => inject('port'))
+  expect(mock()).toBe(80)
+  expect(mock.mock.calls).toMatchInlineSnapshot(`
+    [
+      [],
+    ]
+  `)
+})
+",
+        ),
+    ] {
+        std::fs::write(folder.join(name), text).unwrap();
+    }
+    // A junction, because links need a permission on Windows.
+    let link = "fs.symlinkSync(fs.realpathSync(process.argv[1]), process.argv[2], 'junction')";
+    let linked = Command::new("node")
+        .args(["-e", link, &format!("{FIXTURES}node_modules/vite")])
+        .arg(folder.join("node_modules/vite"))
+        .status();
+    assert!(linked.unwrap().success());
+    let run = |engine: &str| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_milon"));
+        command.args(["run", engine]).current_dir(&folder);
+        command.env("XDG_CACHE_HOME", folder.join("cache"));
+        command.output().unwrap()
+    };
+    let (ours, vitest) = (run("--engine=native"), run("--engine=vitest"));
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(stderr(&ours), "");
+    assert!(
+        stdout(&ours).contains("Tests  1 passed"),
+        "{}",
+        stdout(&ours)
+    );
+    assert!(stderr(&vitest).contains("Vitest is not installed"));
+}
+
+fn break_code(folder: &std::path::Path) {
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            break_code(&path);
+        } else if path.extension().is_some_and(|it| it == "js" || it == "mjs") {
+            std::fs::write(path, "throw new Error('code of Vitest')").unwrap();
+        }
+    }
+}
+
+fn copy(from: impl AsRef<std::path::Path>, to: impl AsRef<std::path::Path>) {
+    std::fs::create_dir_all(&to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let from = entry.unwrap().path();
+        let to = to.as_ref().join(from.file_name().unwrap());
+        if from.is_dir() {
+            copy(&from, &to);
+        } else {
+            std::fs::copy(from, to).unwrap();
+        }
+    }
+}
+
+/// Scripts that call Vitest have to work after only the name of the command changes.
+#[test]
+fn flags_of_vitest_scripts_work() {
+    let output = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_milon"))
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            stdout(&output) + "\n" + &stderr(&output),
+        )
+    };
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let it = Repository::new(&format!("vitest-flags-{index}"));
+        it.write(
+            "vitest.config.mjs",
+            "export default { test: { reporters: ['html'] } }\n",
+        );
+        it.write(
+            "env.test.ts",
+            "import { expect, it } from 'vitest'\nit('has a page', () => expect(typeof document).toBe('object'))\nit('fails', () => expect(1).toBe(2))\n",
+        );
+        let root = it.path("");
+        let start = ["--root", &root, "run", engine, "--run", "--watch=false"];
+        let page = ["env.test", "--environment", "jsdom"];
+        let named = ["--testNamePattern=has a", "--reporter=verbose"];
+        let (code, text) = output(&[&start[..], &page, &named].concat());
+        assert_eq!(code, Some(0), "{engine} {text}");
+        assert!(!text.contains("reporter"), "{engine} {text}");
+
+        let report = it.path("report.xml");
+        let junit = ["--reporter=junit", "--outputFile", &report];
+        let (code, text) = output(&[&start[..], &page, &junit].concat());
+        assert_eq!(code, Some(1), "{engine} {text}");
+        let report = std::fs::read_to_string(&report).unwrap();
+        assert!(report.contains("has a page"), "{engine} {report}");
+
+        it.write("src/a.ts", "export const a = 1\nexport const c = () => 2\n");
+        let coverage = [
+            "a.test",
+            "--coverage.enabled",
+            "--coverage.reporter=json",
+            "--coverage.include",
+            "src/a.ts",
+        ];
+        let limit = ["--coverage.thresholds.functions=100"];
+        let (code, text) = output(&[&start[..], &coverage].concat());
+        assert_eq!(code, Some(0), "{engine} {text}");
+        let report = std::fs::read(it.path("coverage/coverage-final.json")).unwrap();
+        let report: Value = serde_json::from_slice(&report).unwrap();
+        assert_eq!(report.as_object().unwrap().len(), 1, "{engine} {report}");
+        let (code, text) = output(&[&start[..], &coverage, &limit].concat());
+        assert_eq!(code, Some(1), "{engine} {text}");
+        assert!(text.contains("threshold"), "{engine} {text}");
+    }
+    let (code, text) = output(&["run", "--logHeapUsage"]);
+    assert_eq!(code, Some(2), "{text}");
+    assert!(text.contains("in the config of the project"), "{text}");
+}
+
+/// The next run would read the config again, which takes most of its time.
+#[test]
+fn changed_keeps_the_config_in_the_cache() {
+    let it = Repository::new("changed-cache");
+    let cache = it.path("cache");
+    let run = |args: &[&str]| {
+        let output = command(&it.0)
+            .args(args)
+            .env("XDG_CACHE_HOME", &cache)
+            .env_remove("CI")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let folder = std::fs::read_dir(format!("{cache}/milon/node_modules")).unwrap();
+        let config = folder
+            .map(|it| it.unwrap().path().join("config.json"))
+            .find(|it| it.exists());
+        std::fs::metadata(config.unwrap())
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let first = run(&["a.test"]);
+    assert_eq!(run(&["--changed"]), first);
+    assert_eq!(run(&["a.test"]), first);
 }
 
 #[test]
@@ -1889,16 +2593,8 @@ fn coverage_locks(project: &str) -> Vec<String> {
 /// Another run holds the folder of the report. This one stops, and leaves the files of that run.
 #[test]
 fn a_report_folder_in_use_is_left_alone() {
-    let package = std::fs::read_to_string(format!("{FIXTURES}node_modules/vitest/package.json"));
-    let package: Value = serde_json::from_str(&package.unwrap()).unwrap();
-    let major = package["version"]
-        .as_str()
-        .unwrap()
-        .split('.')
-        .next()
-        .unwrap();
     // Older ones have no lock.
-    if major.parse::<u32>().unwrap() < 5 {
+    if vitest_major() < 5 {
         return;
     }
     // The lock of Vitest, as if this test were the run that holds the folder.
@@ -2143,5 +2839,441 @@ fn a_config_that_does_not_load_is_reported_once() {
         let start = "error: Vitest could not start:";
         assert_eq!(errors.matches(start).count(), 1, "{name} {errors}");
         assert_eq!(text.matches(said).count(), 1, "{name} {text}");
+    }
+}
+
+/// A folder that is only a link to another one.
+fn link(target: &str, link: &str) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    // Other links need more rights on Windows.
+    #[cfg(windows)]
+    assert!(
+        Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([link, target].map(|path| path.replace('/', "\\")))
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn globs_find_the_same_files() {
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let config = "export default { test: {
+  dir: 'app',
+  include: ['./src/**/*.test.ts', '../shared/**/*.test.ts', 'linked/*.test.ts', `${import.meta.dirname.replaceAll('\\\\', '/')}/other/*.test.ts`],
+  exclude: ['src/e2e/', `${import.meta.dirname.replaceAll('\\\\', '/')}/app/src/slow/**`],
+} }
+";
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let it = project(
+            &format!("globs-{index}"),
+            &[
+                ("vitest.config.mjs", config),
+                ("app/src/a.test.ts", test),
+                ("app/src/e2e/no.test.ts", test),
+                ("app/src/slow/no.test.ts", test),
+                ("shared/x/b.test.ts", test),
+                ("other/c.test.ts", test),
+                ("elsewhere/d.test.ts", test),
+            ],
+        );
+        link(&it.path("elsewhere"), &it.path("app/linked"));
+        let (code, files, text) = it.run(&[engine]);
+        let expected = [
+            "app/linked/d.test.ts",
+            "app/src/a.test.ts",
+            "other/c.test.ts",
+            "shared/x/b.test.ts",
+        ];
+        assert_eq!(files, expected, "{engine} {text}");
+        assert_eq!(code, Some(0), "{engine} {text}");
+        assert!(!text.contains("warning"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn a_comment_gives_tags_to_the_whole_file() {
+    let config = "export default { test: { tags: [{ name: 'slow' }, { name: 'db/x' }] } }\n";
+    let failing = "import { it } from 'vitest'\nit('x', () => { throw new Error('ran') })\n";
+    let tagged = format!("/**\n * @module-tag slow\n * @module-tag db/x\n */\n{failing}");
+    let unknown = format!("// @module-tag nobody\n{failing}");
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let it = project(
+            &format!("module-tag-{index}"),
+            &[
+                ("vitest.config.mjs", config),
+                ("tagged.test.ts", &tagged),
+                ("unknown.test.ts", &unknown),
+            ],
+        );
+        let output = milon(&it.0, &[engine, "tagged", "--tags-filter=slow && db/x"]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{engine} {}",
+            stdout(&output)
+        );
+        assert!(stdout(&output).contains("ran"), "{engine}");
+        let output = milon(&it.0, &[engine, "unknown"]);
+        assert!(
+            stdout(&output).contains("nobody"),
+            "{engine} {}",
+            stdout(&output)
+        );
+    }
+}
+
+/// One worker runs all of them.
+#[test]
+fn ssr_stays_true_after_the_first_file() {
+    let test = "import { expect, it } from 'vitest'\nit('x', () => expect(import.meta.env.SSR).toBe(true))\n";
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let it = project(
+            &format!("ssr-{index}"),
+            &[
+                (
+                    "vitest.config.mjs",
+                    "export default { test: { maxWorkers: 1 } }\n",
+                ),
+                ("a.test.ts", test),
+                ("b.test.ts", test),
+                ("c.test.ts", test),
+            ],
+        );
+        let (code, files, text) = it.run(&[engine]);
+        assert_eq!((code, files.len()), (Some(0), 3), "{engine} {text}");
+    }
+}
+
+/// Names and contents.
+type Files = &'static [(&'static str, &'static str)];
+
+/// Small projects where the config, a package or a `tsconfig.json` decides the result. The last
+/// value says whether the test passes.
+#[test]
+fn projects_have_the_same_result_in_both_engines() {
+    const CLASS: &str = "import { expect, it } from 'vitest'\nclass A { constructor() { this.init() } init() {} }\nclass B extends A { name: string; init() { this.name = 'a' } }\nit('x', () => expect(new B().name).toBe('a'))\n";
+    const DECORATOR: &str = "import { expect, it } from 'vitest'\nconst mark = (it: any) => it\n@mark class A {}\nit('x', () => expect(A).toBeTypeOf('function'))\n";
+    let cases: [(&str, Files, bool); 18] = [
+        (
+            "variables-of-the-config",
+            &[
+                (
+                    "vitest.config.mjs",
+                    "process.env.TZ = 'Asia/Tokyo'\nprocess.env.FROM_CONFIG = 'yes'\ndelete process.env.CARGO_MANIFEST_DIR\nexport default {}\n",
+                ),
+                (
+                    "a.test.ts",
+                    "import { expect, it } from 'vitest'\nit('x', () => expect([new Date(0).getHours(), process.env.FROM_CONFIG, process.env.CARGO_MANIFEST_DIR]).toEqual([9, 'yes', undefined]))\n",
+                ),
+            ],
+            true,
+        ),
+        (
+            "development-condition",
+            &[
+                (
+                    "a.test.ts",
+                    "import { expect, it } from 'vitest'\nimport { key } from 'core'\nimport { key as same } from 'wrap'\nit('x', () => expect([key, same]).toEqual(['development', 'development']))\n",
+                ),
+                (
+                    "node_modules/core/package.json",
+                    r#"{"name":"core","type":"module","exports":{"development":"./dev.js","default":"./prod.js"}}"#,
+                ),
+                (
+                    "node_modules/core/dev.js",
+                    "export const key = 'development'\n",
+                ),
+                (
+                    "node_modules/core/prod.js",
+                    "export const key = 'production'\n",
+                ),
+                (
+                    "node_modules/wrap/package.json",
+                    r#"{"name":"wrap","type":"module","exports":"./index.js"}"#,
+                ),
+                ("node_modules/wrap/index.js", "export { key } from 'core'\n"),
+            ],
+            true,
+        ),
+        (
+            "untyped-package",
+            &[
+                (
+                    "a.test.ts",
+                    "import { expect, it, vi } from 'vitest'\nimport { value } from 'ui'\nimport { typed } from 'typed'\nimport 'ui/style.css'\nvi.mock('inner', () => ({ value: 'mocked' }))\nit('x', () => expect([value, typed]).toEqual(['mocked', 1]))\n",
+                ),
+                (
+                    "node_modules/ui/package.json",
+                    r#"{"name":"ui","main":"index.js"}"#,
+                ),
+                (
+                    "node_modules/ui/index.js",
+                    "import './style.css'\nexport { value } from 'inner'\n",
+                ),
+                ("node_modules/ui/style.css", "a { color: red }\n"),
+                (
+                    "node_modules/inner/package.json",
+                    r#"{"name":"inner","main":"index.js"}"#,
+                ),
+                ("node_modules/inner/index.js", "exports.value = 'real'\n"),
+                (
+                    "node_modules/typed/package.json",
+                    r#"{"name":"typed","type":"module","exports":"./index.ts"}"#,
+                ),
+                (
+                    "node_modules/typed/index.ts",
+                    "export const typed: number = 1\n",
+                ),
+            ],
+            true,
+        ),
+        (
+            "name-of-a-builtin",
+            &[
+                (
+                    "a.test.ts",
+                    "import { expect, it } from 'vitest'\nimport { own } from 'punycode'\nit('x', () => expect(own).toBeUndefined())\n",
+                ),
+                (
+                    "b.test.ts",
+                    "// @vitest-environment jsdom\nimport { expect, it } from 'vitest'\nimport { own } from 'punycode'\nit('x', () => expect(own).toBe(true))\n",
+                ),
+                (
+                    "node_modules/punycode/package.json",
+                    r#"{"name":"punycode","main":"index.js"}"#,
+                ),
+                ("node_modules/punycode/index.js", "exports.own = true\n"),
+            ],
+            true,
+        ),
+        (
+            "tsconfig-without-target",
+            &[("a.test.ts", CLASS), ("tsconfig.json", "{}")],
+            true,
+        ),
+        (
+            "tsconfig-with-target",
+            &[
+                ("a.test.ts", CLASS),
+                (
+                    "tsconfig.json",
+                    r#"{"compilerOptions":{"target":"es2022"}}"#,
+                ),
+            ],
+            false,
+        ),
+        (
+            "tsconfig-references",
+            &[
+                ("src/a.test.ts", DECORATOR),
+                (
+                    "tsconfig.json",
+                    r#"{"files":[],"references":[{"path":"./tsconfig.app.json"}]}"#,
+                ),
+                (
+                    "tsconfig.app.json",
+                    r#"{"compilerOptions":{"experimentalDecorators":true},"include":["src"]}"#,
+                ),
+            ],
+            true,
+        ),
+        (
+            "tsconfig-paths-of-a-package",
+            &[
+                (
+                    "vitest.config.mjs",
+                    "export default { resolve: { tsconfigPaths: true } }\n",
+                ),
+                ("tsconfig.json", "{}"),
+                (
+                    "packages/a/tsconfig.json",
+                    r#"{"compilerOptions":{"paths":{"own/*":["./src/*"]}}}"#,
+                ),
+                ("packages/a/src/b.ts", "export const b: number = 1\n"),
+                (
+                    "packages/a/a.test.ts",
+                    "import { expect, it } from 'vitest'\nimport { b } from 'own/b'\nit('x', () => expect(b).toBe(1))\n",
+                ),
+            ],
+            true,
+        ),
+        (
+            "tsconfig-paths-of-files-that-it-includes",
+            &[
+                (
+                    "vitest.config.mjs",
+                    "export default { resolve: { tsconfigPaths: true } }\n",
+                ),
+                (
+                    "tsconfig.json",
+                    r#"{"compilerOptions":{"paths":{"thing":["./own.ts"]}},"include":["src"]}"#,
+                ),
+                ("own.ts", "export default 'own'\n"),
+                (
+                    "node_modules/thing/index.js",
+                    "module.exports = 'package'\n",
+                ),
+                ("src/a.ts", "export { default } from 'thing'\n"),
+                ("src/b.js", "export { default } from 'thing'\n"),
+                (
+                    "a.test.ts",
+                    "import { expect, it } from 'vitest'\nimport thing from 'thing'\nimport a from './src/a'\nimport b from './src/b.js'\nit('x', () => expect([thing, a, b]).toEqual(['package', 'own', 'package']))\n",
+                ),
+            ],
+            true,
+        ),
+        (
+            "glob-of-a-folder",
+            &[
+                ("m/a.js", "export default 1\n"),
+                (
+                    "a.test.ts",
+                    "import { expect, it } from 'vitest'\nit('x', () => expect((import.meta as any).glob('./m')).toEqual({}))\n",
+                ),
+            ],
+            false,
+        ),
+        (
+            "glob-that-ends-with-a-slash",
+            &[
+                ("m/a.js", "export default 1\n"),
+                (
+                    "a.test.ts",
+                    "import { expect, it } from 'vitest'\nit('x', () => expect(Object.keys((import.meta as any).glob('./m/*/'))).toEqual(['./m/a.js']))\n",
+                ),
+            ],
+            true,
+        ),
+        (
+            "file-by-its-whole-path",
+            &[
+                ("b.js", "export default 1\n"),
+                (
+                    "a.test.ts",
+                    "import { expect, it } from 'vitest'\nit('x', async () => {\n  const path = new URL('./b.js', import.meta.url).pathname\n  expect((await import(`/@fs${path}`)).default).toBe(1)\n})\n",
+                ),
+            ],
+            true,
+        ),
+        (
+            "conditions-of-a-child",
+            &[
+                ("vitest.config.mjs", "export default {}\n"),
+                (
+                    "node_modules/two-ways/package.json",
+                    r#"{"name":"two-ways","exports":{"development":"./dev.js","default":"./other.js"}}"#,
+                ),
+                ("node_modules/two-ways/dev.js", "module.exports = 'dev'\n"),
+                (
+                    "node_modules/two-ways/other.js",
+                    "module.exports = 'other'\n",
+                ),
+                ("child.cjs", "process.send(require('two-ways'))\n"),
+                (
+                    "a.test.ts",
+                    "import { fork } from 'node:child_process'\nimport { expect, it } from 'vitest'\nit('x', async () => {\n  const said = await new Promise(done => fork('./child.cjs').on('message', done))\n  expect(said).toBe('dev')\n})\n",
+                ),
+            ],
+            true,
+        ),
+        (
+            "mock-by-import",
+            &[
+                (
+                    "a.test.ts",
+                    "import { expect, it, vi } from 'vitest'\nit('x', async () => {\n  vi.doMock(import('./b'), () => ({ b: 2 }))\n  expect((await import('./b')).b).toBe(2)\n  vi.doUnmock(import('./b'))\n})\n",
+                ),
+                ("b.ts", "export const b: number = 1\n"),
+            ],
+            true,
+        ),
+        (
+            "address-in-a-dom",
+            &[(
+                "src/a.test.ts",
+                "// @vitest-environment jsdom\nimport { expect, it } from 'vitest'\nit('x', () => expect(new URL('./a.png', import.meta.url).href).toBe('http://localhost:3000/src/a.png'))\n",
+            )],
+            true,
+        ),
+        (
+            "process-send",
+            &[(
+                "a.test.ts",
+                "import { expect, it } from 'vitest'\nit('x', () => new Promise<void>(done => { expect(process.send!('x', () => done())).toBe(true) }))\n",
+            )],
+            true,
+        ),
+        (
+            "exported-hoisted",
+            &[(
+                "a.test.ts",
+                "import { it, vi } from 'vitest'\nexport const a = vi.hoisted(() => 1)\nit('x', () => {})\n",
+            )],
+            false,
+        ),
+        (
+            "jsx-in-js",
+            &[(
+                "a.test.js",
+                "/** @jsxRuntime classic */\n/** @jsx h */\nimport { it } from 'vitest'\nconst h = () => 1\nit('x', () => { <p /> })\n",
+            )],
+            false,
+        ),
+    ];
+    for (name, files, passes) in cases {
+        for (index, engine) in ENGINES.into_iter().enumerate() {
+            let it = project(&format!("alike-{name}-{index}"), files);
+            if !files.iter().any(|(file, _)| *file == "vitest.config.mjs") {
+                it.write("vitest.config.mjs", "export default {}\n");
+            }
+            let output = milon(&it.0, &[engine]);
+            let text = stdout(&output) + &stderr(&output);
+            assert_eq!(
+                output.status.code(),
+                Some(u8::from(!passes).into()),
+                "{engine} {name} {text}"
+            );
+            // Falling back would give the right answer too.
+            assert!(!text.contains("own engine"), "{engine} {name} {text}");
+        }
+    }
+}
+
+#[test]
+fn a_changed_env_file_of_a_project_is_read_again() {
+    for (index, engine) in ENGINES.into_iter().enumerate() {
+        let it = project(
+            &format!("project-env-{index}"),
+            &[
+                (
+                    "vitest.config.mjs",
+                    "export default { test: { projects: ['packages/a'] } }\n",
+                ),
+                ("packages/a/package.json", r#"{"name":"a"}"#),
+                ("packages/a/.env.test", "VITE_X=1\n"),
+                (
+                    "packages/a/a.test.ts",
+                    "import { it } from 'vitest'\nit('x', () => { throw new Error(`is ${import.meta.env.VITE_X}`) })\n",
+                ),
+            ],
+        );
+        let run = || {
+            let output = command(&it.0)
+                .args([engine])
+                // The config is kept only outside a CI.
+                .env_remove("CI")
+                .env("XDG_CACHE_HOME", it.path("cache"))
+                .output()
+                .unwrap();
+            stdout(&output)
+        };
+        assert!(run().contains("is 1"), "{engine}");
+        it.write("packages/a/.env.test", "VITE_X=2\n");
+        assert!(run().contains("is 2"), "{engine}");
     }
 }

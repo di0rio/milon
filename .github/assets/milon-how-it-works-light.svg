@@ -15,7 +15,7 @@
 <path d="M620 266H400M408 260L400 266L408 272" fill="none" stroke="#666666" stroke-width="1.5"/>
 <text x="510" y="212" font-size="15" fill="#0A0A0A" font-weight="400" text-anchor="middle">one JSON per line</text>
 <text x="668" y="116" font-size="22" fill="#0A0A0A" font-weight="600" text-anchor="start">Only runs the code</text>
-<text x="668" y="146" font-size="17" fill="#666666" font-weight="400" text-anchor="start">with the Vitest in your project</text>
+<text x="668" y="146" font-size="17" fill="#666666" font-weight="400" text-anchor="start">with vi and expect of its own</text>
 <text x="668" y="192" font-size="16" fill="#0A0A0A" font-weight="400" text-anchor="start" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">vi, expect, snapshots</text>
 <text x="1122" y="192" font-size="16" fill="#666666" font-weight="400" text-anchor="end">the real ones</text>
 <path d="M668 205H1122" stroke="#D4D4D4"/>

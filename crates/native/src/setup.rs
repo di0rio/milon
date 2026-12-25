@@ -40,6 +40,7 @@ impl Host {
     /// `projects` are the ones that have files to run, or `None` for all of them.
     pub fn start(
         root: &Path,
+        cache: &Path,
         watch: bool,
         projects: Option<Vec<&str>>,
         options: &serde_json::Map<String, serde_json::Value>,
@@ -48,7 +49,7 @@ impl Host {
         let arguments = serde_json::json!({ "root": root, "watch": watch, "projects": projects, "options": options });
         let mut command = Command::new("node");
         command
-            .args(["--input-type=module", "--eval", include_str!("setup.mjs")])
+            .arg(worker::helper(cache, "setup.mjs")?)
             .arg(arguments.to_string())
             .current_dir(root)
             .stdin(Stdio::piped())

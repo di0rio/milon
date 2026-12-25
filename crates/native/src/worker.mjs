@@ -1,20 +1,31 @@
 // Runs test files inside Node, one after another. Rust finds, compiles and schedules them.
 //
-// Vitest's own worker code runs the tests, so `vi`, `expect`, hooks and snapshots are the
-// real ones. This file answers what that code would ask Vitest's server, loads packages,
-// and gives every test file a clean process without starting a new one.
+// The folder `runtime` holds the parts that a test sees, such as `vi` and `expect`. This file
+// connects them to Rust, loads packages, and gives every test file a clean process without
+// starting a new one.
+import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rm, writeFileSync } from 'node:fs'
 import { createRequire, isBuiltin, Module, syncBuiltinESMExports } from 'node:module'
 import { Socket } from 'node:net'
-import { dirname, relative, sep } from 'node:path'
+import { dirname, relative, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { promisify, stripVTControlCharacters } from 'node:util'
+import { inspect, promisify, stripVTControlCharacters } from 'node:util'
 import { deserialize } from 'node:v8'
 import vm from 'node:vm'
 import { isMainThread, parentPort } from 'node:worker_threads'
+import { createConsole } from './runtime/console.mjs'
+import { isPage, openEnvironment, populateGlobal } from './runtime/environment.mjs'
+import { chai, createExpect, custom, follow, globalExpect, hooks } from './runtime/expect.mjs'
+import * as vitest from './runtime/index.mjs'
+import { watchLeaks } from './runtime/leaks.mjs'
+import { compiledFiles, Modules } from './runtime/modules.mjs'
+import * as runner from './runtime/runner.mjs'
+import { addSerializer, clearSerializers, setLocator, SnapshotFile } from './runtime/snapshot.mjs'
+import * as spy from './runtime/spy.mjs'
+import { framesOf, prepareStackTrace } from './runtime/stacks.mjs'
+import { connect, vi } from './runtime/vi.mjs'
 
-process.execArgv = []
 const { setTimeout, setInterval, setImmediate, clearTimeout, clearImmediate } = globalThis
 const exitProcess = process.exit.bind(process)
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -25,17 +36,25 @@ const orders = process.stdin
 if (isMainThread) {
   const silent = Object.assign(new Socket(), { fd: 0 })
   Object.defineProperty(process, 'stdin', { configurable: true, enumerable: true, get: () => silent })
+  process.send = sendToNobody
+}
+
+// Some code asks whether it exists. In Vitest too, nobody listens to what a test sends.
+function sendToNobody(...args) {
+  const done = args.findLast(it => typeof it === 'function')
+  if (done) process.nextTick(done, null)
+  return true
 }
 
 // The leading newline ends any partial line that other code left on stdout.
 const send = message => writeStdout(`\n\x1e${JSON.stringify(message)}\n`)
 const emit = event => send({ type: 'event', event })
 const clean = value => stripVTControlCharacters(String(value ?? ''))
+// A test can throw any object, and `String` fails for the copies that Vitest makes of them.
+const describe = value => (typeof value === 'object' && value ? inspect(value, { breakLength: Infinity }).replaceAll('[Object: null prototype] ', '') : value)
 
 let setup
 let root
-let vitestRoot
-let vitestIndex
 /** The project's compiled files, by id. */
 const sources = new Map()
 /** What the addresses in code from Vite stand for. They mean the same in every file. */
@@ -44,7 +63,14 @@ const addresses = new Map()
 // ---- Packages ----------------------------------------------------------------------------
 
 let packages = {}
-const natives = new Map()
+/** The same list is in `link` of `graph.rs`. */
+const natives = new Map([
+  ['vitest', vitest],
+  ['@vitest/runner', runner],
+  ['@vitest/spy', spy],
+  ['vitest/suite', runner],
+  ['vitest/environments', { populateGlobal }],
+])
 /** Filled again for each test file, so no package keeps state from another file. */
 let loaded = new Map()
 
@@ -57,9 +83,9 @@ function nodeRequire(id) {
 /** Resolves as Node does, and writes the path as the ids of `packages`. */
 const toId = (id, specifier) => nodeRequire(id).resolve(specifier).split(sep).join('/')
 
-/** Node never drops an ES module, so only a new process forgets it. Vitest is meant to stay. */
+/** Node never drops an ES module, so only a new process forgets it. */
 function fromNode(id) {
-  if (!isBuiltin(id) && !id.endsWith('.node') && !/[\\/]node_modules[\\/]@?vitest[\\/]/.test(id)) dirty = true
+  if (!isBuiltin(id) && !id.endsWith('.node')) dirty = true
 }
 
 function requireNative(id, specifier = id) {
@@ -77,7 +103,7 @@ function toNamespace(value) {
     for (const key of Object.keys(value)) if (key !== 'default') lazy(namespace, key, () => value[key])
   }
   lazy(namespace, 'default', () => value)
-  return namespace
+  return Object.freeze(namespace)
 }
 
 const builtins = new Map()
@@ -127,6 +153,8 @@ function load(id, modules = loaded) {
         for (const key of Object.keys(from)) if (key !== 'default' && !(key in namespace)) lazy(namespace, key, () => from[key])
       }
       run(namespace, importMeta(id), specifier => importNow(id, specifier, imports, modules), importer(id, imports, modules), exportAll, define)
+      // As with Node, nothing can replace an export. `vi.spyOn` has to fail here too.
+      Object.freeze(namespace)
     }
   } catch (error) {
     Object.assign(record, { failed: true, error })
@@ -195,9 +223,17 @@ function requirePackage(id) {
   const known = loaded.get(id)
   if (known?.module && !known.failed && !cached) loaded.delete(id)
   // The environment has copies of its own, which stay for all files.
-  else if (cached && cached !== known?.module && cached !== keptCache?.get(path)) return cached.exports
+  else if (cached && cached !== known?.module && cached !== keptCache?.get(path)) {
+    if (!isUntouched(cached)) return cached.exports
+    // An ES module that Node loads imports this one. Node waits for the file in this record.
+    cached.exports = exportsOf(load(id))
+    cached.loaded = true
+    return cached.exports
+  }
   return exportsOf(load(id))
 }
+
+const isUntouched = ({ loaded, exports }) => loaded === false && Object.getPrototypeOf(exports ?? 0) === Object.prototype && Reflect.ownKeys(exports).length === 0
 
 // Node's `require` in a file of the project would get a second copy of a package.
 const nodeLoad = Module._load
@@ -221,8 +257,11 @@ const exportsOf = record => {
   if (record.module) return record.module.exports
   // Node: `export { x as 'module.exports' }` decides what `require` returns.
   if ('module.exports' in record.namespace) return record.namespace['module.exports']
-  if ('default' in record.namespace && !('__esModule' in record.namespace)) Object.defineProperty(record.namespace, '__esModule', { value: true })
-  return record.namespace
+  if (!('default' in record.namespace) || '__esModule' in record.namespace) return record.namespace
+  // Half of a circle, which has no copy yet.
+  if (Object.isExtensible(record.namespace)) return record.namespace
+  // Node gives `require` an object of its own.
+  return (record.required ??= Object.freeze(Object.create(null, { ...Object.getOwnPropertyDescriptors(record.namespace), __esModule: { value: true } })))
 }
 
 const namespaceOf = record => (record.namespace ??= toNamespace(record.module.exports))
@@ -270,37 +309,25 @@ async function loadPackages(path) {
 
 /**
  * jsdom and happy-dom are about 700 files, and reading them takes most of the time that a worker
- * needs to start. Vitest imports them by itself, and finds this copy. It stays for all the test
- * files.
+ * needs to start. This copy stays for all the test files, apart from the one that tests import.
  */
-async function loadEnvironment(id) {
-  try {
-    // Node.js 22.12 cannot take an ES module from here.
-    if (packages[id][0] === 'esm' && !Module.registerHooks) return await import(pathToFileURL(id).href)
-    const record = load(id, new Map())
-    if (record.module) Module._cache[fileURLToPath(pathToFileURL(id))] = record.module
-    else await giveToNode(id, record.namespace)
-  } catch {
-    // Node loads it, and reports what is wrong with it.
-  } finally {
-    dirty = false
+const environmentModules = new Map()
+let environmentPackage
+
+function loadForEnvironment(name, ...older) {
+  const from = environmentPackage ?? `${root}/x.js`
+  for (const specifier of [name, ...older]) {
+    const id = specifier === setup.environment && environmentPackage ? environmentPackage : tryToId(from, specifier)
+    if (id && packages[id] && packages[id][0] !== 'native') return namespaceOf(load(id, environmentModules))
   }
+  return import(environmentPackage && name === setup.environment ? pathToFileURL(environmentPackage).href : pathToFileURL(toId(from, name)).href)
 }
 
-/** Makes `namespace` what Node imports for this ES module. */
-async function giveToNode(id, namespace) {
-  const { href } = pathToFileURL(id)
-  const names = Object.keys(namespace)
-  const source = `const it = process.milon;${names.map((name, index) => `const _${index} = it[${JSON.stringify(name)}];export { _${index} as ${JSON.stringify(name)} };`).join('')}`
-  const hooks = Module.registerHooks({
-    load: (url, context, next) => (url === href ? { format: 'module', source, shortCircuit: true } : next(url, context)),
-  })
-  process.milon = namespace
+function tryToId(id, specifier) {
   try {
-    await import(href)
-  } finally {
-    delete process.milon
-    hooks.deregister()
+    return toId(id, specifier)
+  } catch {
+    return undefined
   }
 }
 
@@ -333,7 +360,7 @@ globalThis.babelHelpers = {
   decorateParam: (index, decorator) => (target, key) => decorator(target, key, index),
 }
 
-// ---- What Vitest's worker asks its server ------------------------------------------------
+// ---- What the worker asks Rust ------------------------------------------------------------
 
 const questions = new Map()
 let lastQuestion = 0
@@ -344,22 +371,14 @@ const ask = message =>
   })
 
 function addModules(modules) {
-  const evaluated = globalThis.__vitest_worker__?.evaluatedModules
   for (const module of modules) {
-    const old = evaluated?.getModuleById(module.id)
-    if (old) evaluated.invalidateModule(old)
     sources.set(module.id, module)
     for (const text in module.resolved) if (/^[/\0]/.test(text)) addresses.set(text, module.resolved[text])
   }
 }
 
 function forget(ids) {
-  const evaluated = globalThis.__vitest_worker__?.evaluatedModules
-  for (const id of ids) {
-    sources.delete(id)
-    const old = evaluated?.getModuleById(id)
-    if (old) evaluated.invalidateModule(old)
-  }
+  for (const id of ids) sources.delete(id)
 }
 
 function fetched(id) {
@@ -369,21 +388,12 @@ function fetched(id) {
       const [line, column] = module.error_at ?? [1, 1]
       throw at(Object.assign(new Error(module.error), { name: module.error_name ?? 'SyntaxError' }), id, line, column)
     }
-    const { code, map } = module
-    const inline = map && setup.major < 5
-    return {
-      code: inline ? `${code}\n//# sourceMappingSource=vite-generated\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(map).toString('base64')}\n` : code,
-      sourceMap: map || undefined,
-      file: id.split('?')[0],
-      id,
-      url: id,
-      invalidate: false,
-    }
+    return { id, code: module.code, sourceMap: module.map }
   }
-  if (packages[id]) return { externalize: id, type: 'module' }
+  if (packages[id]) return { externalize: id }
 }
 
-/** Where in the project each load error comes from. Vite copies these errors without their stack. */
+/** Where in the project each load error comes from. */
 const places = new Map()
 function at(error, path, line, column) {
   places.set(error.message, { path: toPath(path.split('?')[0]), line, column })
@@ -398,7 +408,7 @@ function notFound(id, importer) {
   return line < 0 ? error : at(error, importer, line + 1, lines[line].indexOf(id))
 }
 
-const target = id => (isBuiltin(id) ? { file: id, id, url: id.startsWith('node:') ? id : `node:${id}` } : { file: id.split('?')[0], id, url: id })
+const target = id => ({ id, file: id.split('?')[0] })
 
 let file
 let tasks = new Map()
@@ -408,85 +418,60 @@ let obsolete = []
 /** Logs that show up only when their test fails. */
 const quiet = new Map()
 
-const server = {
-  async fetch(id, importer) {
-    // Code from Vite asks by addresses of its server.
-    const plain = id.replace(/^\/@id\//, '').replace('__x00__', '\0')
-    id = addresses.get(id) ?? addresses.get(plain) ?? plain
-    const known = fetched(id)
-    if (known) return known
-    let { modules, target: to } = await ask({ type: 'load', id, importer: importer ?? null })
+async function fetchModule(id, importer) {
+  // Code from Vite asks by addresses of its server.
+  const plain = id.replace(/^\/@id\//, '').replace('__x00__', '\0')
+  id = addresses.get(id) ?? addresses.get(plain) ?? plain
+  const known = fetched(id)
+  if (known) return known
+  let { modules, target: to } = await ask({ type: 'load', id, importer: importer ?? null })
+  addModules(modules)
+  // Vite looks for these from the project folder, as `importSource: './src/jsx'` needs.
+  if (!to && id.startsWith('.')) {
+    ;({ modules, target: to } = await ask({ type: 'load', id, importer: `${config.root}/index.html` }))
     addModules(modules)
-    // Vite looks for these from the project folder, as `importSource: './src/jsx'` needs.
-    if (!to && id.startsWith('.')) {
-      ;({ modules, target: to } = await ask({ type: 'load', id, importer: `${context.config.root}/index.html` }))
-      addModules(modules)
-    }
-    const now = to && fetched(to)
-    if (now) return now
-    if (to) return { externalize: isBuiltin(to) ? to : pathToFileURL(to).href, type: isBuiltin(to) ? 'builtin' : 'module' }
-    throw notFound(id, importer)
-  },
-  async resolve(id, importer) {
-    if (sources.has(id) || packages[id]) return target(id)
-    const known = sources.get(importer)?.resolved[id]
-    if (known) return target(known)
-    const { modules, target: to } = await ask({ type: 'load', id, importer: importer ?? null })
-    addModules(modules)
-    return to ? target(to) : null
-  },
-  fetchWarmModules: () => ({}),
-  onQueued() {
-    keepGlobals()
-  },
-  onCollected([collected]) {
-    file = collected
-    tasks = new Map()
-    const visit = task => {
-      tasks.set(task.id, task)
-      task.tasks?.forEach(visit)
-    }
-    visit(collected)
-  },
-  onTaskUpdate(_packs, events) {
-    for (const [id, name] of events) if (name === 'test-finished' && tasks.has(id)) reportTest(tasks.get(id))
-  },
-  onUserConsoleLog({ type, content, taskId }) {
-    if (setup.silent === 'yes') return
-    const log = { type: 'log', stream: type, text: clean(content).trimEnd(), file: job.file }
-    if (setup.silent === 'no') emit(log)
-    else quiet.set(taskId, [...(quiet.get(taskId) ?? []), log])
-  },
-  onAsyncLeaks(leaks) {
-    const texts = leaks.map(({ type, stack }) => {
-      const [at] = toStack({ stack })
-      return at && `${type} leaking in ${job.file.path} at ${at.path}:${at.line}:${at.column}`
-    })
-    for (const message of new Set(texts)) if (message) emit({ type: 'warning', message })
-  },
-  snapshotSaved({ uncheckedKeys }) {
-    obsolete = uncheckedKeys.map(clean)
-  },
-  onUnhandledError(error) {
-    send({ type: 'unhandled', error: { path: job?.file.path ?? null, error: toError(error) } })
-  },
-  onTaskArtifactRecord: (_id, artifact) => artifact,
-  async getCountOfFailedTests() {
-    // Vitest sends results in batches. It asks after a failure, which it counts by itself.
-    const untold = [...tasks.values()].filter(task => task.type === 'test' && task.result?.state === 'fail' && !reported.has(task.id))
-    const { failures } = await ask({ type: 'failures' })
-    return failures + untold.length - 1
-  },
-  onCancel: () => send({ type: 'bail' }),
-  onAfterSuiteRun({ coverage, ...rest }) {
-    // Vitest 5 writes the file by itself.
-    const inline = typeof coverage !== 'string'
-    const path = inline ? `${setup.coverage}/${setup.worker}-${++lastQuestion}.json` : coverage
-    if (inline) writeFileSync(path, JSON.stringify(coverage))
-    send({ type: 'measured', measured: { ...rest, coverage: path, inline } })
-  },
-  resolveSnapshotPath: path => `${dirname(path)}${sep}__snapshots__${sep}${path.slice(dirname(path).length + 1)}.snap`,
+  }
+  const now = to && fetched(to)
+  if (now) return now
+  if (to) return { externalize: to }
+  throw notFound(id, importer)
 }
+
+async function resolveModule(id, importer) {
+  if (sources.has(id) || packages[id]) return target(id)
+  const known = sources.get(importer)?.resolved[id]
+  if (known) return target(known)
+  const { modules, target: to } = await ask({ type: 'load', id, importer: importer ?? null })
+  addModules(modules)
+  return to ? target(to) : null
+}
+
+/** A module that Node or the package loader runs. */
+async function loadExternal(id) {
+  let namespace
+  if (packages[id] && packages[id][0] !== 'native') namespace = namespaceOf(load(id))
+  else {
+    fromNode(id)
+    const url = isBuiltin(id) ? (id.startsWith('node:') ? id : `node:${id}`) : /^(data|https?):/.test(id) ? id : pathToFileURL(id).href
+    namespace = await import(url)
+  }
+  return config.deps.interopDefault === false || id.endsWith('.mjs') || !('default' in namespace) ? namespace : interop(namespace)
+}
+
+/** What milon answers by itself instead of loading a package. */
+function ownModule(url) {
+  const name = /[\\/]node_modules[\\/]vitest[\\/]dist[\\/]index\.js$/.test(url) ? 'vitest' : url.replace(/^\/@id\//, '')
+  return natives.has(name) ? () => natives.get(name) : undefined
+}
+
+function onLog(stream, content, owner) {
+  if (setup.silent === 'yes') return
+  const log = { type: 'log', stream, text: clean(content).trimEnd(), file: job.file }
+  if (setup.silent === 'no') emit(log)
+  else quiet.set(owner, [...(quiet.get(owner) ?? []), log])
+}
+
+const reportUnhandled = error => send({ type: 'unhandled', error: { path: job?.file.path ?? null, error: toError(error) } })
 
 // ---- Results -------------------------------------------------------------------------------
 
@@ -495,21 +480,17 @@ const toPath = path => relative(root, path).split(sep).join('/')
 function toStack(error) {
   const place = places.get(error?.message)
   if (place) return [place]
-  const frames = []
-  for (const line of clean(error?.stack).split('\n')) {
-    const found = /^\s*at (?:async )?(?:.*\()?((?:file:\/\/)?(?:\/|[A-Za-z]:[\\/])[^()]*?):(\d+):(\d+)\)?$/.exec(line)
-    if (!found) continue
-    const path = found[1].startsWith('file:') ? fileURLToPath(found[1]) : found[1]
-    // Neither packages nor the engine, which is in such a folder too, can be fixed by the reader.
-    if (/[\\/]node_modules[\\/]/.test(path)) continue
-    frames.push({ path: toPath(path.split('?')[0]), line: Number(found[2]), column: Number(found[3]) })
-  }
-  return frames
+  // Neither packages nor milon, which is in such a folder too, can be fixed by the reader.
+  return framesOf(clean(error?.stack)).filter(({ file }) => !/[\\/]node_modules[\\/]/.test(file)).map(({ file, line, column }) => ({ path: toPath(file), line, column }))
 }
 
 function toError(error) {
-  let message = clean(error?.message ?? error)
-  for (let cause = error?.cause; cause; cause = cause.cause) message += `\nCaused by: ${clean(cause.message ?? cause)}`
+  let message = clean(describe(error?.message ?? error))
+  const seen = new Set()
+  for (let cause = error?.cause; cause && !seen.has(cause); cause = cause.cause) {
+    seen.add(cause)
+    message += `\nCaused by: ${clean(describe(cause.message ?? cause))}`
+  }
   return {
     name: clean(error?.name ?? 'Error'),
     message,
@@ -558,7 +539,7 @@ function reportFile(failure) {
   // The file, and every `describe` in it: a hook can fail in any of them.
   const errors = [...tasks.values()].filter(task => task.type === 'suite').flatMap(suite => suite.result?.errors ?? []).map(toError)
   if (failure) errors.push(toError(failure))
-  // Vitest marks the tests it did not reach as skipped, and the file as passed.
+  // The tests that it did not reach are skipped, and the file looks passed.
   if (job.cancelled && errors.length === 0 && file?.result?.state !== 'fail') {
     if (!file || [...tasks.values()].some(task => task.type === 'test' && toStatus(task) === 'skipped')) return send({ type: 'cut' })
   }
@@ -590,8 +571,6 @@ let keptCache
 let keptStateKeys
 let keptTesters
 let dirty = false
-/** The jsdom environment of Vitest replaces it and leaves that, because its process ends. */
-const originalRequest = Object.getOwnPropertyDescriptor(globalThis, 'Request')
 
 const isObject = value => value !== null && (typeof value === 'object' || typeof value === 'function')
 /** Node changes the data of its streams and emitters by itself. */
@@ -631,13 +610,6 @@ const shared = new Set()
   }
 }
 
-// Vitest keeps this one to batch task updates. Its timer can outlive a file, and is no leak.
-globalThis.setTimeout = Object.assign((callback, ...rest) => {
-  const timer = setTimeout(callback, ...rest)
-  // Versions 4.1, 5.0 and 5.1 each pass a different callback.
-  return callback.name === 'bound call' || /pendingCall|call\.bind\(this\)/.test(callback) ? timer.unref() : timer
-}, { [promisify.custom]: setTimeout[promisify.custom] })
-
 function descriptors(object) {
   const all = Object.getOwnPropertyDescriptors(object)
   // Node changes these by itself. Listeners have their own way back.
@@ -665,42 +637,14 @@ function restore(object, kept) {
   return changed
 }
 
-// Vitest cannot remove a serializer, so the ones that tests add live here.
-const serializers = []
-const serializerFor = value => serializers.find(serializer => serializer.test(value))
-const fileSerializers = {
-  test: value => serializerFor(value) !== undefined,
-  serialize(value, config, indentation, depth, refs, printer) {
-    const serializer = serializerFor(value)
-    if (serializer.serialize) return serializer.serialize(value, config, indentation, depth, refs, printer)
-    // The older form of a plugin, called the way `pretty-format` calls it.
-    const indent = indentation + config.indent
-    return serializer.print(
-      value,
-      child => printer(child, config, indentation, depth, refs),
-      text => indent + text.replace(/\n/g, `\n${indent}`),
-      { edgeSpacing: config.spacingOuter, min: config.min, spacing: config.spacingInner },
-      config.colors,
-    )
-  },
-}
-
 const matchersObject = () => globalThis[Symbol.for('$$jest-matchers-object')]
 
 /** Runs once, before the first test file: everything shared is as new. */
 function keepShared() {
-  globalThis.setTimeout = setTimeout
-  const { expect, vi, chai } = vitestIndex
-  const addSerializer = expect.addSnapshotSerializer
-  expect.addSnapshotSerializer = chai.expect.addSnapshotSerializer = serializer => {
-    // Added again for each file, to come before the ones from the config.
-    if (serializers.length === 0) addSerializer.call(expect, fileSerializers)
-    serializers.unshift(serializer)
-  }
-  for (const value of [globalThis.console, expect, vi, chai, chai.config, chai.Assertion, chai.util, matchersObject().matchers]) keep(shared, value)
+  for (const value of [globalThis.console, globalExpect, vi, chai, chai.config, chai.expect, chai.Assertion, chai.util, custom, globalExpect.not, chai.expect.not, matchersObject().matchers]) keep(shared, value)
   keptObjects = [...shared].map(object => [object, descriptors(object), Object.isExtensible(object)])
   keptCache = new Map(Object.entries(Module._cache))
-  keptStateKeys = new Set(Reflect.ownKeys(expect.getState()))
+  keptStateKeys = new Set(Reflect.ownKeys(globalExpect.getState()))
   keptTesters = matchersObject().customEqualityTesters.length
 }
 
@@ -764,9 +708,11 @@ function keepGlobals() {
 
 function restoreGlobals() {
   if (!keptGlobals) return
-  vitestIndex.vi.useRealTimers()
-  vitestIndex.vi.unstubAllGlobals()
-  vitestIndex.vi.unstubAllEnvs()
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  vi.unstubAllEnvs()
+  vi.restoreAllMocks()
+  spy.forgetAll()
   let changed = false
   for (const [object, kept, extensible] of keptObjects) {
     changed = restore(object, kept) || changed
@@ -774,9 +720,8 @@ function restoreGlobals() {
   }
   if (changed) syncBuiltinESMExports()
   restoreCache()
-  serializers.length = 0
   matchersObject().customEqualityTesters.length = keptTesters
-  const state = vitestIndex.expect.getState()
+  const state = globalExpect.getState()
   for (const key of Reflect.ownKeys(state)) if (!keptStateKeys.has(key)) delete state[key]
   for (const key of Reflect.ownKeys(globalThis)) {
     if (!keptGlobals.has(key) && !Reflect.deleteProperty(globalThis, key)) dirty = true
@@ -798,6 +743,7 @@ function restoreProcess(environment) {
   for (const key in environment) if (process.env[key] !== environment[key]) process.env[key] = environment[key]
   if (process.cwd() !== startFolder) process.chdir(startFolder)
   process.exitCode = undefined
+  if (isMainThread) process.send = sendToNobody
   for (const [emitter, kept] of keptListeners ?? []) {
     for (const name of emitter.eventNames()) {
       for (const listener of emitter.rawListeners(name)) if (!kept.get(name)?.includes(listener)) emitter.off(name, listener)
@@ -805,50 +751,29 @@ function restoreProcess(environment) {
   }
 }
 
-// ---- Driving Vitest's worker -------------------------------------------------------------------
+// ---- Running a file --------------------------------------------------------------------------
 
-let vitestWorker
-/** Both the worker and its RPC client listen. */
-const vitestListeners = new Set()
-const toVitest = message => vitestListeners.forEach(listener => listener(message))
-let finished
-let context
+/** As the project wrote it. Each file gets a copy that tests can change. */
+let baseConfig
+let config
 let job
+let stopped = false
 
-function fromVitest(message) {
-  if (message.__vitest_worker_response__) return finished?.(message)
-  if (message.t !== 'q') return
-  const { i, m, a } = message
-  Promise.resolve()
-    .then(() => server[m]?.(...a))
-    .then(
-      r => i && toVitest({ t: 's', i, r }),
-      e => i && toVitest({ t: 's', i, e }),
-    )
+/** Then Vitest's own engine runs the tests. */
+function unfit(what) {
+  send({ type: 'unfit', what })
+  throw new Error(`milon has no ${what}`)
 }
 
-const request = message =>
-  new Promise(done => {
-    finished = done
-    toVitest({ __vitest_worker_request__: true, traces: { enabled: false }, ...message })
-  })
-
-function useOwnPackages(runner) {
-  keptListeners = listeners()
-  const { evaluator } = runner
-  if (evaluator.milon) return
-  evaluator.milon = true
-  const native = evaluator.runExternalModule.bind(evaluator)
-  evaluator.runExternalModule = async id => {
-    if (!packages[id] || packages[id][0] === 'native') {
-      fromNode(id)
-      return native(packages[id] ? pathToFileURL(id).href : id)
-    }
-    const namespace = namespaceOf(load(id))
-    if (context.config.deps.interopDefault === false || id.endsWith('.mjs') || !('default' in namespace)) return namespace
-    return interop(namespace)
-  }
-}
+/** `import.meta.env`, where three names are true or false and not text. */
+const FLAGS = ['DEV', 'PROD', 'SSR']
+const metaEnv = new Proxy(process.env, {
+  get: (_, key) => (typeof key !== 'string' ? undefined : FLAGS.includes(key) ? Boolean(process.env[key]) : process.env[key]),
+  set(_, key, value) {
+    if (typeof key === 'string') process.env[key] = FLAGS.includes(key) ? (value ? '1' : '') : value
+    return true
+  },
+})
 
 /** The same rules as Vitest for `import x from 'package'`. */
 function interop(namespace) {
@@ -870,59 +795,198 @@ function interop(namespace) {
   })
 }
 
-/**
- * Vitest starts and stops counting for each file, because each one gets a new process. When it
- * stops, V8 forgets the branches of all code that it compiled, and this process uses that code
- * again. Without a stop, every result still begins at zero.
- */
-async function countAllTheTime() {
-  const path = createRequire(`${vitestRoot}/dist/x.js`).resolve('@vitest/coverage-v8')
-  const { default: provider } = await import(pathToFileURL(path).href)
-  const start = provider.startCoverage.bind(provider)
-  provider.startCoverage = options => start({ ...options, isolate: false })
-  provider.stopCoverage = () => {}
+// ---- Coverage ------------------------------------------------------------------------------
+
+let counter
+/** V8 counts all the time, because after a stop it forgets the branches of compiled code. */
+async function startCounting() {
+  const { Session } = await import('node:inspector/promises')
+  counter = new Session()
+  counter.connect()
+  await counter.post('Profiler.enable')
+  await counter.post('Profiler.startPreciseCoverage', { callCount: true, detailed: true })
 }
+
+/** Writes what this file ran, in the form that the coverage report reads. */
+async function saveCounts() {
+  const { result } = await counter.post('Profiler.takePreciseCoverage')
+  const starts = compiledFiles()
+  const own = result.filter(({ url }) => url.startsWith('file://') && !url.includes('/node_modules/'))
+  for (const entry of own) entry.startOffset = starts.get(fileURLToPath(entry.url).split(sep).join('/'))?.startOffset ?? 0
+  const path = resolve(setup.coverage, `coverage-${randomUUID()}.json`)
+  writeFileSync(path, JSON.stringify({ result: own }))
+  const environment = isPage(setup.environment) ? 'client' : 'ssr'
+  // Before Vitest 5, the report wants the counts and not the name of a file.
+  send({ type: 'measured', measured: { testFiles: [job.path], environment, projectName: config.name, coverage: path } })
+}
+
+// ---- Orders of Rust ------------------------------------------------------------------------
 
 async function init(message) {
   setup = message
   root = message.root
-  vitestRoot = message.vitest
-  const config = deserialize(Buffer.from(message.config, 'base64'))
-  config.isolate = true
-  config.bail = message.bail
-  config.coverage = { ...config.coverage, enabled: Boolean(message.coverage), coverageFilesDirectory: message.coverage }
+  baseConfig = deserialize(Buffer.from(message.config, 'base64'))
   // Before anything loads and reads them.
   for (const [name, value] of Object.entries(message.env)) {
     if (value === null) delete process.env[name]
     else process.env[name] = value
   }
-  const url = path => pathToFileURL(`${vitestRoot}/dist/${path}`).href
-  ;[vitestWorker, vitestIndex] = await Promise.all([import(url('worker.js')), import(url('index.js'))])
-  natives.set('vitest', vitestIndex)
-  if (message.coverage) await countAllTheTime()
+  process.env.SSR = isPage(message.environment) ? '' : '1'
+  process.env.VITEST_POOL_ID = process.env.VITEST_WORKER_ID = String(message.worker)
+  process.exit = (code = process.exitCode || 0) => {
+    throw new Error(`process.exit unexpectedly called with "${code}"${job ? ` (test file: ${job.path})` : ''}`)
+  }
+  for (const name of ['uncaughtException', 'unhandledRejection']) {
+    // A listener of the project takes care of it.
+    process.on(name, error => process.listenerCount(name) > 1 || reportUnhandled(error))
+  }
+  Error.prepareStackTrace = prepareStackTrace
+  setLocator(stack => framesOf(stack).find(({ file }) => !/[\\/]node_modules[\\/]/.test(file)))
+  Object.assign(chai.config, baseConfig.chaiConfig)
+  hooks.currentTest = runner.getCurrentTest
+  if (isPage(message.environment)) {
+    // `require` of a stylesheet or an image, which only a bundler understands.
+    for (const type of ['css', 'scss', 'sass', 'less']) Module._extensions[`.${type}`] = module => (module.exports = '')
+    for (const type of 'apng bmp png jpg jpeg jfif pjpeg pjp gif svg ico webp avif mp4 webm ogg mp3 wav flac aac opus mov m4a vtt woff woff2 eot ttf otf webmanifest pdf txt'.split(' ')) {
+      Module._extensions[`.${type}`] = (module, path) => (module.exports = path)
+    }
+  }
+  if (message.coverage) await startCounting()
   await loadPackages(message.packages)
-  if (message.environment_package) await loadEnvironment(message.environment_package)
-  vitestWorker.init({
-    post: fromVitest,
-    on: listener => vitestListeners.add(listener),
-    off: listener => vitestListeners.delete(listener),
-    onModuleRunner: useOwnPackages,
-    setup: value => void (context = value),
-    runTests: (state, traces) => vitestWorker.runBaseTests('run', state, traces),
-  })
-  await request({
-    type: 'start',
-    poolId: message.worker,
-    workerId: message.worker,
-    options: { reportMemory: false },
-    context: { environment: { name: message.environment, options: null }, config, pool: isMainThread ? 'forks' : 'threads' },
-  })
+  environmentPackage = message.environment_package
+  if (environmentPackage) await loadForEnvironment(message.environment)
+  dirty = false
+  if (!baseConfig.disableConsoleIntercept) globalThis.console = createConsole(() => runner.getCurrentTask()?.id, onLog)
+  if (baseConfig.globals) for (const name of GLOBALS) globalThis[name] = vitest[name]
+  keptListeners = listeners()
   send({ type: 'ready', compiled: packageScript.cachedDataRejected === false })
+}
+
+const GLOBALS = ['suite', 'test', 'describe', 'it', 'chai', 'expect', 'assert', 'expectTypeOf', 'assertType', 'vitest', 'vi', 'beforeAll', 'afterAll', 'beforeEach', 'afterEach', 'onTestFinished', 'onTestFailed', 'aroundEach', 'aroundAll']
+
+/** What the config says about each file, before its tests. */
+async function useConfig(modules) {
+  const { snapshotSerializers = [], diff } = config
+  const read = async (path, what, isRight) => {
+    const { default: value } = await modules.import(path)
+    if (!isRight(value)) throw new TypeError(`invalid ${what} ${path}. It must export an object as default`)
+    return value
+  }
+  clearSerializers()
+  const all = await Promise.all(snapshotSerializers.map(path => read(path, 'snapshot serializer', it => typeof it?.test === 'function' && (it.serialize ?? it.print))))
+  all.forEach(addSerializer)
+  hooks.diff = typeof diff === 'string' ? await read(diff, 'diff config file', it => it && typeof it === 'object') : diff
+  hooks.poll = config.expect?.poll ?? {}
+  follow(config.version)
+  spy.inheritPrototypes(config.major >= 5)
+  if (config.major < 5) delete vi.when
+}
+
+const noAssertions = () => ({ assertionCalls: 0, isExpectingAssertions: false, isExpectingAssertionsError: null, expectedAssertionsNumber: null, expectedAssertionsNumberErrorGen: null })
+
+/** What the runner asks of the worker while a file runs. */
+function eventsOf(modules) {
+  const locals = new WeakMap()
+  const unasserted = new WeakMap()
+  return {
+    async load(path) {
+      await modules.import(path)
+    },
+    async collected(collected) {
+      file = collected
+      const visit = task => {
+        tasks.set(task.id, task)
+        task.tasks?.forEach(visit)
+      }
+      visit(file)
+      const { updateSnapshot, snapshotFormat, expand } = config.snapshotOptions
+      const snapshotPath = `${dirname(job.path)}/__snapshots__/${job.path.slice(dirname(job.path).length + 1)}.snap`
+      file.snapshots = await SnapshotFile.open({ testPath: job.path, snapshotPath, update: updateSnapshot, format: snapshotFormat, expand, major: config.major })
+      globalExpect.setState({ snapshotState: file.snapshots })
+    },
+    cancelled: () => stopped,
+    inject: vitest.inject,
+    locate: error => framesOf(error.stack).find(({ file }) => file === job.path),
+    extendContext(context, test) {
+      // Made here, because its stack shows where the test is.
+      if (config.expect?.requireAssertions) unasserted.set(test, new Error('expected any number of assertion, but got none'))
+      Object.defineProperty(context, 'expect', {
+        configurable: true,
+        get() {
+          if (!locals.has(test)) locals.set(test, createExpect(test))
+          return locals.get(test)
+        },
+      })
+      Object.defineProperty(context, '_local', { get: () => locals.has(test) })
+      Object.defineProperty(context, 'bench', { get: () => unfit('benchmarks inside of tests') })
+    },
+    beforeTry(test) {
+      if (config.restoreMocks) vi.restoreAllMocks()
+      if (config.mockReset) vi.resetAllMocks()
+      if (config.clearMocks) vi.clearAllMocks()
+      if (config.unstubEnvs) vi.unstubAllEnvs()
+      if (config.unstubGlobals) vi.unstubAllGlobals()
+      file.snapshots.clear(test.fullTestName, test.id)
+      globalExpect.setState({ ...noAssertions(), currentTestName: test.fullTestName })
+      locals.get(test)?.setState(noAssertions())
+    },
+    afterTry(test) {
+      const state = (locals.get(test) ?? globalExpect).getState()
+      if (state.expectedAssertionsNumber !== null && state.assertionCalls !== state.expectedAssertionsNumber) throw state.expectedAssertionsNumberErrorGen()
+      if (state.isExpectingAssertions && state.assertionCalls === 0) throw state.isExpectingAssertionsError
+      if (config.expect?.requireAssertions && state.assertionCalls === 0) throw unasserted.get(test)
+    },
+    async finished(test) {
+      reportTest(test)
+      if (!setup.bail || stopped || test.result?.state !== 'fail') return
+      const { failures } = await ask({ type: 'failures' })
+      if (failures < setup.bail) return
+      stopped = true
+      send({ type: 'bail' })
+    },
+  }
+}
+
+async function saveSnapshots() {
+  for (const test of tasks.values()) if (test.type === 'test' && test.mode === 'skip') file.snapshots.skip(test.fullTestName)
+  const { unchecked, uncheckedKeys } = await file.snapshots.save()
+  obsolete = uncheckedKeys.map(clean)
+  if (config.snapshotOptions.updateSnapshot !== 'none' || !unchecked) return
+  const list = uncheckedKeys.map(key => `· ${key}\n`).join('')
+  file.result.state = 'fail'
+  ;(file.result.errors ??= []).push(new Error(`Obsolete snapshots found when no snapshot update is expected.\n${list}`))
+}
+
+async function runTests() {
+  // Vitest reads it from here, and so do some packages.
+  globalThis.__vitest_worker__ = { config, filepath: job.path, environment: { name: setup.environment }, metaEnv, get current() { return runner.getCurrentTask() } }
+  if (config.definesScript) vm.runInThisContext(`(() => {\n${config.definesScript}})()`, { filename: 'milon:defines' })
+  Object.assign(globalThis, config.defines)
+  keepGlobals()
+  const options = {
+    fetch: fetchModule, resolve: resolveModule, external: loadExternal, own: ownModule, env: metaEnv, root: config.root, testFile: job.path,
+    metaDefines: globalThis.__vitest_worker__.metaDefines, interop: config.deps.interopDefault !== false, isPackage: path => /[\\/]node_modules[\\/]/.test(path),
+  }
+  const modules = new Modules(options)
+  connect({ modules, config, env: metaEnv })
+  globalExpect.setState({ environment: setup.environment })
+  await useConfig(new Modules(options))
+  const collectLeaks = config.detectAsyncLeaks ? watchLeaks(job.path) : undefined
+  file = await runner.runFile({ path: job.path, tags: job.tags, lines: job.lines, pattern: job.pattern ? new RegExp(job.pattern) : config.testNamePattern, config, events: eventsOf(modules) })
+  if (file.started && file.mode !== 'skip' && file.snapshots) await saveSnapshots()
+  const leaks = (await collectLeaks?.()) ?? []
+  const texts = leaks.map(({ type, stack }) => {
+    const [at] = toStack({ stack })
+    return at && `${type} leaking in ${job.file.path} at ${at.path}:${at.line}:${at.column}`
+  })
+  for (const message of new Set(texts)) if (message) emit({ type: 'warning', message })
+  if (setup.coverage) await saveCounts()
 }
 
 async function run(message) {
   job = message
   file = undefined
+  stopped = false
   tasks = new Map()
   reported = new Set()
   obsolete = []
@@ -931,26 +995,21 @@ async function run(message) {
   const environmentVariables = { ...process.env }
   const restoreSettings = keepSettings()
   const resources = process.getActiveResourcesInfo()
+  config = { ...baseConfig, snapshotOptions: { ...baseConfig.snapshotOptions } }
+  if (job.update) config.snapshotOptions.updateSnapshot = 'all'
+  if (job.lines.length > 0) config.includeTaskLocation = true
   let teardown
   let failure
   emit({ type: 'file_started', file: job.file })
   try {
     addModules(job.modules)
-    const { config } = context
-    config.snapshotOptions.updateSnapshot = job.update ? 'all' : (setup.updateSnapshot ??= config.snapshotOptions.updateSnapshot)
-    setup.pattern ??= [config.testNamePattern]
-    config.testNamePattern = job.pattern ? new RegExp(job.pattern) : setup.pattern[0]
-    setup.locations ??= [config.includeTaskLocation]
-    config.includeTaskLocation = job.lines.length > 0 || setup.locations[0]
-    context.environment = { name: setup.environment, options: job.environment_options }
+    // A copy for each file, because tests can change it.
+    vitest.provide(deserialize(Buffer.from(setup.provided, 'base64')))
+    Object.assign(metaEnv, config.env)
     const startedAt = performance.now()
-    teardown = await vitestWorker.setupEnvironment(context)
+    teardown = await openEnvironment(setup.environment, job.environment_options ?? config.environmentOptions ?? {}, loadForEnvironment)
     job.environmentTime = performance.now() - startedAt
-    const { error } = await request({
-      type: 'run',
-      context: { files: [{ filepath: job.path, testLocations: job.lines.length > 0 ? job.lines : undefined }], providedContext: deserialize(Buffer.from(setup.provided, 'base64')), environment: context.environment, workerId: setup.worker, invalidates: [] },
-    })
-    failure = error
+    await runTests()
   } catch (error) {
     failure = error
   }
@@ -963,9 +1022,8 @@ async function run(message) {
   try {
     restoreGlobals()
     await teardown?.()
-    Object.defineProperty(globalThis, 'Request', originalRequest)
   } catch (error) {
-    server.onUnhandledError(error)
+    reportUnhandled(error)
   }
   restoreProcess(environmentVariables)
   restoreSettings()
@@ -987,8 +1045,8 @@ const actions = {
   answer,
   failures: answer,
   cancel() {
-    if (job) job.cancelled = true
-    toVitest({ t: 'q', m: 'onCancel', a: ['keyboard-input'] })
+    if (job) job.cancelled = stopped = true
+    runner.cancel()
   },
   save_packages() {
     savePackages(setup.packages)

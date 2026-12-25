@@ -2,7 +2,7 @@
 //! dates, and V8 keeps the compiled code next to it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write,
     fs,
     hash::{BuildHasher, Hasher},
@@ -28,6 +28,8 @@ struct Manifest {
     /// See [`probe::installed`].
     installed: String,
     script: PathBuf,
+    /// Its size, because a disk can lose the end of a file.
+    length: u64,
     entries: Vec<String>,
     files: Vec<PackageFile>,
     /// What these files ask for and was not installed.
@@ -82,6 +84,7 @@ fn build() -> String {
     for source in [
         include_str!("expand.rs"),
         include_str!("graph.rs"),
+        include_str!("mocks.rs"),
         include_str!("pack.rs"),
         include_str!("resolve.rs"),
         include_str!("transform.rs"),
@@ -92,7 +95,14 @@ fn build() -> String {
 }
 
 /// Returns the script with these packages, and builds it when something changed.
-pub fn prepare(cache: &Path, installed: &str, entries: &[String]) -> io::Result<PathBuf> {
+pub fn prepare(
+    cache: &Path,
+    installed: &str,
+    conditions: &[String],
+    entries: &[String],
+) -> io::Result<PathBuf> {
+    let resolver = PackageResolver::new(conditions);
+    let installed = format!("{installed} {}", conditions.join(" "));
     let manifest_path = cache.join("packages.json");
     let mut old: Option<Manifest> = fs::read(&manifest_path)
         .ok()
@@ -100,7 +110,7 @@ pub fn prepare(cache: &Path, installed: &str, entries: &[String]) -> io::Result<
     if let Some(old) = &mut old
         && old.milon == build()
         && old.installed == installed
-        && old.script.is_file()
+        && fs::metadata(&old.script).is_ok_and(|it| it.len() == old.length)
         && {
             let known: FxHashSet<_> = old.files.iter().map(|it| it.path.as_str()).collect();
             entries.iter().all(|id| known.contains(id.as_str()))
@@ -110,14 +120,11 @@ pub fn prepare(cache: &Path, installed: &str, entries: &[String]) -> io::Result<
             .par_iter()
             .map(PackageFile::again)
             .collect::<Option<Vec<_>>>()
-        && {
-            let resolver = PackageResolver::default();
-            old.missing.par_iter().all(|(id, request, specifier)| {
-                resolver
-                    .resolve(Path::new(id), *request, specifier)
-                    .is_none()
-            })
-        }
+        && old.missing.par_iter().all(|(id, request, specifier)| {
+            resolver
+                .resolve(Path::new(id), *request, specifier)
+                .is_none()
+        })
     {
         let moved = files
             .iter()
@@ -148,7 +155,7 @@ pub fn prepare(cache: &Path, installed: &str, entries: &[String]) -> io::Result<
         wanted.sort();
         wanted.dedup();
     }
-    let modules = graph::packages(&wanted);
+    let modules = graph::packages(&resolver, &wanted);
     let code = script(&modules);
     let mut hasher = FxBuildHasher.build_hasher();
     hasher.write(code.as_bytes());
@@ -158,12 +165,17 @@ pub fn prepare(cache: &Path, installed: &str, entries: &[String]) -> io::Result<
     remove_unused(cache, &path);
     let manifest = Manifest {
         milon: build(),
-        installed: installed.to_owned(),
+        installed,
         script: path.clone(),
+        length: code.len() as u64,
         entries: wanted,
         files: modules
+            .iter()
+            .map(|module| module.id.clone())
+            .chain(package_files(&modules))
+            .collect::<Vec<_>>()
             .par_iter()
-            .filter_map(|module| PackageFile::new(&module.id))
+            .filter_map(|path| PackageFile::new(path))
             .collect(),
         missing: modules
             .iter()
@@ -177,6 +189,22 @@ pub fn prepare(cache: &Path, installed: &str, entries: &[String]) -> io::Result<
     };
     write(&manifest_path, &serde_json::to_vec(&manifest)?)?;
     Ok(path)
+}
+
+/// Every `package.json` that can say which file of a package an import means.
+fn package_files(modules: &[PackageModule]) -> Vec<String> {
+    let folders: BTreeSet<_> = modules
+        .iter()
+        .flat_map(|module| {
+            let folders = Path::new(&module.id).ancestors().skip(1);
+            folders.take_while(|it| !it.ends_with("node_modules"))
+        })
+        .collect();
+    let files = folders.iter().map(|it| it.join("package.json"));
+    files
+        .filter(|it| it.is_file())
+        .map(|it| crate::glob::slashes(&it))
+        .collect()
 }
 
 /// Another milon in the same project can still start workers with an earlier script, so only
@@ -302,14 +330,46 @@ mod tests {
         let folder = Folder::new("later");
         let cache = folder.0.join("cache");
         let host = folder.package("host", "export { default } from 'peer'\n");
-        let before = prepare(&cache, "", std::slice::from_ref(&host)).unwrap();
+        let before = prepare(&cache, "", &[], std::slice::from_ref(&host)).unwrap();
         assert_eq!(
-            prepare(&cache, "", std::slice::from_ref(&host)).unwrap(),
+            prepare(&cache, "", &[], std::slice::from_ref(&host)).unwrap(),
             before
         );
         folder.package("peer", "export default 'the peer'\n");
-        let after = prepare(&cache, "", &[host]).unwrap();
+        let after = prepare(&cache, "", &[], &[host]).unwrap();
         assert!(fs::read_to_string(after).unwrap().contains("the peer"));
+    }
+
+    #[test]
+    fn a_package_that_names_another_file_is_compiled_again() {
+        let folder = Folder::new("main");
+        let cache = folder.0.join("cache");
+        folder.package("peer", "export default 'old'\n");
+        let host = [folder.package("host", "export { default } from 'peer'\n")];
+        prepare(&cache, "", &[], &host).unwrap();
+        let peer = folder.0.join("node_modules/peer");
+        fs::write(peer.join("new.js"), "export default 'the new one'\n").unwrap();
+        fs::write(
+            peer.join("package.json"),
+            r#"{"type":"module","main":"new.js"}"#,
+        )
+        .unwrap();
+        let after = prepare(&cache, "", &[], &host).unwrap();
+        assert!(fs::read_to_string(after).unwrap().contains("the new one"));
+    }
+
+    #[test]
+    fn a_cut_script_is_written_again() {
+        let folder = Folder::new("cut");
+        let cache = folder.0.join("cache");
+        let one = [folder.package("one", "export default 1\n")];
+        let script = prepare(&cache, "", &[], &one).unwrap();
+        let whole = fs::read(&script).unwrap();
+        fs::write(&script, &whole[..whole.len() / 2]).unwrap();
+        assert_eq!(
+            fs::read(prepare(&cache, "", &[], &one).unwrap()).unwrap(),
+            whole
+        );
     }
 
     #[test]
@@ -321,16 +381,28 @@ mod tests {
             file.set_modified(SystemTime::now() - UNUSED * 2).unwrap();
         };
         let one = [folder.package("one", "export default 1\n")];
-        let first = prepare(&cache, "", &one).unwrap();
+        let first = prepare(&cache, "", &[], &one).unwrap();
         long_ago(&first);
         // Using it again counts, however old it is.
-        assert_eq!(prepare(&cache, "", &one).unwrap(), first);
-        let second = prepare(&cache, "", &[folder.package("two", "export default 2\n")]).unwrap();
+        assert_eq!(prepare(&cache, "", &[], &one).unwrap(), first);
+        let second = prepare(
+            &cache,
+            "",
+            &[],
+            &[folder.package("two", "export default 2\n")],
+        )
+        .unwrap();
         assert_ne!(second, first);
         assert!(first.is_file());
 
         long_ago(&first);
-        prepare(&cache, "", &[folder.package("three", "export default 3\n")]).unwrap();
+        prepare(
+            &cache,
+            "",
+            &[],
+            &[folder.package("three", "export default 3\n")],
+        )
+        .unwrap();
         assert!(!first.is_file());
         assert!(second.is_file());
     }
@@ -340,26 +412,34 @@ mod tests {
         let folder = Folder::new("dates");
         let cache = folder.0.join("cache");
         let one = [folder.package("one", "export default 1\n")];
-        let first = prepare(&cache, "lockfile", &one).unwrap();
-        fs::write(&first, "still here").unwrap();
+        let first = prepare(&cache, "lockfile", &[], &one).unwrap();
+        // Of the same size, as another size means a damaged file.
+        let mark = "x".repeat(fs::read(&first).unwrap().len());
+        fs::write(&first, &mark).unwrap();
         let file = fs::File::options().append(true).open(&one[0]).unwrap();
         file.set_modified(SystemTime::now() - UNUSED).unwrap();
-        let still_here = |path: &Path| fs::read_to_string(path).unwrap() == "still here";
-        assert!(still_here(&prepare(&cache, "lockfile", &one).unwrap()));
+        let still_here = |path: &Path| fs::read_to_string(path).unwrap() == mark;
+        assert!(still_here(&prepare(&cache, "lockfile", &[], &one).unwrap()));
 
         // Then another copy of a dependency can be the one that is found.
-        assert!(!still_here(&prepare(&cache, "another", &one).unwrap()));
+        assert!(!still_here(&prepare(&cache, "another", &[], &one).unwrap()));
     }
 
     #[test]
     fn a_change_that_keeps_the_size_is_seen() {
         let folder = Folder::new("size");
         let cache = folder.0.join("cache");
-        prepare(&cache, "", &[folder.package("one", "export default 1\n")]).unwrap();
+        prepare(
+            &cache,
+            "",
+            &[],
+            &[folder.package("one", "export default 1\n")],
+        )
+        .unwrap();
         let two = folder.package("one", "export default 2\n");
         let file = fs::File::options().append(true).open(&two).unwrap();
         file.set_modified(SystemTime::now() - UNUSED).unwrap();
-        let script = prepare(&cache, "", &[two]).unwrap();
+        let script = prepare(&cache, "", &[], &[two]).unwrap();
         assert!(fs::read_to_string(script).unwrap().contains("= 2"));
     }
 }

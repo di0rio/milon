@@ -22,6 +22,7 @@ const withUser = test.extend<{ user: { name: string } }>({
 })
 withUser('gives fixtures', ({ user }) => expect(user.name).toBe('ana'))
 it.each([[1, 2, 3], [2, 2, 4]])('%i + %i = %i', (a, b, c) => expect(a + b).toBe(c))
+it.each([{ value: null, text: 'a' }, { value: undefined, text: '' }, { value: [1, { b: 'c' }], text: 'x'.repeat(50) }])('$value and $text and $1', () => {})
 it.for([{ n: 2 }])('each $n', ({ n }) => expect(n).toBeEven())
 describe.concurrent('together', () => {
   for (const n of [1, 2]) it(`waits ${n}`, async ({ expect }) => {

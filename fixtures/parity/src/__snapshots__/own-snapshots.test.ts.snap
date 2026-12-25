@@ -1,0 +1,67 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`own snapshots > _case 1`] = `"_case"`;
+
+exports[`own snapshots > Case 1`] = `"Case"`;
+
+exports[`own snapshots > case 9 1`] = `"case 9"`;
+
+exports[`own snapshots > case 10 1`] = `"case 10"`;
+
+exports[`own snapshots > fails in the file 1`] = `
+{
+  "changed": true,
+  "list": [
+    1,
+    2,
+    3,
+  ],
+}
+`;
+
+exports[`own snapshots > in the file > with a hint 1`] = `
+"one
+two"
+`;
+
+exports[`own snapshots > in the file 1`] = `
+{
+  "box": Box {
+    "items": Set {
+      "a",
+    },
+    "size": 2,
+  },
+  "map": Map {
+    {
+      "id": 1,
+    } => 1970-01-01T00:00:00.000Z,
+  },
+  "nothing": [
+    undefined,
+    null,
+    {},
+    [],
+  ],
+  "numbers": [
+    1,
+    -0,
+    10n,
+    NaN,
+  ],
+  "regex": /a\\.b\\\\\\\\/g,
+  "text": "back\`tick \\ \${not} "quoted"
+next",
+}
+`;
+
+exports[`own snapshots > in the file 2`] = `[Error: boom]`;
+
+exports[`own snapshots > thrown 1`] = `[TypeError: bad]`;
+
+exports[`own snapshots > with properties 1`] = `
+{
+  "id": Any<Number>,
+  "name": "x",
+}
+`;

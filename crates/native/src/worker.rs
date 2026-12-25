@@ -48,6 +48,7 @@ pub enum Order<'a> {
         path: &'a str,
         modules: Vec<&'a Module>,
         environment_options: Option<serde_json::Value>,
+        tags: Vec<String>,
         pattern: Option<&'a str>,
         /// Only the tests on these lines, or all of them.
         lines: Vec<u32>,
@@ -71,7 +72,6 @@ pub enum Order<'a> {
     SavePackages,
     /// For the processes that read the config again, `coverage.mjs` and `logs.mjs`.
     Prepare {
-        vitest: String,
         options: &'a serde_json::Map<String, serde_json::Value>,
         /// Only makes one report of these files.
         merge: Option<&'a [PathBuf]>,
@@ -139,6 +139,10 @@ pub enum Reply {
         dirty: bool,
     },
     Saved,
+    /// This version of Vitest does not have something that the worker needs.
+    Unfit {
+        what: String,
+    },
     /// The worker itself failed, not a test.
     Broken {
         message: String,
@@ -158,8 +162,10 @@ pub enum Reply {
         name: String,
         message: String,
     },
-    /// The setup wants to hear about reruns.
-    SetupWatches,
+    /// The setup uses something that only Vitest has.
+    SetupUnfit {
+        what: String,
+    },
     #[serde(skip)]
     HostExited {
         clean: bool,
@@ -187,31 +193,84 @@ pub struct Worker {
     group: Option<nix::unistd::Pid>,
 }
 
-/// What runs the test files.
-pub const RUNNER: &str = include_str!("worker.mjs");
+/// What runs the test files, and the parts that it imports.
+pub const RUNNER: &[(&str, &str)] = &[
+    ("worker.mjs", include_str!("worker.mjs")),
+    ("runtime/automock.mjs", include_str!("runtime/automock.mjs")),
+    ("runtime/chai.mjs", include_str!("runtime/chai.mjs")),
+    ("runtime/console.mjs", include_str!("runtime/console.mjs")),
+    ("runtime/diff.mjs", include_str!("runtime/diff.mjs")),
+    (
+        "runtime/environment.mjs",
+        include_str!("runtime/environment.mjs"),
+    ),
+    ("runtime/equals.mjs", include_str!("runtime/equals.mjs")),
+    ("runtime/expect.mjs", include_str!("runtime/expect.mjs")),
+    ("runtime/fixtures.mjs", include_str!("runtime/fixtures.mjs")),
+    ("runtime/index.mjs", include_str!("runtime/index.mjs")),
+    ("runtime/leaks.mjs", include_str!("runtime/leaks.mjs")),
+    ("runtime/modules.mjs", include_str!("runtime/modules.mjs")),
+    ("runtime/pretty.mjs", include_str!("runtime/pretty.mjs")),
+    ("runtime/runner.mjs", include_str!("runtime/runner.mjs")),
+    ("runtime/snapshot.mjs", include_str!("runtime/snapshot.mjs")),
+    ("runtime/spy.mjs", include_str!("runtime/spy.mjs")),
+    ("runtime/stacks.mjs", include_str!("runtime/stacks.mjs")),
+    ("runtime/timers.mjs", include_str!("runtime/timers.mjs")),
+    ("runtime/vi.mjs", include_str!("runtime/vi.mjs")),
+];
 
-/// What makes the coverage report.
-pub const COVERAGE: &str = concat!(include_str!("reports.mjs"), include_str!("coverage.mjs"));
+/// What reads the config, and what works with it, each in a process of its own.
+const HELPERS: &[(&str, &str)] = &[
+    ("config.mjs", include_str!("config.mjs")),
+    (
+        "probe.mjs",
+        concat!(include_str!("reports.mjs"), include_str!("probe.mjs")),
+    ),
+    ("setup.mjs", include_str!("setup.mjs")),
+    ("vite.mjs", include_str!("vite.mjs")),
+    ("logs.mjs", include_str!("logs.mjs")),
+    ("coverage.mjs", include_str!("coverage.mjs")),
+];
 
-/// What decides which logs are shown.
-pub const LOGS: &str = concat!(include_str!("reports.mjs"), include_str!("logs.mjs"));
+/// The code of one of them.
+pub fn code_of(helper: &str) -> &'static str {
+    HELPERS
+        .iter()
+        .find(|(name, _)| *name == helper)
+        .map_or("", |(_, code)| code)
+}
 
-/// What compiles the files that Rust cannot.
-pub const VITE: &str = concat!(include_str!("reports.mjs"), include_str!("vite.mjs"));
+/// The file of one of them.
+pub fn helper(cache: &Path, name: &str) -> io::Result<PathBuf> {
+    Ok(scripts(cache, HELPERS)?.with_file_name(name))
+}
 
-/// Puts the code of a worker in a file. As an argument it would not fit: Windows allows
-/// 32767 characters.
-pub fn script(cache: &Path, code: &str) -> io::Result<PathBuf> {
+/// Puts files of milon in a folder of their own, and returns the first one. As an argument the
+/// code would not fit: Windows allows 32767 characters.
+pub fn scripts(cache: &Path, files: &[(&str, &str)]) -> io::Result<PathBuf> {
     let mut hasher = FxBuildHasher.build_hasher();
-    hasher.write(code.as_bytes());
-    // Another version of milon can be running in the same project.
-    let path = cache.join(format!("worker-{:016x}.mjs", hasher.finish()));
-    // Node.js runs this file, so its name alone is not enough.
-    if !std::fs::read(&path).is_ok_and(|old| old == code.as_bytes()) {
-        probe::create_folder(cache)?;
-        pack::write(&path, code.as_bytes())?;
+    for (name, code) in files {
+        hasher.write(name.as_bytes());
+        hasher.write(code.as_bytes());
     }
-    Ok(path)
+    let folder = cache.join(format!("worker-{:016x}", hasher.finish()));
+    for (name, code) in files {
+        let path = folder.join(name);
+        // Node.js runs these files, so their names alone are not enough.
+        if !std::fs::read(&path).is_ok_and(|old| old == code.as_bytes()) {
+            probe::create_folder(path.parent().unwrap_or(&folder))?;
+            pack::write(&path, code.as_bytes())?;
+        }
+    }
+    Ok(folder.join(files[0].0))
+}
+
+/// What the project says about the processes that run its tests.
+#[derive(Default)]
+pub struct Node<'a> {
+    pub env: Option<&'a BTreeMap<String, Option<String>>>,
+    pub exec_argv: &'a [String],
+    pub thread: bool,
 }
 
 impl Worker {
@@ -219,14 +278,13 @@ impl Worker {
         id: usize,
         kind: (usize, String),
         root: &Path,
-        exec_argv: &[String],
-        thread: bool,
+        node: &Node<'_>,
         script: &Path,
         replies: &mpsc::UnboundedSender<(usize, Reply)>,
     ) -> io::Result<Self> {
         let mut command = Command::new("node");
-        command.args(exec_argv);
-        if thread {
+        command.args(node.exec_argv);
+        if node.thread {
             command.args(["--input-type=module", "--eval", include_str!("thread.mjs")]);
         }
         command
@@ -241,6 +299,12 @@ impl Worker {
             .kill_on_drop(true);
         if std::env::var_os("NODE_ENV").is_none() {
             command.env("NODE_ENV", "test");
+        }
+        for (name, value) in node.env.into_iter().flatten() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
         }
         // Tests can start processes of their own, and they must end with the worker.
         #[cfg(unix)]
@@ -400,9 +464,9 @@ mod tests {
     #[test]
     fn a_script_that_something_changed_is_written_again() {
         let cache = std::env::temp_dir().join(format!("milon-script-{}", std::process::id()));
-        let path = script(&cache, "the code").unwrap();
+        let path = scripts(&cache, &[("a.mjs", "the code")]).unwrap();
         std::fs::write(&path, "other code").unwrap();
-        let again = script(&cache, "the code").unwrap();
+        let again = scripts(&cache, &[("a.mjs", "the code")]).unwrap();
         let text = std::fs::read_to_string(&again).unwrap();
         std::fs::remove_dir_all(&cache).unwrap();
         assert_eq!((again, text.as_str()), (path, "the code"));

@@ -4,6 +4,7 @@ mod merge;
 mod report;
 
 use std::{
+    ffi::OsString,
     io::{IsTerminal, stdin, stdout},
     path::PathBuf,
     pin::pin,
@@ -11,13 +12,14 @@ use std::{
     time::Duration,
 };
 
-use clap::Parser;
+use clap::{Parser, error::ErrorKind};
 use milon_core::{
     engine::{self, Engine, Kind, terminated},
     state::{Phase, RunState},
 };
-use milon_protocol::{Command, Event, Outcome, Settings, Shard};
+use milon_protocol::{Command, Event, Outcome, Reports, Settings, Shard};
 use milon_tui::app::App;
+use serde_json::{Map, Value};
 
 use git::Changed;
 
@@ -55,7 +57,12 @@ struct Options {
     filters: Vec<String>,
 
     /// Run only tests whose full name matches this regular expression
-    #[arg(short = 't', long = "test-name", value_name = "PATTERN")]
+    #[arg(
+        short = 't',
+        long = "test-name",
+        aliases = ["testNamePattern", "test-name-pattern"],
+        value_name = "PATTERN"
+    )]
     test_name: Option<String>,
 
     /// Write new and changed snapshots, then exit
@@ -68,7 +75,7 @@ struct Options {
 
     /// Run once, only the tests affected by what is not committed. With a branch or commit,
     /// also by the commits since then
-    #[arg(long, value_name = "REF", num_args = 0..=1, require_equals = true)]
+    #[arg(long, value_name = "REF", num_args = 0..=1)]
     changed: Option<Option<String>>,
 
     /// Run once, only one part of the files, to split them between machines
@@ -139,11 +146,32 @@ struct Options {
     /// Run once and print one JSON event per line
     #[arg(long)]
     json: bool,
+
+    /// Run the tests in this environment, such as `jsdom`
+    #[arg(long, value_name = "NAME")]
+    environment: Option<String>,
+
+    // Scripts that were written for Vitest use the ones below. `milon run` and `--junit` say the
+    // same.
+    #[arg(long = "run", hide = true)]
+    once: bool,
+    #[arg(long, hide = true, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
+    watch: Option<bool>,
+    #[arg(long, alias = "reporters", hide = true)]
+    reporter: Vec<String>,
+    #[arg(long, aliases = ["outputFile", "outputFile.junit"], hide = true)]
+    output_file: Option<PathBuf>,
+
+    /// From `--coverage.name=value`, by the names of Vitest.
+    #[arg(skip)]
+    coverage_options: Map<String, Value>,
 }
 
 impl Options {
     fn runs_once(&self) -> bool {
         self.json
+            || self.once
+            || self.watch == Some(false)
             || self.coverage
             || self.update
             || self.junit.is_some()
@@ -154,9 +182,9 @@ impl Options {
     }
 
     /// What Vitest calls these options.
-    fn for_vitest(&self) -> serde_json::Map<String, serde_json::Value> {
-        let mut options = serde_json::Map::new();
-        let mut set = |name: &str, value: serde_json::Value| {
+    fn for_vitest(&self) -> Map<String, Value> {
+        let mut options = Map::new();
+        let mut set = |name: &str, value: Value| {
             let unset = value.is_null() || value.as_array().is_some_and(Vec::is_empty);
             if !unset {
                 options.insert(name.into(), value);
@@ -172,7 +200,7 @@ impl Options {
         set(
             "silent",
             match self.silent {
-                None => serde_json::Value::Null,
+                None => Value::Null,
                 Some(Silent::All) => true.into(),
                 Some(Silent::PassedOnly) => "passed-only".into(),
             },
@@ -181,6 +209,16 @@ impl Options {
             "passWithNoTests",
             self.pass_with_no_tests.then_some(true).into(),
         );
+        set("environment", self.environment.clone().into());
+        let mut coverage = self.coverage_options.clone();
+        if let Some(since) = &self.changed {
+            // The report has only the changed files too.
+            let since = since.clone().map_or(Value::Bool(true), Value::String);
+            coverage.entry("changed").or_insert(since);
+        }
+        if !coverage.is_empty() {
+            set("coverage", coverage.into());
+        }
         if let Some(address) = &self.inspect_brk {
             set(
                 "inspectBrk",
@@ -192,6 +230,156 @@ impl Options {
         }
         options
     }
+
+    /// `--reporter` takes the place of the reporters in the config, as in Vitest.
+    fn reports(&self, config: Reports) -> Reports {
+        // The same as `PRINTERS` in `reports.mjs`. milon prints by itself.
+        const PRINTERS: [&str; 11] = [
+            "default",
+            "basic",
+            "verbose",
+            "dot",
+            "tree",
+            "minimal",
+            "agent",
+            "tap",
+            "tap-flat",
+            "hanging-process",
+            "github-actions",
+        ];
+        let mut reports = config;
+        if !self.reporter.is_empty() {
+            let mut names = self.reporter.clone();
+            names.retain(|name| !PRINTERS.contains(&name.as_str()));
+            reports = Reports {
+                junit: None,
+                ignored: names,
+            };
+        }
+        if let Some(file) = &self.output_file
+            && (reports.junit.is_some() || reports.ignored.iter().any(|it| it == "junit"))
+        {
+            reports.junit = Some(file.to_string_lossy().into_owned());
+        }
+        if self.junit.is_some() || reports.junit.is_some() {
+            reports.ignored.retain(|name| name != "junit");
+        }
+        reports
+    }
+}
+
+/// Reads the flags, also in the ways that Vitest takes them and clap does not.
+fn parse() -> Args {
+    let all: Vec<_> = std::env::args_os().collect();
+    let (mut words, mut coverage) = take_coverage(all.clone());
+    let mut args = parse_words(&words);
+    // `milon --root x run`
+    if let (None, Some(name)) = (&args.command, args.options.filters.first())
+        && ["run", "related"].contains(&name.as_str())
+        && !words.iter().any(|word| word == "--")
+        && let Some(index) = words.iter().skip(1).position(|word| word == name.as_str())
+    {
+        let command = words.remove(index + 1);
+        words.insert(1, command);
+        args = parse_words(&words);
+    }
+    let options = match &mut args.command {
+        Some(Mode::Run(options) | Mode::Related(options)) => options,
+        // It has no such flags, and says so.
+        Some(Mode::Merge(_)) => return parse_words(&all),
+        None => &mut args.options,
+    };
+    if coverage.get("enabled") == Some(&true.into()) {
+        // The same as `--coverage`, which only the process of the report needs to know.
+        coverage.remove("enabled");
+        options.coverage = true;
+    }
+    options.coverage_options = coverage;
+    args
+}
+
+fn parse_words(words: &[OsString]) -> Args {
+    Args::try_parse_from(words).unwrap_or_else(|error| {
+        if error.kind() == ErrorKind::UnknownArgument {
+            let _ = error.print();
+            eprintln!(
+                "\nWhen it is a flag of Vitest, set it in the config of the project instead."
+            );
+            std::process::exit(EXIT_COULD_NOT_RUN.into());
+        }
+        error.exit()
+    })
+}
+
+/// Takes `--coverage.name=value` out, because there are too many names to list.
+fn take_coverage(words: Vec<OsString>) -> (Vec<OsString>, Map<String, Value>) {
+    /// These need no value. After any other name, the next word is one.
+    const SWITCHES: [&str; 11] = [
+        "enabled",
+        "clean",
+        "cleanOnRerun",
+        "reportOnFailure",
+        "allowExternal",
+        "skipFull",
+        "excludeAfterRemap",
+        "changed",
+        "thresholds.100",
+        "thresholds.perFile",
+        "thresholds.autoUpdate",
+    ];
+    /// Vitest expects a list here, also of one.
+    const LISTS: [&str; 4] = ["include", "exclude", "reporter", "ignoreClassMethods"];
+    let mut left = Vec::new();
+    let mut coverage = Map::new();
+    let mut words = words.into_iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            left.push(word);
+            left.extend(words);
+            break;
+        }
+        let Some(option) = word.to_str().and_then(|it| it.strip_prefix("--coverage.")) else {
+            left.push(word);
+            continue;
+        };
+        let (name, value) = match option.split_once('=') {
+            Some((name, value)) => (name, value.to_owned()),
+            None if SWITCHES.contains(&option) => (option, "true".to_owned()),
+            None => {
+                let value = words.next().unwrap_or_default();
+                (option, value.to_string_lossy().into_owned())
+            }
+        };
+        let value = match value.as_str() {
+            "true" => true.into(),
+            "false" => false.into(),
+            text => text
+                .parse::<serde_json::Number>()
+                .map_or(text.into(), Value::Number),
+        };
+        let (group, name) = match name.split_once('.') {
+            Some((group, name)) => {
+                let group = coverage
+                    .entry(group)
+                    .or_insert_with(|| Map::new().into())
+                    .as_object_mut();
+                (group, name)
+            }
+            None => (Some(&mut coverage), name),
+        };
+        let Some(group) = group else { continue };
+        // Given twice, it is a list.
+        match group.get_mut(name) {
+            Some(Value::Array(values)) => values.push(value),
+            Some(first) => *first = Value::Array(vec![first.take(), value]),
+            None => {
+                let list = LISTS.contains(&name);
+                let value = if list { vec![value].into() } else { value };
+                group.insert(name.to_owned(), value);
+            }
+        }
+    }
+    (left, coverage)
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
@@ -217,7 +405,7 @@ const EXIT_INTERRUPTED: u8 = 130;
 const SLOW_TEARDOWN: Duration = Duration::from_secs(5);
 
 fn main() -> ExitCode {
-    let args = Args::parse();
+    let args = parse();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -347,10 +535,9 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
 
         match event {
             Event::Ready { reports, .. } => {
+                let reports = args.reports(reports);
                 for name in &reports.ignored {
-                    if name != "junit" || junit.is_none() {
-                        report::ignored(name);
-                    }
+                    report::ignored(name);
                 }
                 junit = junit.or(reports.junit.map(PathBuf::from));
                 let command = Command::Run {

@@ -8,6 +8,7 @@ mod config;
 mod expand;
 mod glob;
 mod graph;
+mod mocks;
 mod pack;
 mod probe;
 mod resolve;
@@ -80,23 +81,13 @@ pub async fn merge_coverage(
     mut say: impl FnMut(Event),
 ) -> Result<bool, String> {
     let root = real_path(root).map_err(|error| error.to_string())?;
-    let vitest = resolve::PackageResolver::default()
-        .resolve(
-            &root.join("x.js"),
-            transform::Request::Import,
-            "vitest/node",
-        )
-        .ok_or_else(|| format!("Vitest is not installed in {}", root.display()))?;
-    let vitest = Path::new(&vitest).ancestors().nth(2).unwrap_or(&root);
     let (sender, mut replies) = mpsc::unbounded_channel();
-    let started =
-        worker::script(&probe::cache_folder(&root), worker::COVERAGE).and_then(|script| {
-            let kind = (0, "helper".to_owned());
-            worker::Worker::start(1, kind, &root, &[], false, &script, &sender)
-        });
+    let started = worker::helper(&probe::cache_folder(&root), "coverage.mjs").and_then(|script| {
+        let kind = (0, "helper".to_owned());
+        worker::Worker::start(1, kind, &root, &worker::Node::default(), &script, &sender)
+    });
     let reporter = started.map_err(|error| format!("could not start Node.js: {error}"))?;
     reporter.send(&worker::Order::Prepare {
-        vitest: glob::slashes(vitest),
         options,
         merge: Some(files),
     });

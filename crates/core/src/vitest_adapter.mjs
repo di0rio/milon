@@ -6,7 +6,7 @@ import { dirname, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
-import { stripVTControlCharacters } from 'node:util'
+import { inspect, stripVTControlCharacters } from 'node:util'
 
 const PROTOCOL_VERSION = 1
 const OLDEST_VITEST = 3
@@ -31,6 +31,8 @@ const root = process.cwd()
 const toPath = file => relative(root, file).replaceAll('\\', '/')
 // Test names and messages are printed on a terminal, so they must not control it.
 const clean = value => stripVTControlCharacters(String(value ?? ''))
+// A test can throw any object, and `String` fails for the copies that Vitest makes of them.
+const describe = value => (typeof value === 'object' && value ? inspect(value, { breakLength: Infinity }).replaceAll('[Object: null prototype] ', '') : value)
 
 const fileId = (project, moduleId) => ({
   path: toPath(moduleId),
@@ -38,15 +40,19 @@ const fileId = (project, moduleId) => ({
 })
 
 function toError(error) {
-  let message = clean(error?.message ?? error)
-  for (let cause = error?.cause; cause; cause = cause.cause) {
-    message += `\nCaused by: ${clean(cause.message ?? cause)}`
+  // Vitest adds `stacks` to what the test threw.
+  const { stacks = [], ...thrown } = error ?? {}
+  let message = clean(describe(error?.message ?? (typeof error === 'object' ? thrown : error)))
+  const seen = new Set([error])
+  for (let cause = error?.cause; cause && !seen.has(cause); cause = cause.cause) {
+    seen.add(cause)
+    message += `\nCaused by: ${clean(describe(cause.message ?? cause))}`
   }
   return {
     name: clean(error?.name ?? 'Error'),
     message,
     diff: error?.diff ? clean(error.diff) : null,
-    stack: (error?.stacks ?? []).map(({ file, line, column }) => ({ path: toPath(file), line, column })),
+    stack: stacks.map(({ file, line, column }) => ({ path: toPath(file), line, column })),
   }
 }
 
@@ -382,7 +388,7 @@ try {
   // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
   vitest = await createVitest(
     'test',
-    { root, watch, ...options, ...(bail !== null && { bail }), ...(coverage && { coverage: { enabled: true } }) },
+    { root, watch, ...options, ...(bail !== null && { bail }), ...(coverage && { coverage: { ...options.coverage, enabled: true } }) },
     { plugins: [replaceReporters(reporter)] },
     { stdout: logStream('stdout'), stderr: logStream('stderr') },
   )

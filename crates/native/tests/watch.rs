@@ -340,3 +340,50 @@ export default { plugins: [{ name: 'stuck', transform() {
     drop(engine);
     assert!(nix::sys::signal::kill(pid, None).is_err());
 }
+
+#[tokio::test]
+async fn a_file_that_decides_everything_runs_every_test() {
+    let config =
+        "export default { test: { forceRerunTriggers: ['**/package.json', '**/data/*.txt'] } }\n";
+    let project = Project::new(
+        "triggers",
+        &[
+            ("vitest.config.mjs", config),
+            ("package.json", "{}\n"),
+            ("data/a.txt", "1\n"),
+            ("a.test.ts", PASSES),
+            ("b.test.ts", PASSES),
+        ],
+    );
+    let mut engine = milon_native::start(&project.0, watching());
+    engine.commands.send(run(&[])).unwrap();
+    assert_eq!(outcome(&mut engine).await, Outcome::Passed);
+    for file in ["package.json", "data/a.txt"] {
+        project.write(file, "{ }\n");
+        let files = next(&mut engine).await.1;
+        assert_eq!(files, ["a.test.ts", "b.test.ts"], "{file}");
+    }
+}
+
+/// Only Vitest can call the functions of `watchTriggerPatterns`.
+#[tokio::test]
+async fn a_config_that_chooses_the_tests_of_a_change_needs_vitest() {
+    let config = "export default { test: { watchTriggerPatterns: [{ pattern: /x/, testsToRun: () => 'a.test.ts' }] } }\n";
+    let project = Project::new(
+        "trigger-patterns",
+        &[("vitest.config.mjs", config), ("a.test.ts", PASSES)],
+    );
+    let mut engine = milon_native::start(&project.0, watching());
+    let _ = engine.commands.send(run(&[]));
+    let reason = async {
+        loop {
+            match engine.outputs.recv().await {
+                Some(Output::Unsupported(reason)) => return reason,
+                Some(_) => {}
+                None => panic!("the engine ended"),
+            }
+        }
+    };
+    let reason = tokio::time::timeout(Duration::from_secs(30), reason).await;
+    assert_eq!(reason.unwrap(), "watchTriggerPatterns");
+}
