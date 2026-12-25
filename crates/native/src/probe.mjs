@@ -4,6 +4,7 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { stripVTControlCharacters } from 'node:util'
 import { serialize } from 'node:v8'
 
 process.execArgv = []
@@ -169,6 +170,9 @@ function jsxOptions({ oxc, esbuild }) {
   return { runtime: runtime ?? null, default_runtime, import_source: importSource ?? null, pragma: pragma ?? null, pragma_frag: pragmaFrag ?? null }
 }
 
+// Set when Vitest itself refuses the config. Other errors can be mistakes of this script.
+let refused = false
+
 try {
   const { BaseSequencer, createVitest, version } = await import('vitest/node')
   const [major, minor] = version.split('.').map(Number)
@@ -176,7 +180,10 @@ try {
   if (major < 4 || (major === 4 && minor < 1)) {
     write({ unsupported: `Vitest ${version}` })
   } else {
-    const vitest = await createVitest('test', { root, watch: false, ...options }, { plugins: [replaceReporters({})] })
+    const vitest = await createVitest('test', { root, watch: false, ...options }, { plugins: [replaceReporters({})] }).catch(error => {
+      refused = true
+      throw error
+    })
     const projects = []
     let unsupported
     // Before Vitest 5, projects inside the root config do not name its file.
@@ -243,5 +250,6 @@ try {
     write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, coverage_blocker: coverageBlocker(vitest.config.coverage), fills_lines: await fillsLines(vitestRoot), reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, silent, filters_logs: typeof vitest.config.onConsoleLog === 'function', seed: mixes ? seed : null, shuffles_files: shuffles, projects, unsupported: unsupported ?? null })
   }
 } catch (error) {
-  write({ broken: `a config that Vitest could not load here (${error.message})` })
+  if (refused) write({ invalid: stripVTControlCharacters(String(error?.message ?? error)) })
+  else write({ broken: `a config that Vitest could not load here (${error.message})` })
 }

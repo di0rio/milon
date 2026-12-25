@@ -119,9 +119,8 @@ fn header<'a>(app: &App, context: &Context) -> Line<'a> {
         Phase::Running => {
             let progress = format!("{} of {}", run.run_done, plural(run.run_total, "file"));
             let mut spans = lead(context.spinner(), t.text, progress);
-            let failed = app.failure_count();
-            if failed > 0 {
-                spans.extend([gap(), Span::styled(format!("{failed} failed"), t.failed)]);
+            for broken in app.broken() {
+                spans.extend([gap(), Span::styled(broken, t.failed)]);
             }
             if counts.passed > 0 {
                 spans.extend([
@@ -140,14 +139,13 @@ fn header<'a>(app: &App, context: &Context) -> Line<'a> {
             let (status, _) = app.outcome();
             let (glyph, style) = context.status(status);
             let text = match status {
-                Status::Failed => format!("{} failed", app.failure_count()),
+                // A missed coverage threshold fails a run where nothing is broken.
+                Status::Failed if !app.is_failing() => "Run failed".into(),
+                Status::Failed => app.broken().join("  "),
                 Status::Passed => "All passed".into(),
                 Status::Skipped => app.not_run().unwrap_or_else(|| "Stopped".into()),
             };
-            let rest = summary(milon_core::state::Counts {
-                failed: 0,
-                ..counts
-            });
+            let rest = summary(vec![], counts);
             let mut spans = lead(glyph, style, text);
             if counts.passed + counts.skipped + counts.flaky > 0 || status != Status::Failed {
                 spans.extend([gap(), Span::styled(rest, t.muted)]);
@@ -191,7 +189,7 @@ fn row<'a>(app: &App, context: &Context, key: &Key, selected: bool, width: usize
         ]);
     }
 
-    let (glyph, style) = match file.phase {
+    let (glyph, style) = match app.phase(&key.file, file) {
         FilePhase::Queued => (mark::QUEUED, t.muted),
         FilePhase::Running => (context.spinner(), t.text),
         FilePhase::Finished(Status::Passed) if file.tests.iter().any(|test| test.flaky) => {
@@ -221,7 +219,11 @@ fn row<'a>(app: &App, context: &Context, key: &Key, selected: bool, width: usize
     let path = fit_path(&name, room);
     // A file that broke outside its tests has no row below it to say why.
     let left = room.saturating_sub(Span::raw(path.as_str()).width() + 2);
-    let why = match file.errors.first() {
+    let why = match file
+        .errors
+        .first()
+        .or_else(|| app.unhandled(&key.file).next())
+    {
         Some(error) if left > 8 => format!("  {}", fit(first_line(error), left)),
         _ => String::new(),
     };
@@ -349,6 +351,16 @@ fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
     };
     for error in file.errors.iter().filter(|_| one.is_none()) {
         lines.push(Line::default());
+        lines.extend(explain(context, error));
+    }
+    for error in app.unhandled(&key.file).filter(|_| one.is_none()) {
+        lines.extend([
+            Line::default(),
+            Line::styled(
+                "Unhandled error while this file was running. It may not come from it.",
+                t.muted,
+            ),
+        ]);
         lines.extend(explain(context, error));
     }
     for test in failing {
@@ -563,10 +575,10 @@ fn slowest<'a>(app: &App, t: &Theme, width: usize) -> Vec<Line<'a>> {
 }
 
 fn output<'a>(app: &App, t: &Theme) -> Vec<Line<'a>> {
-    let mut lines = vec![
-        Line::styled("Printed outside any test file", t.heading),
-        Line::default(),
-    ];
+    let mut lines = vec![];
+    if !app.run.errors.is_empty() {
+        lines.extend([Line::styled("Unhandled errors", t.heading), Line::default()]);
+    }
     for UnhandledError { path, error } in &app.run.errors {
         if let Some(path) = path {
             lines.push(Line::styled(format!("While {path} was running"), t.muted));
@@ -577,6 +589,12 @@ fn output<'a>(app: &App, t: &Theme) -> Vec<Line<'a>> {
         ));
         lines.extend(error.stack.iter().map(|at| place(at, t.text)));
         lines.push(Line::default());
+    }
+    if !app.run.logs.is_empty() || app.run.errors.is_empty() {
+        lines.extend([
+            Line::styled("Printed outside any test file", t.heading),
+            Line::default(),
+        ]);
     }
     if app.run.logs.is_empty() && app.run.errors.is_empty() {
         lines.push(Line::styled("Nothing.", t.muted));
@@ -669,4 +687,81 @@ fn wrap<'a>(line: &Line<'a>, width: usize) -> Vec<Line<'a>> {
         }
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use milon_protocol::{Event, Outcome, Timings};
+
+    use super::*;
+    use crate::theme::{Background, Colors};
+
+    /// `a.test.ts` passed, and an error was thrown outside its tests.
+    fn thrown_late() -> (App, FileId) {
+        let id = FileId {
+            path: "a.test.ts".into(),
+            project: None,
+        };
+        let mut app = App::default();
+        app.on_event(Event::RunStarted {
+            files: vec![id.clone()],
+            complete: true,
+            joins: false,
+        });
+        app.on_event(Event::FileFinished {
+            file: id.clone(),
+            status: Status::Passed,
+            errors: vec![],
+            timings: Timings::default(),
+            obsolete: vec![],
+        });
+        app.on_event(Event::RunFinished {
+            outcome: Outcome::Failed,
+            duration_ms: 5.0,
+            errors: vec![UnhandledError {
+                path: Some(id.path.clone()),
+                error: TestError {
+                    name: "Error".into(),
+                    message: "thrown too late".into(),
+                    diff: None,
+                    stack: vec![],
+                },
+            }],
+        });
+        (app, id)
+    }
+
+    fn text(lines: &[Line]) -> String {
+        let lines: Vec<_> = lines.iter().map(Line::to_string).collect();
+        lines.join("\n")
+    }
+
+    #[test]
+    fn an_unhandled_error_tells_the_same_story_everywhere() {
+        let (app, file) = thrown_late();
+        let theme = Theme::new(Background::Dark, Colors::None);
+        let running_for = HashMap::new();
+        let context = Context {
+            theme: &theme,
+            root: Path::new("."),
+            elapsed: Duration::ZERO,
+            running_for: &running_for,
+        };
+        let key = Key { file, test: None };
+
+        let header = header(&app, &context).to_string();
+        assert!(header.starts_with("✗ 1 error  "), "{header}");
+        assert!(!header.contains("failed"), "{header}");
+
+        let row = row(&app, &context, &key, false, 80).to_string();
+        assert!(row.contains("✗ a.test.ts  thrown too late"), "{row}");
+
+        let detail = text(&detail(&app, &context, &key));
+        assert!(detail.contains("It may not come from it."), "{detail}");
+        assert!(detail.contains("Error: thrown too late"), "{detail}");
+
+        let output = text(&output(&app, &theme));
+        assert!(output.starts_with("Unhandled errors"), "{output}");
+        assert!(!output.contains("Printed outside"), "{output}");
+    }
 }

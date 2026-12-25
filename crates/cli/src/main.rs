@@ -282,8 +282,8 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
 
 async fn open(options: Options) -> Result<u8, String> {
     let app = App::new(options.filters.clone(), options.test_name.clone());
-    milon_tui::run(|| start(&options, true), &options.root, app).await?;
-    Ok(0)
+    let interrupted = milon_tui::run(|| start(&options, true), &options.root, app).await?;
+    Ok(if interrupted { EXIT_INTERRUPTED } else { 0 })
 }
 
 /// With `related`, the filters are files, and the tests that load one of them run.

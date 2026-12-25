@@ -19,7 +19,7 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::{config::Silent, graph::Module, pack};
+use crate::{config::Silent, graph::Module, pack, probe};
 
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -208,7 +208,7 @@ pub fn script(cache: &Path, code: &str) -> io::Result<PathBuf> {
     let path = cache.join(format!("worker-{:016x}.mjs", hasher.finish()));
     // Node.js runs this file, so its name alone is not enough.
     if !std::fs::read(&path).is_ok_and(|old| old == code.as_bytes()) {
-        std::fs::create_dir_all(cache)?;
+        probe::create_folder(cache)?;
         pack::write(&path, code.as_bytes())?;
     }
     Ok(path)

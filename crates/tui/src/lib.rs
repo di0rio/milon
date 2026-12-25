@@ -24,7 +24,7 @@ use ratatui::{
     crossterm::{
         event::{self, Event as Input, KeyEventKind},
         execute,
-        terminal::{EnterAlternateScreen, LeaveAlternateScreen},
+        terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode},
     },
     text::{Line, Span},
 };
@@ -42,14 +42,15 @@ const STOP_GRACE: Duration = Duration::from_secs(3);
 /// When to say why milon did not end yet.
 const SLOW_EXIT: Duration = Duration::from_secs(1);
 
-/// Runs until the user leaves. `Err` is a message for the user.
+/// Runs until the user leaves. `true` means that Ctrl-C or a signal ended it, not `/quit`.
+/// `Err` is a message for the user.
 ///
 /// `start` can be called again, to replace an engine that does not react.
 pub async fn run(
     start: impl Fn() -> Result<Engine, String>,
     root: &Path,
     app: App,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let engine = start()?;
     // Before raw mode and before the input thread, which would swallow the answer.
     let background = match theme_mode(QueryOptions::default()) {
@@ -121,12 +122,13 @@ impl Session<'_> {
         &mut self,
         mut engine: Engine,
         start: impl Fn() -> Result<Engine, String>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let mut inputs = read_input();
         let mut terminated = pin!(terminated());
         let mut drawn = Instant::now();
         let mut changed = true;
         let mut leaving = false;
+        let mut interrupted = false;
         let mut explain_at = None::<Instant>;
         loop {
             let still = matches!(self.app.run.phase, Phase::Finished { .. });
@@ -136,7 +138,7 @@ impl Session<'_> {
                 biased;
                 () = async { sleep_until(stop_by.unwrap().into()).await }, if stop_by.is_some() => {
                     if leaving {
-                        return Ok(());
+                        return Ok(interrupted);
                     }
                     self.stop_by = None;
                     engine = start()?;
@@ -149,7 +151,7 @@ impl Session<'_> {
                     changed = false;
                     continue;
                 }
-                () = &mut terminated => return Ok(()),
+                () = &mut terminated => return Ok(true),
                 () = async { sleep_until(explain_at.unwrap().into()).await }, if explain_at.is_some() => {
                     explain_at = None;
                     Some(Effect::Warn(milon_core::text::STILL_FINISHING.to_owned()))
@@ -162,7 +164,7 @@ impl Session<'_> {
                 },
                 event = engine.next_event() => match event {
                     Some(event) => self.on_event(event),
-                    None if leaving => return Ok(()),
+                    None if leaving => return Ok(interrupted),
                     None => return Err(self.engine_stopped()),
                 },
             };
@@ -182,9 +184,12 @@ impl Session<'_> {
                     .history
                     .push(Line::styled(format!("- {message}"), self.theme.muted)),
                 Some(Effect::Fail(message)) => return Err(message),
-                Some(Effect::Quit) if leaving => return Ok(()),
-                // The teardown of `globalSetup` can have containers to stop.
-                Some(Effect::Quit) => {
+                Some(quit @ (Effect::Quit | Effect::Interrupt)) => {
+                    interrupted |= quit == Effect::Interrupt;
+                    if leaving {
+                        return Ok(interrupted);
+                    }
+                    // The teardown of `globalSetup` can have containers to stop.
                     leaving = true;
                     explain_at = Some(Instant::now() + SLOW_EXIT);
                     engine.request_shutdown().await;
@@ -234,9 +239,9 @@ impl Session<'_> {
             }
         } else if self.reader.is_none() {
             execute!(stdout(), EnterAlternateScreen)?;
-            let mut reader = Terminal::new(CrosstermBackend::new(stdout()))?;
-            reader.clear()?;
-            self.reader = Some(reader);
+            let reader = Terminal::new(CrosstermBackend::new(stdout()))?;
+            // Kept before anything else can fail, so that `close` knows where it is.
+            self.reader.insert(reader).clear()?;
         }
 
         let running_for = self
@@ -302,12 +307,17 @@ impl Session<'_> {
     fn close(mut self) {
         self.remember_outcome();
         self.app.screen = Screen::List;
+        // Before the cursor is placed, and even when `draw` cannot.
+        let _ = self.close_reader();
         let _ = self.draw();
         let _ = self.terminal.clear();
         // The cursor was in the input. The shell prompt belongs where the live area began.
         let top = self.terminal.get_frame().area().as_position();
         let _ = self.terminal.set_cursor_position(top);
-        ratatui::restore();
+        // Not `ratatui::restore`: it always leaves the alternate screen, and terminals such
+        // as tmux then jump back to where the cursor was when a view was last opened.
+        let _ = disable_raw_mode();
+        let _ = self.terminal.show_cursor();
     }
 }
 

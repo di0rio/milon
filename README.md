@@ -121,7 +121,7 @@ If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milo
 | `Tab` | run that file again |
 | `/` | commands: `all`, `failed`, `slow`, `output`, `update`, `stop`, `quit` |
 | `Esc` | clear or go back |
-| `Ctrl-C` | quit, after the teardown of `globalSetup`. Press it again to quit at once |
+| `Ctrl-C` | quit with exit code `130`, after the teardown of `globalSetup`. Press it again to quit at once |
 
 A test that never ends does not lock milon. `/stop` replaces the engine after 3 seconds and names the file.
 
@@ -163,7 +163,7 @@ On macOS the folder is `~/Library/Caches/milon`, and on Windows `~/AppData/Local
 | `0` | passed |
 | `1` | tests failed, or coverage is below its threshold |
 | `2` | could not run |
-| `130` | interrupted |
+| `130` | interrupted, also with `Ctrl-C` in the interface |
 
 ## How it works
 

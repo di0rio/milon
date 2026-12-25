@@ -64,6 +64,7 @@ fn filters_by_file_and_test_name() {
             text.contains("Tests  1 passed, 2 skipped"),
             "{engine} {text}"
         );
+        assert!(text.contains(" 3 tests, 2 skipped "), "{engine} {text}");
     }
 }
 
@@ -393,7 +394,13 @@ fn unhandled_error_fails_a_run_whose_tests_passed() {
     for engine in ENGINES {
         let output = milon("unhandled-error", &[engine]);
         assert_eq!(output.status.code(), Some(1), "{engine}");
-        assert!(stdout(&output).contains("thrown too late"), "{engine}");
+        let text = stdout(&output);
+        assert!(text.contains("thrown too late"), "{engine} {text}");
+        assert!(
+            text.contains("Unhandled error while late.test.ts was running"),
+            "{engine} {text}"
+        );
+        assert!(text.contains("Errors  1"), "{engine} {text}");
     }
 }
 
@@ -2114,4 +2121,27 @@ fn a_merge_knows_what_failed() {
     assert_eq!(output.status.code(), Some(1), "{text}");
     assert!(text.contains("Files  1 failed, 1 passed"), "{text}");
     assert!(text.contains("Error: broken"), "{text}");
+}
+
+#[test]
+fn a_config_that_does_not_load_is_reported_once() {
+    // Each Vite words a syntax error in its own way, but all of them say that the build failed.
+    for (name, config, said) in [
+        ("config-syntax", "export default {\n", "Build failed"),
+        (
+            "config-throws",
+            "throw new Error('no config today')\n",
+            "no config today",
+        ),
+    ] {
+        let it = project(name, &[("vitest.config.mjs", config)]);
+        let output = milon(&it.0, &[]);
+        let errors = stderr(&output);
+        let text = stdout(&output) + &errors;
+        assert_eq!(output.status.code(), Some(2), "{name} {text}");
+        assert!(!errors.contains("own engine"), "{name} {errors}");
+        let start = "error: Vitest could not start:";
+        assert_eq!(errors.matches(start).count(), 1, "{name} {errors}");
+        assert_eq!(text.matches(said).count(), 1, "{name} {text}");
+    }
 }
