@@ -1,0 +1,69 @@
+# Where milon and Vitest still differ
+
+milon's engine runs no code of Vitest. This list says what it does not do yet, or does in another way. It was made by comparing both engines on Windows with Vitest 5.1.2 and 4.1.0.
+
+When you fix or find a difference, change this file and add a case to `fixtures/parity`.
+
+## Runs in Vitest's own engine
+
+milon says the reason and starts Vitest, which must then be installed. Ordered by how many projects it reaches.
+
+| What | Notes |
+|---|---|
+| Type tests (`typecheck.enabled`) | The whole project goes to Vitest, also its normal tests. 2 of the 5 open source projects below |
+| Browser mode | |
+| `isolate: false` | |
+| Benchmarks | |
+| A custom environment, `runner`, `snapshotEnvironment`, `resolveSnapshotPath` or `sequence.sequencer` | They are written for the engine of Vitest |
+| A pool other than `forks` and `threads` | `vmThreads`, `vmForks` and custom ones |
+| Coverage with Istanbul or another provider | |
+| `coverage.autoAttachSubprocess`, and `coverage.changed` with a `vcsProvider` of its own | |
+| `onUnhandledError`, and an `onConsoleLog` that reads the test | |
+| `server.deps.external`, `deps.interopDefault: false`, `injectCjsGlobals: false`, `experimental.viteModuleRunner: false` | |
+| `watchTriggerPatterns` while it watches | |
+| A `globalSetup` that changes the config, uses `onTestsRerun`, or a part of the project that milon does not have | |
+| Vitest older than 4.1 | |
+
+## Missing
+
+- `toBeFasterThan` and `toBeSlowerThan`, which only make sense in benchmarks.
+- Domain snapshots.
+- Packages that load the real Vitest by themselves, such as `@vitest/web-worker`.
+- `import { EvaluatedModules } from 'vitest'`.
+- Without the package `vitest`: `vitest/config` inside a test file, and in a config with Node.js older than 22.15. Coverage needs `@vitest/coverage-v8`, because its Istanbul libraries make the report.
+- Reporters of Vitest. milon writes JUnit and its own text.
+
+## Different, and seldom noticed
+
+- A cleanup that fails in a fixture of the worker fails the run. Vitest can lose that error.
+- When an `aroundEach` or `aroundAll` hook returns without waiting for `runTest()` or `runSuite()`, milon waits and gives the real result. Vitest leaves the test as pending, and the run passes even when the test fails later.
+- With more parts in `--shard` than test files, milon fails only the parts without a file. Vitest fails all of them.
+- Vitest 4.1 throws for `Date()` without `new` after `vi.setSystemTime()`. milon gives the text, as Vitest 5 does.
+- With Vitest 4.1 and a config in a folder above, a relative `setupFiles` is only searched from the folder of the run. The run fails and names the file.
+- Under an AI agent, Vitest 5 prints a shorter coverage table. milon prints the usual one.
+- `import * as it` of a package lists its names in another order and without `module.exports`, and a JSON file also gives names such as `b-c`.
+- The stack of an error inside a package shows a place in milon's script of all packages.
+
+## Same result, other words
+
+- Errors of the compiler, such as wrong syntax, and the column of an import that does not exist.
+- Messages have no colours, because the interface adds its own.
+- With Vitest 4.1, texts follow Vitest 5: diffs of `expect.arrayContaining` and other matchers of this kind, values cut after 40 characters, and names such as `TestTimeoutError`. Titles of `test.each` follow 4.1, because filters and snapshots use them.
+
+## How it was compared
+
+- `fixtures/parity` has 307 results in both engines, and `cargo test` compares them. The CI does it with both versions of Vitest. With 4.1 it compares results and not texts.
+- The same project in a folder without the package `vitest` gives the same results, except for the test file that imports `vitest/config`.
+- Five open source projects, on 25 December 2026. Every test had the same status in both engines.
+
+| Project | Vitest | Passed | Skipped | Failed in both |
+|---|---|---|---|---|
+| ufo | 4.1.5 | 489 | 0 | 0 |
+| zustand | 5.1.2 | 298 | 0 | 0 |
+| h3 | 5.1.2 | 3,551 | 81 | 0 |
+| pinia | 5.1.2 | 294 | 5 | 2 |
+| hono | 5.0.1 | 6,873 | 105 | 13 |
+
+Type tests were turned off in h3 and pinia, because with them the whole project runs in Vitest. The tests that fail do so on Windows: they make links without the permission for it, or compare paths with `/`.
+
+Not compared: Linux and macOS for these five projects, and browsers.

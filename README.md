@@ -23,7 +23,7 @@ Rust engine · 2x to 3x faster than `vitest run` on most projects we measured ·
 
 milon shows your tests in the terminal panel of Cursor, VS Code or Zed. It takes a few lines at the bottom, puts what broke at the top of the list, and opens the diff when you press Enter.
 
-Its engine is written in Rust and runs your tests with the `vi`, `expect` and snapshots of the Vitest in your project, so your tests and config stay as they are. It needs Vitest 3 or newer and Node.js 22.12 or newer.
+Its engine is written in Rust and has its own `vi`, `expect`, mocks, snapshots and coverage report, made to give the same results as Vitest 4.1 and 5. Your tests and config stay as they are. It needs Node.js 22.12 or newer and the Vite of your project.
 
 Personal, open-source project (MIT, see [LICENSE](LICENSE)). milon is not affiliated with the Vitest team.
 
@@ -92,7 +92,7 @@ Or install it for every project:
 | pnpm | `pnpm add -g milon-cli` |
 | Bun | `bun add -g milon-cli` |
 
-It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64). The right binary is already in the package, so you do not need Rust. Node.js must be installed, also when you use Bun, because Vitest runs in it.
+It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64). The right binary is already in the package, so you do not need Rust. Node.js must be installed, also when you use Bun, because the tests run in it.
 
 ## Use it
 
@@ -109,7 +109,9 @@ milon --inspect-brk   # one file at a time, and waits for your debugger
 milon related src/cart.ts   # runs once, only the tests that load the file
 ```
 
-`milon --help` lists the rest: `--config`, `--exclude`, `--tags-filter`, `--max-workers`, `--test-timeout`, `--retry`, `--silent` and `--pass-with-no-tests`. They win over the config.
+`milon --help` lists the rest: `--config`, `--exclude`, `--tags-filter`, `--max-workers`, `--test-timeout`, `--retry`, `--silent`, `--environment` and `--pass-with-no-tests`. They win over the config.
+
+A script that calls `vitest` also works with `milon`, because it takes `--run`, `--watch=false`, `--testNamePattern`, `--reporter`, `--outputFile` and `--coverage.*` too.
 
 If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milon-cli button`, `pnpm milon button`, `bunx milon-cli button`. `npx` and `bunx` look for a package with the name you type, so there it is `milon-cli`.
 
@@ -133,7 +135,7 @@ In GitHub Actions, failures also show up next to the code of the pull request.
 
 For the test page of your CI, `milon run --junit report.xml` writes a JUnit report. Without the flag, it goes where your config says: the `outputFile` of the `junit` reporter, or `test.outputFile`. The other options of that reporter are not read.
 
-`milon run --changed` runs only the tests that load a file you did not commit yet, and `--changed=origin/main` also counts the commits of your branch. Everything runs when the config, a lockfile, a `package.json`, a `tsconfig` or an `.env` file changed. In CI, the checkout needs the history: `fetch-depth: 0` in `actions/checkout`.
+`milon run --changed` runs only the tests that load a file you did not commit yet, and `--changed=origin/main` also counts the commits of your branch. Everything runs when the config, a lockfile, a `package.json`, a `tsconfig`, an `.env` file or a file in `forceRerunTriggers` changed. With `--coverage`, the report has only the changed files, as in Vitest. In CI, the checkout needs the history: `fetch-depth: 0` in `actions/checkout`.
 
 To split a run between machines, give each one a part: `milon run --shard 1/3`, `2/3` and `3/3`. Together they run every file once. The files are divided like in Vitest, by name and not by how long they take.
 
@@ -169,7 +171,7 @@ On macOS the folder is `~/Library/Caches/milon`, and on Windows `~/AppData/Local
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset=".github/assets/milon-how-it-works-light.svg">
-  <img src=".github/assets/milon-how-it-works-dark.svg" alt="milon is one Rust binary that finds, compiles and schedules the tests and shows the results. It sends files to warm Node.js processes, which run them with the vi, expect and snapshots of the project's Vitest and send back what passed and failed." width="100%">
+  <img src=".github/assets/milon-how-it-works-dark.svg" alt="milon is one Rust binary that finds, compiles and schedules the tests and shows the results. It sends files to warm Node.js processes, which run them with milon's own vi, expect and snapshots and send back what passed and failed." width="100%">
 </picture>
 
 Rust finds the test files, compiles TypeScript and JSX, follows the imports, keeps the result in a cache, decides what runs where and watches for changes. Node.js only runs the compiled code, in processes that stay warm. Every test file still gets its own modules, globals and page, so nothing passes from one to the next.
@@ -193,11 +195,13 @@ Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 thre
 
 ### What still runs in Vitest
 
-milon switches to Vitest's own engine and says why when a project uses browser mode, type tests, benchmarks, `isolate: false`, a pool other than `forks` and `threads`, a custom environment, a custom `sequence.sequencer`, `server.deps.external`, coverage with a provider other than V8, or a Vitest older than 4.1. `--engine vitest` forces it.
+milon switches to Vitest's own engine and says why when a project uses browser mode, type tests, benchmarks, `isolate: false`, a pool other than `forks` and `threads`, a custom environment, a custom `runner` or `sequence.sequencer`, `server.deps.external`, `watchTriggerPatterns` while it watches, projects with different `ssr.resolve.conditions`, coverage with a provider other than V8, or a Vitest older than 4.1. `--engine vitest` forces it.
+
+This is the only part that needs the package `vitest`. Without it, milon still runs the other projects, by the rules of Vitest 5. A config that imports `vitest/config` then needs Node.js 22.15 or newer. The [list of differences](docs/gaps.md) says what else is missing.
 
 When the config has several projects and only some need that, the others stay in milon's engine. All of them go to Vitest when they have to wait for each other or share something: `groupOrder`, a limit in `maxWorkers`, a random order, a `globalSetup`, `--coverage`, `--shard`, `--bail` or `--inspect-brk`.
 
-Vitest's reporters do not run in milon. A JUnit report is written by milon itself, and it names any other reporter that your config asks for.
+Vitest's reporters do not run in milon. A JUnit report is written by milon itself, and it names any other reporter that your config or `--reporter` asks for.
 
 ### The code
 
