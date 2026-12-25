@@ -1,19 +1,15 @@
-// Runs once per config change. Vitest and Vite read the project's config, because it is
-// JavaScript, and this prints the parts the native engine needs. The answer is cached.
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, resolve } from 'node:path'
-import { pathToFileURL } from 'node:url'
-import { stripVTControlCharacters } from 'node:util'
+// Runs once per config change. The config is JavaScript, so `config.mjs` reads it, and this
+// prints the parts that the native engine needs. The answer is cached.
+import { existsSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { serialize } from 'node:v8'
+import { clean, installed, list, open } from './config.mjs'
 
 process.execArgv = []
-process.env.TEST = 'true'
-process.env.VITEST = 'true'
-process.env.NODE_ENV ??= 'test'
 
 const root = process.cwd()
-const options = JSON.parse(process.argv[1])
+const environment = { ...process.env }
+const options = JSON.parse(process.argv[2])
 const write = value => process.stdout.write(`\n\x1e${JSON.stringify(value)}\n`, () => process.exit(0))
 
 // Plugins that only do what the Rust side already does, or that do nothing in a test.
@@ -61,7 +57,7 @@ function keepsVite(files, root, configs) {
 }
 
 /** Which files only the project's own Vite can compile, as an expression for their ids. */
-async function viteFiles({ vite, test }) {
+async function viteFiles({ vite, test, module }) {
   const plugins = vite.plugins.filter(({ name, ...hooks }) => HOOKS.some(hook => hooks[hook]) && (COMPILERS.test(name) || !COVERED.some(pattern => pattern.test(name))))
   const own = plugins.map(({ name }) => OWN_FILES.find(([pattern]) => pattern.test(name))?.[1])
   // Any other plugin can change any file.
@@ -72,7 +68,7 @@ async function viteFiles({ vite, test }) {
   if (vite.json?.namedExports === false || vite.json?.stringify === true) return ''
   if (vite.build?.dynamicImportVarsOptions?.include?.length > 0) return ''
   if (vite.resolve.alias.some(({ customResolver }) => customResolver)) return ''
-  if (compilerSetting(vite) || (await customCompiler({ config: vite }))) return ''
+  if (compilerSetting(vite) || (await customCompiler({ config: vite, module }))) return ''
   return own.length > 0 ? [...new Set(own)].join('|') : null
 }
 
@@ -84,15 +80,19 @@ function blockers(test) {
   if (test.isolate === false) return 'isolate: false'
   if (!['forks', 'threads', undefined].includes(test.pool)) return `the pool "${test.pool}"`
   if (typeof test.resolveSnapshotPath === 'function') return 'resolveSnapshotPath'
+  if (test.runner) return 'a runner of its own'
+  if (test.snapshotEnvironment) return 'snapshotEnvironment'
   if (test.server?.deps?.external?.length > 0) return 'server.deps.external'
   if (test.deps?.interopDefault === false) return 'deps.interopDefault: false'
+  if (test.injectCjsGlobals === false) return 'injectCjsGlobals: false'
   if (test.experimental?.viteModuleRunner === false) return 'viteModuleRunner: false'
 }
 
-function coverageBlocker({ provider, autoAttachSubprocess }) {
+function coverageBlocker({ provider, autoAttachSubprocess, changed }, { vcsProvider = 'git' } = {}) {
   // Istanbul puts its counters in the code while Vite compiles it.
   if (provider !== 'v8') return `coverage with ${provider}`
   if (autoAttachSubprocess) return 'coverage.autoAttachSubprocess'
+  if (changed && vcsProvider !== 'git') return 'coverage.changed with a vcsProvider of its own'
   return null
 }
 
@@ -115,7 +115,7 @@ function compilerSetting(vite) {
 
 // @vitejs/plugin-react and its SWC variant share their names with plugins that change
 // nothing, so only their own behaviour tells whether they run Babel or SWC plugins.
-async function customCompiler({ config }) {
+async function customCompiler({ config, module }) {
   const root = config.root
   const babel = config.plugins.find(({ name }) => name === 'vite:react-babel')
   const transform = babel?.transform?.handler ?? babel?.transform
@@ -128,9 +128,7 @@ async function customCompiler({ config }) {
   if (config.plugins.some(({ name }) => name === 'vite:react-swc')) {
     // With `plugins`, the SWC variant of the build compiles by itself. Vite drops it here,
     // so it is read from the config as written.
-    const fromVitest = createRequire(createRequire(`${root}/x.js`).resolve('vitest/package.json'))
-    const { loadConfigFromFile } = await import(pathToFileURL(fromVitest.resolve('vite')).href)
-    const loaded = config.configFile ? await loadConfigFromFile({ command: 'serve', mode: 'test' }, config.configFile, root, 'silent') : null
+    const loaded = config.configFile ? await module.loadConfigFromFile({ command: 'serve', mode: 'test' }, config.configFile, root, 'silent') : null
     const written = await flatten([loaded?.config.plugins, config.inlineConfig?.plugins])
     if (written.some(plugin => plugin.name === 'vite:react-swc' && plugin.apply === 'build' && plugin.transform)) return 'plugins in @vitejs/plugin-react-swc'
   }
@@ -145,15 +143,20 @@ async function flatten(plugins) {
 const pattern = value =>
   value instanceof RegExp ? { source: value.source, flags: value.flags } : { text: String(value) }
 
+// Vite adds `development|production`, and leaves the choice to whoever resolves.
+function conditionsFor(vite, names = []) {
+  const mode = vite.isProduction ? 'production' : 'development'
+  return names.filter(name => name === mode || !['production', 'development'].includes(name)).map(name => (name === 'development|production' ? mode : name))
+}
+
 function resolveOptions(environment, vite) {
-  const { conditions, mainFields, extensions, preserveSymlinks, dedupe } = environment?.config?.resolve ?? vite.resolve
-  return { conditions, mainFields, extensions, preserveSymlinks, dedupe: dedupe ?? [] }
+  const { conditions, mainFields, extensions, preserveSymlinks, dedupe } = environment?.resolve ?? vite.resolve
+  return { conditions: conditionsFor(vite, conditions), mainFields, extensions, preserveSymlinks, dedupe: dedupe ?? [] }
 }
 
 // Since 8.4.6, Vite gives a line without a position the one of the line before, and a coverage
 // report counts it. Asked for, and not read from the version, which could change it again.
-async function fillsLines(vitestRoot) {
-  const vite = await import(pathToFileURL(createRequire(`${vitestRoot}/x.js`).resolve('vite')).href)
+async function fillsLines(vite) {
   // The third line of the result, `return A`, is in no source. A broken tsconfig.json makes
   // this fail, which is no reason to stop a project that never needs that file.
   const compiled = await vite.transformWithOxc?.('enum A { B }', 'a.ts').catch(() => {})
@@ -170,41 +173,43 @@ function jsxOptions({ oxc, esbuild }) {
   return { runtime: runtime ?? null, default_runtime, import_source: importSource ?? null, pragma: pragma ?? null, pragma_frag: pragmaFrag ?? null }
 }
 
-// Set when Vitest itself refuses the config. Other errors can be mistakes of this script.
+// Set when the config itself is wrong. Other errors can be mistakes of this script.
 let refused = false
 
 try {
-  const { BaseSequencer, createVitest, version } = await import('vitest/node')
+  const { version } = await installed(root)
   const [major, minor] = version.split('.').map(Number)
-  // The worker of 4.0 keeps mocks and state between files in another way.
+  // Older versions give another meaning to some options.
   if (major < 4 || (major === 4 && minor < 1)) {
     write({ unsupported: `Vitest ${version}` })
   } else {
-    const vitest = await createVitest('test', { root, watch: false, ...options }, { plugins: [replaceReporters({})] }).catch(error => {
+    const opened = await open({ root, options }).catch(error => {
       refused = true
       throw error
     })
+    const { root: main, files } = opened
     const projects = []
     let unsupported
-    // Before Vitest 5, projects inside the root config do not name its file.
-    const files = new Set([vitest.vite, ...vitest.projects.map(({ vite }) => vite)].flatMap(({ config }) => [config.configFile, ...config.configFileDependencies]).filter(Boolean))
-    for (const project of vitest.projects) {
-      const { vite, config: test } = project
-      const { config } = vite
-      const compiled = await viteFiles({ vite: config, test })
+    let package_conditions
+    for (const project of opened.projects) {
+      const { vite: config, config: test } = project
+      const compiled = await viteFiles({ vite: config, test, module: opened.module })
+      // The packages of all projects are compiled into one script.
+      const conditions = [...new Set(conditionsFor(config, config.ssr?.resolve?.conditions))]
+      package_conditions ??= conditions
+      const differs = String(conditions) !== String(package_conditions)
       projects.push({
         name: project.name || null,
-        blocker: blockers(test) ?? null,
+        blocker: blockers(test) ?? (differs ? 'ssr.resolve.conditions that other projects do not have' : null),
         plain_class_names: test.css?.modules?.classNameStrategy === 'non-scoped',
         root: test.root,
-        dir: test.dir ?? test.root,
+        dir: resolve(test.dir ?? test.root),
         include: test.include,
         exclude: test.exclude,
         include_source: test.includeSource ?? [],
         environment: test.environment,
         setup_files: [test.setupFiles ?? []].flat(),
-        // Before Vitest 5, projects do not inherit it.
-        max_workers: Number(test.maxWorkers ?? vitest.config.maxWorkers) || null,
+        max_workers: test.maxWorkers || null,
         file_parallelism: test.fileParallelism !== false,
         group_order: test.sequence?.groupOrder ?? 0,
         threads: test.pool === 'threads',
@@ -212,44 +217,70 @@ try {
         inline_all: test.server?.deps?.inline === true,
         alias: config.resolve.alias.map(({ find, replacement }) => ({ find: pattern(find), replacement: String(replacement) })),
         vite: compiled,
-        keeps_vite: keepsVite(compiled, config.root, [...files].filter(existsSync)),
-        ssr: resolveOptions(vite.environments?.ssr, config),
-        client: resolveOptions(vite.environments?.client, config),
+        nested_mocks: opened.major < 5,
+        keeps_vite: keepsVite(compiled, config.root, files.filter(existsSync)),
+        ssr: resolveOptions(config.environments?.ssr, config),
+        client: resolveOptions(config.environments?.client, config),
         jsx: jsxOptions(config),
         css: (test.css?.include?.length ?? 0) > 0 || test.css === true,
         tsconfig_paths: !!config.resolve.tsconfigPaths || config.plugins.some(({ name }) => /^(vite-)?tsconfig-paths/.test(name)),
         assets_inline_limit: typeof config.build.assetsInlineLimit === 'number' ? config.build.assetsInlineLimit : 4096,
-        ignore_unhandled: !!test.dangerouslyIgnoreUnhandledErrors,
+        // Only the root config decides it.
+        ignore_unhandled: !!main.config.dangerouslyIgnoreUnhandledErrors,
         // Holds regular expressions and undefined values, so JSON would lose parts of it.
-        config: serialize(project.serializedConfig).toString('base64'),
-        provided: serialize(project.getProvidedContext()).toString('base64'),
-        exec_argv: test.execArgv ?? [],
+        config: serialize(project.forWorker).toString('base64'),
+        provided: serialize({ ...main.config.provide, ...test.provide }).toString('base64'),
+        exec_argv: [...conditions.flatMap(name => ['--conditions', name]), ...(test.execArgv ?? [])],
+        // Projects get the variables of the root config too.
+        env_prefixes: [main.vite, config].flatMap(it => it.envPrefix ?? []),
+        env_dirs: [main.vite, config].filter(it => it.envDir).map(it => resolve(it.root, it.envDir)),
       })
     }
     // With `test.projects`, the root config is not one of the projects.
-    if (typeof vitest.config.onUnhandledError === 'function') unsupported ??= 'onUnhandledError'
+    const top = main.config
+    if (typeof top.onUnhandledError === 'function') unsupported ??= 'onUnhandledError'
     // milon calls it without the test, which only Vitest's own process has.
-    if (vitest.config.onConsoleLog?.length > 2) unsupported ??= 'onConsoleLog with the test as an argument'
-    const { sequencer, seed } = vitest.config.sequence
-    // Vitest does not export the second one.
-    const shuffles = sequencer.name === 'RandomSequencer' && Object.getPrototypeOf(sequencer) === BaseSequencer
-    if (sequencer !== BaseSequencer && !shuffles) unsupported ??= 'a sequencer of its own'
-    const global_setup = [...new Set([vitest, ...vitest.projects].flatMap(({ config }) => config.globalSetup ?? []).flat())]
-    const pass_with_no_tests = !!vitest.config.passWithNoTests
-    const vitestRoot = realpathSync(dirname(createRequire(`${root}/x.js`).resolve('vitest/package.json')))
-    if (reports.junit) reports.junit = resolve(vitest.config.root, reports.junit)
-    // Vitest's own ones are the config and every `package.json`, which milon treats by itself.
-    const rerun_triggers = (vitest.config.forceRerunTriggers ?? []).filter(glob => !/package\.json|\{vitest,vite\}/.test(glob)).map(glob => glob.replace(/^\//, ''))
-    const listed = vitest.vite.config.test?.projects ?? []
+    if (top.onConsoleLog?.length > 2) unsupported ??= 'onConsoleLog with the test as an argument'
+    if (top.sequence.sequencer) unsupported ??= 'a sequencer of its own'
+    const global_setup = [...new Set([main, ...opened.projects].flatMap(({ config }) => config.globalSetup))]
+    const reports = readReports(opened.reporters)
+    if (reports.junit) reports.junit = resolve(top.root, reports.junit)
+    // milon knows better than Vitest's own pattern which files the config needs.
+    const rerun_triggers = (top.forceRerunTriggers ?? []).filter(glob => !glob.includes('{vitest,vite}')).map(glob => glob.replace(/^\//, ''))
+    const listed = list(top.projects)
     // A new folder can match a pattern, and only Vitest knows which ones do.
     const globs = listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
     // Without a seed in the config, each start mixes in another order.
-    const mixes = shuffles || vitest.projects.some(({ config }) => config.sequence.shuffle)
-    const cacheable = !globs && !(mixes && vitest.vite.config.test?.sequence?.seed === undefined)
-    const silent = vitest.config.silent === 'passed-only' ? 'passed-only' : vitest.config.silent ? 'yes' : 'no'
-    write({ version, cacheable, coverage: !!vitest.config.coverage?.enabled, coverage_blocker: coverageBlocker(vitest.config.coverage), fills_lines: await fillsLines(vitestRoot), reports, vitest: vitestRoot, files: [...files], global_setup, pass_with_no_tests, rerun_triggers, bail: vitest.config.bail ?? 0, silent, filters_logs: typeof vitest.config.onConsoleLog === 'function', seed: mixes ? seed : null, shuffles_files: shuffles, projects, unsupported: unsupported ?? null })
+    const mixes = top.shufflesFiles || opened.projects.some(({ config }) => config.sequence.shuffle)
+    const cacheable = !globs && !(mixes && !top.hasSeed)
+    const silent = top.silent === 'passed-only' ? 'passed-only' : top.silent ? 'yes' : 'no'
+    // What the config changed. Vitest starts its workers with the variables of its own process.
+    const env = Object.fromEntries([...new Set([...Object.keys(environment), ...Object.keys(process.env)])].filter(name => process.env[name] !== environment[name]).map(name => [name, process.env[name] ?? null]))
+    write({
+      version,
+      vitest: opened.folder,
+      files,
+      projects,
+      unsupported: unsupported ?? null,
+      cacheable,
+      env,
+      global_setup,
+      reports,
+      rerun_triggers,
+      silent,
+      package_conditions: package_conditions ?? [],
+      watch_patterns: list(top.watchTriggerPatterns).length > 0,
+      coverage: !!top.coverage.enabled,
+      coverage_blocker: coverageBlocker(top.coverage, top.experimental),
+      fills_lines: await fillsLines(opened.module),
+      pass_with_no_tests: !!top.passWithNoTests,
+      bail: top.bail ?? 0,
+      filters_logs: typeof top.onConsoleLog === 'function',
+      seed: mixes ? top.sequence.seed : null,
+      shuffles_files: top.shufflesFiles,
+    })
   }
 } catch (error) {
-  if (refused) write({ invalid: stripVTControlCharacters(String(error?.message ?? error)) })
-  else write({ broken: `a config that Vitest could not load here (${error.message})` })
+  if (refused) write({ invalid: clean(error?.message ?? error) })
+  else write({ broken: `a config that could not be loaded here (${error.message})` })
 }

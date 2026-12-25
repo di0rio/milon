@@ -36,10 +36,15 @@ enum Found {
     Template(Span, Span),
 }
 
+/// Whether it is worth to look for `import.meta.glob`, which TypeScript can write as
+/// `(import.meta as any).glob`.
+pub fn can_glob(text: &str) -> bool {
+    text.contains("import.meta") && text.contains(".glob")
+}
+
 /// `None` when there is nothing to rewrite.
 pub fn expand(text: &str, kind: SourceType, files: &Files<'_>) -> Result<Option<String>, Error> {
-    let globs = text.contains("import.meta.glob");
-    if !globs && !(text.contains("import(") && text.contains('`')) {
+    if !can_glob(text) && !(text.contains("import(") && text.contains('`')) {
         return Ok(None);
     }
     let allocator = Allocator::default();
@@ -151,8 +156,8 @@ struct Calls(Vec<Found>);
 
 impl<'a> Visit<'a> for Calls {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-        if let Expression::StaticMemberExpression(member) = &call.callee
-            && let Expression::ImportMeta(_) = member.object
+        if let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression()
+            && let Expression::ImportMeta(_) = member.object.get_inner_expression()
             && member.property.name == "glob"
         {
             self.0.push(Found::Glob(call.span));
@@ -445,7 +450,10 @@ fn search(files: &Files, patterns: &[String], options: &Options) -> Result<Vec<S
             Some(rest) => (true, rest),
             None => (false, pattern.as_str()),
         };
-        if glob.contains(['(', ')']) {
+        // Vite looks into a folder in its own way, or refuses it.
+        let last = glob.rsplit('/').next().unwrap_or(glob);
+        let folder = !last.contains(['.', '*', '?', '[', '{']);
+        if folder || glob.contains(['(', ')']) {
             return Err(Failed::Unsupported);
         }
         let parsed = if let Some(rest) = glob.strip_prefix('/') {

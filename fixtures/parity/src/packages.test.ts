@@ -1,8 +1,13 @@
 import counter, { load, esm, late, next, part } from 'counter-package'
+import own, * as all from 'esm-package'
 import { Object as shadowed } from 'shadow-package'
 import { expect, it } from 'vitest'
 
 it('reads CommonJS as default and by name', () => expect(counter.next).toBe(next))
+it('imports the default and everything else at once', () => {
+  expect([own.next, all.default]).toEqual([next, counter])
+  expect(all.both).toEqual([next, next])
+})
 it('imports an ES module from CommonJS', async () => {
   const module = await load()
   expect(module.default.next).toBe(next)

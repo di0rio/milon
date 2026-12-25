@@ -1,6 +1,9 @@
 //! Finds test files with the glob syntax Vitest accepts.
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use ignore::{WalkBuilder, WalkState};
 use regex::RegexSet;
@@ -130,39 +133,116 @@ pub fn to_regex(glob: &str, dot: bool) -> Result<String, String> {
     })
 }
 
-fn set(globs: &[String]) -> Result<RegexSet, String> {
-    let patterns = globs
-        .iter()
-        .map(|glob| to_regex(glob, true))
-        .collect::<Result<Vec<_>, _>>()?;
-    RegexSet::new(patterns).map_err(|_| globs.join(", "))
+/// The glob as seen from `dir`: without `./`, a final `/`, or the way to `dir` itself.
+fn from_dir(dir: &Path, glob: &str) -> String {
+    let dir = slashes(dir);
+    let absolute = if cfg!(windows) {
+        glob.get(1..3) == Some(":/")
+    } else {
+        glob.starts_with('/')
+    };
+    let full = if absolute {
+        glob.to_owned()
+    } else {
+        format!("{dir}/{glob}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in full.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => drop(parts.pop()),
+            _ => parts.push(part),
+        }
+    }
+    let base: Vec<_> = dir.split('/').filter(|part| !part.is_empty()).collect();
+    let same = parts.iter().zip(&base).take_while(|(a, b)| a == b).count();
+    let mut out = vec![".."; base.len() - same];
+    out.extend(&parts[same..]);
+    out.join("/")
 }
 
-pub struct Matcher {
-    include: RegexSet,
-    exclude: RegexSet,
-    sources: RegexSet,
+/// How many folders up a path or glob starts.
+fn ups(path: &str) -> usize {
+    path.split('/').take_while(|part| *part == "..").count()
 }
 
-impl Matcher {
+/// Globs that all start at the same folder.
+struct Globs {
+    set: RegexSet,
+    ups: Vec<usize>,
+}
+
+impl Globs {
     /// `Err` holds a glob that is not supported.
-    pub fn new(include: &[String], exclude: &[String]) -> Result<Self, String> {
+    fn new(globs: &[String]) -> Result<Self, String> {
+        let patterns = globs
+            .iter()
+            .map(|glob| to_regex(glob, true))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            include: set(include)?,
-            exclude: set(exclude)?,
-            sources: RegexSet::empty(),
+            set: RegexSet::new(patterns).map_err(|_| globs.join(", "))?,
+            ups: globs.iter().map(|glob| ups(glob)).collect(),
         })
     }
 
-    /// Files of `globs` count when they have tests of their own.
-    pub fn with_sources(self, globs: &[String]) -> Result<Self, String> {
-        let sources = set(globs)?;
-        Ok(Self { sources, ..self })
+    /// A wildcard never stands for `..`, so only a glob that goes up can match outside.
+    fn is_match(&self, path: &str) -> bool {
+        match ups(path) {
+            0 => self.set.is_match(path),
+            up => self.set.matches(path).iter().any(|it| self.ups[it] == up),
+        }
+    }
+}
+
+pub struct Matcher {
+    dir: PathBuf,
+    include: Globs,
+    exclude: Globs,
+    sources: Globs,
+    /// Where the files outside `dir` can be.
+    outside: Vec<PathBuf>,
+}
+
+impl Matcher {
+    /// The globs start at `dir`. Files of `sources` count when they have tests of their own.
+    /// `Err` holds a glob that is not supported.
+    pub fn new(
+        dir: &Path,
+        include: &[String],
+        exclude: &[String],
+        sources: &[String],
+    ) -> Result<Self, String> {
+        let [include, exclude, sources] = [include, exclude, sources].map(|globs| {
+            globs
+                .iter()
+                .map(|glob| from_dir(dir, glob))
+                .collect::<Vec<_>>()
+        });
+        let outside = include
+            .iter()
+            .chain(&sources)
+            .filter(|glob| ups(glob) > 0)
+            .map(|glob| {
+                let folders = glob.rsplit_once('/').map_or("", |(folders, _)| folders);
+                let plain: Vec<_> = folders
+                    .split('/')
+                    .take_while(|part| !part.contains(|c| "*?[]{}()!+@\\".contains(c)))
+                    .collect();
+                join(dir, &plain.join("/"))
+            })
+            .collect();
+        Ok(Self {
+            dir: dir.to_owned(),
+            include: Globs::new(&include)?,
+            exclude: Globs::new(&exclude)?,
+            sources: Globs::new(&sources)?,
+            outside,
+        })
     }
 
-    /// Whether `file`, somewhere below `dir`, holds tests.
-    pub fn has_tests(&self, dir: &Path, file: &Path) -> bool {
-        let path = relative(dir, file);
+    /// Whether `file` holds tests.
+    pub fn has_tests(&self, file: &Path) -> bool {
+        let path = relative(&self.dir, file);
         self.is_test(&path)
             || (self.sources.is_match(&path)
                 && !self.exclude.is_match(&path)
@@ -178,16 +258,30 @@ impl Matcher {
         self.exclude.is_match(path) || self.exclude.is_match(&format!("{path}/x"))
     }
 
-    /// Looks below `from`, a folder inside `dir`. Patterns start at `dir`.
-    pub fn find(self: &std::sync::Arc<Self>, dir: &Path, from: &Path) -> Vec<PathBuf> {
+    /// Every file with tests.
+    pub fn find_all(self: &Arc<Self>) -> Vec<PathBuf> {
+        let mut walk = WalkBuilder::new(&self.dir);
+        for folder in &self.outside {
+            walk.add(folder);
+        }
+        self.find(walk)
+    }
+
+    /// The files with tests below `folder`.
+    pub fn find_below(self: &Arc<Self>, folder: &Path) -> Vec<PathBuf> {
+        self.find(WalkBuilder::new(folder))
+    }
+
+    fn find(self: &Arc<Self>, mut walk: WalkBuilder) -> Vec<PathBuf> {
         let (sender, found) = std::sync::mpsc::channel();
-        let (matcher, base) = (self.clone(), dir.to_owned());
-        let walk = WalkBuilder::new(from)
+        let matcher = self.clone();
+        let walk = walk
             .standard_filters(false)
+            .follow_links(true)
             .filter_entry(move |entry| {
                 entry.depth() == 0
                     || !entry.file_type().is_some_and(|kind| kind.is_dir())
-                    || !matcher.skips_folder(&relative(&base, entry.path()))
+                    || !matcher.skips_folder(&relative(&matcher.dir, entry.path()))
             })
             .build_parallel();
         walk.run(|| {
@@ -195,7 +289,7 @@ impl Matcher {
             Box::new(move |entry| {
                 if let Ok(entry) = entry
                     && entry.file_type().is_some_and(|kind| !kind.is_dir())
-                    && self.has_tests(dir, entry.path())
+                    && self.has_tests(entry.path())
                 {
                     let _ = sender.send(entry.into_path());
                 }
@@ -205,14 +299,16 @@ impl Matcher {
         drop(sender);
         let mut files: Vec<_> = found.into_iter().collect();
         files.sort();
+        // A folder outside can hold `dir` too.
+        files.dedup();
         files
     }
 }
 
 impl Matcher {
     /// Every folder that can hold code, without what the config excludes.
-    pub fn folders(self: &std::sync::Arc<Self>, root: &Path) -> Vec<PathBuf> {
-        let (matcher, base) = (self.clone(), root.to_owned());
+    pub fn folders(self: &Arc<Self>, root: &Path) -> Vec<PathBuf> {
+        let matcher = self.clone();
         WalkBuilder::new(root)
             .standard_filters(false)
             .filter_entry(move |entry| {
@@ -220,13 +316,22 @@ impl Matcher {
                 entry.depth() == 0
                     || (entry.file_type().is_some_and(|kind| kind.is_dir())
                         && !matches!(name.as_ref(), "node_modules" | ".git" | ".next" | "target")
-                        && !matcher.skips_folder(&relative(&base, entry.path())))
+                        && !matcher.skips_folder(&relative(&matcher.dir, entry.path())))
             })
             .build()
             .flatten()
             .map(ignore::DirEntry::into_path)
             .collect()
     }
+}
+
+/// The opposite of `relative`: no `..` stays in the path.
+pub fn join(mut base: &Path, mut path: &str) -> PathBuf {
+    while let Some(rest) = path.strip_prefix("..") {
+        base = base.parent().unwrap_or(base);
+        path = rest.trim_start_matches('/');
+    }
+    base.join(path)
 }
 
 /// With `/` on every platform. Paths outside `base` start with `../`.
@@ -257,7 +362,9 @@ mod tests {
     use super::*;
 
     fn matches(glob: &str, path: &str) -> bool {
-        Matcher::new(&[glob.to_owned()], &[]).unwrap().is_test(path)
+        Matcher::new(Path::new(""), &[glob.to_owned()], &[], &[])
+            .unwrap()
+            .is_test(path)
     }
 
     #[test]
@@ -299,7 +406,7 @@ mod tests {
         }
         assert!(matches("app/[id]/**/*.ts", "app/[id]/x/a.ts"));
         assert!(matches("app/[id]/*.ts", "app/i/a.ts"));
-        let matcher = Matcher::new(&[], &["app/(group)".into()]).unwrap();
+        let matcher = Matcher::new(Path::new(""), &[], &["app/(group)".into()], &[]).unwrap();
         assert!(matcher.skips_folder("app/(group)"));
     }
 
@@ -343,10 +450,42 @@ mod tests {
 
     #[test]
     fn excluded_folders_are_not_entered() {
-        let matcher = Matcher::new(&[], &["**/node_modules/**".into(), "dist".into()]).unwrap();
+        let matcher = Matcher::new(
+            Path::new(""),
+            &[],
+            &["**/node_modules/**".into(), "dist".into()],
+            &[],
+        )
+        .unwrap();
         assert!(matcher.skips_folder("a/node_modules"));
         assert!(matcher.skips_folder("dist"));
         assert!(!matcher.skips_folder("src"));
+    }
+
+    #[test]
+    fn globs_start_at_the_folder() {
+        let dir = Path::new(if cfg!(windows) { "C:/a/app" } else { "/a/app" });
+        let absolute = format!("{}/e2e/**", slashes(dir));
+        for (glob, expected) in [
+            ("./src//x/../*.ts", "src/*.ts"),
+            ("e2e/", "e2e"),
+            (absolute.as_str(), "e2e/**"),
+            ("../shared/**", "../shared/**"),
+            ("../app/src/**", "src/**"),
+            (r"app/\(group\)/*.ts", r"app/\(group\)/*.ts"),
+        ] {
+            assert_eq!(from_dir(dir, glob), expected, "{glob}");
+        }
+    }
+
+    #[test]
+    fn a_wildcard_does_not_leave_the_folder() {
+        assert!(!matches("**/*.ts", "../a.ts"));
+        let dir = Path::new("/a/app");
+        let globs = ["**/*.ts", "../shared/**/*.ts"].map(String::from);
+        let matcher = Matcher::new(dir, &globs, &[], &[]).unwrap();
+        assert!(matcher.is_test("a.ts") && matcher.is_test("../shared/x/a.ts"));
+        assert!(!matcher.is_test("../other/a.ts") && !matcher.is_test("../../a.ts"));
     }
 
     #[test]

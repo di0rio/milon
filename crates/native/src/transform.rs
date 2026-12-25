@@ -3,7 +3,7 @@
 //! The project's own files become what Vite's module runner expects, because Vitest's
 //! worker runs them. Packages become plain functions that our loader runs, see `worker.mjs`.
 
-use std::path::Path;
+use std::{path::Path, sync::LazyLock};
 
 use oxc::{
     allocator::{Allocator, ArenaVec, GetAllocator, TakeIn},
@@ -19,9 +19,10 @@ use oxc::{
 use oxc_resolver::CompilerOptions;
 use oxc_sourcemap::SourceMap;
 use oxc_transformer_plugins::ModuleRunnerTransform;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::{config::Jsx, expand};
+use crate::{config::Jsx, expand, mocks};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +63,12 @@ pub enum Error {
         line: u32,
         column: u32,
     },
+    /// The same, for calls such as `vi.mock()` in a place where they do not belong.
+    Misplaced {
+        message: String,
+        line: u32,
+        column: u32,
+    },
     /// Valid code that only Vite can compile.
     Unsupported,
 }
@@ -73,25 +80,26 @@ pub fn source(
     jsx: &Jsx,
     typescript: Option<&CompilerOptions>,
     files: &expand::Files<'_>,
+    rules: &mocks::Rules<'_>,
     mut resolve: impl FnMut(&str) -> Option<String>,
 ) -> Result<Source, Error> {
     let allocator = Allocator::default();
     let kind = SourceType::from_path(path)
         .unwrap_or_default()
         .with_module(true);
-    // Vite reads JSX in .js files only with a plugin, but React projects expect it to work.
-    let kind = if kind.is_javascript() {
-        kind.with_jsx(true)
-    } else {
-        kind
-    };
     let expanded = expand::expand(text, kind, files)?;
     let globbed = expanded.is_some();
     let text = expanded.as_deref().unwrap_or(text);
     let parsed = Parser::new(&allocator, text, kind).parse();
     let mut program = parsed.program;
     if let Some(error) = parsed.diagnostics.into_iter().next() {
-        return Err(syntax(&error, text));
+        let with_jsx = Parser::new(&allocator, text, kind.with_jsx(true)).parse();
+        // Whether a .js file can hold JSX depends on the plugins of the project.
+        return Err(if kind.is_javascript() && with_jsx.diagnostics.is_empty() {
+            Error::Unsupported
+        } else {
+            syntax(&error, text)
+        });
     }
 
     let scoping = SemanticBuilder::new()
@@ -108,13 +116,17 @@ pub fn source(
     }
 
     let ast = AstBuilder::from_program(&allocator, &program);
-    let mut mocks = Mocks::default();
-    mocks.visit_program(&program);
+    let mut mocked = Mocks::default();
+    mocked.visit_program(&program);
+    if let Some((message, offset)) = program.body.iter().find_map(|it| mocks::exported(it, text)) {
+        return Err(syntax_at(message, offset, text));
+    }
     Specifiers {
         ast: &ast,
         resolve: &mut resolve,
     }
     .visit_program(&mut program);
+    split_imports(&mut program, &ast);
 
     let scoping = SemanticBuilder::new()
         .build(&program)
@@ -123,9 +135,11 @@ pub fn source(
     keep_export_comments(&program);
     ModuleRunnerTransform::new().transform(&allocator, &mut program, scoping);
     protect_exports(&mut program, &ast);
+    forgive_exports(&mut program, &ast);
     Imported.visit_program(&mut program);
-    if text.contains("mock") || text.contains("hoisted") {
-        hoist_mocks(&mut program, &allocator, &ast)?;
+    if mocks::are_in(text) {
+        let place = |offset| Some(line_and_column(text, offset));
+        mocks::hoist(&mut program, &ast, text, rules, &place)?;
     }
 
     let output = Codegen::new()
@@ -140,7 +154,7 @@ pub fn source(
             .map
             .map(|map| map.to_json_string())
             .unwrap_or_default(),
-        mocks: mocks.0,
+        mocks: mocked.0,
         globbed,
     })
 }
@@ -155,13 +169,22 @@ fn syntax(error: &OxcDiagnostic, text: &str) -> Error {
 
 /// The user's mistake at a byte of the text.
 pub fn syntax_at(message: String, offset: usize, text: &str) -> Error {
-    let before = text.get(..offset).unwrap_or("");
-    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    let (line, column) = line_and_column(text, offset);
     Error::Syntax {
         message,
-        line: before.matches('\n').count() as u32 + 1,
-        column: before[line_start..].encode_utf16().count() as u32 + 1,
+        line,
+        column,
     }
+}
+
+/// Both count from 1, and columns count as JavaScript does.
+pub fn line_and_column(text: &str, offset: usize) -> (u32, u32) {
+    let before = text.get(..offset).unwrap_or("");
+    let line_start = before.rfind('\n').map_or(0, |at| at + 1);
+    (
+        before.matches('\n').count() as u32 + 1,
+        before[line_start..].encode_utf16().count() as u32 + 1,
+    )
 }
 
 fn options(jsx: &Jsx, typescript: Option<&CompilerOptions>) -> TransformOptions {
@@ -194,7 +217,7 @@ fn options(jsx: &Jsx, typescript: Option<&CompilerOptions>) -> TransformOptions 
         options.typescript.only_remove_type_imports = ts.verbatim_module_syntax == Some(true);
         options.decorator.legacy = ts.experimental_decorators == Some(true);
         options.decorator.emit_decorator_metadata = ts.emit_decorator_metadata == Some(true);
-        let modern_target = ts.target.as_deref().is_none_or(|target| {
+        let modern_target = ts.target.as_deref().is_some_and(|target| {
             let target = target.to_ascii_lowercase();
             target == "esnext"
                 || target
@@ -277,128 +300,41 @@ impl<'a, F: FnMut(&str) -> Option<String>> VisitMut<'a> for Specifiers<'_, 'a, F
     }
 }
 
-/// The call in `vi.mock()`, `await vi.hoisted()` and the like, when `expression` is one.
-fn vi_call<'b, 'a>(
-    expression: &'b Expression<'a>,
-    names: &[&str],
-) -> Option<&'b CallExpression<'a>> {
-    let call = match expression {
-        Expression::AwaitExpression(wait) => return vi_call(&wait.argument, names),
-        Expression::CallExpression(call) => call,
-        _ => return None,
-    };
-    let Expression::StaticMemberExpression(member) = &call.callee else {
-        return None;
-    };
-    let object = match &member.object {
-        Expression::Identifier(object) => object.name.as_str(),
-        Expression::StaticMemberExpression(object) => object.property.name.as_str(),
-        _ => return None,
-    };
-    (matches!(object, "vi" | "vitest") && names.contains(&member.property.name.as_str()))
-        .then_some(call)
-}
-
-const HOISTED: [&str; 3] = ["mock", "unmock", "hoisted"];
-
-fn is_vitest(source: &str) -> bool {
-    source == "vitest" || source.ends_with("/vitest/dist/index.js")
-}
-
-/// Mocks must be known before the imports run, so they move above them.
-fn hoist_mocks<'a>(
-    program: &mut Program<'a>,
-    allocator: &'a Allocator,
-    ast: &AstBuilder<'a>,
-) -> Result<(), Error> {
-    let is_import = |statement: &Statement<'a>| match statement {
-        Statement::VariableDeclaration(declaration) => {
-            let init = declaration.declarations.first()?.init.as_ref()?;
-            let Expression::AwaitExpression(wait) = init else {
-                return None;
-            };
-            let Expression::CallExpression(call) = &wait.argument else {
-                return None;
-            };
-            let Expression::Identifier(callee) = &call.callee else {
-                return None;
-            };
-            let Some(Argument::StringLiteral(source)) = call.arguments.first() else {
-                return None;
-            };
-            (callee.name == "__vite_ssr_import__")
-                .then(|| source.value.as_str().is_some_and(is_vitest))
-        }
-        _ => None,
-    };
-    let is_hoisted = |statement: &Statement<'a>| match statement {
-        Statement::ExpressionStatement(it) => vi_call(&it.expression, &HOISTED).is_some(),
-        Statement::VariableDeclaration(it) => it.declarations.iter().any(|it| {
-            it.init
-                .as_ref()
-                .is_some_and(|init| vi_call(init, &["hoisted"]).is_some())
-        }),
-        _ => false,
-    };
-
-    let mut exports = ArenaVec::new_in(&allocator);
-    let mut vitest = ArenaVec::new_in(&allocator);
-    let mut hoisted = ArenaVec::new_in(&allocator);
-    let mut imports = ArenaVec::new_in(&allocator);
-    let mut rest = ArenaVec::new_in(&allocator);
-    for mut statement in program.body.take_in(&allocator) {
-        if let Some(from_vitest) = is_import(&statement) {
-            if from_vitest {
-                &mut vitest
-            } else {
-                &mut imports
-            }
-            .push(statement);
-        } else if is_hoisted(&statement) {
-            if let Statement::ExpressionStatement(it) = &mut statement {
-                MockPath(ast).visit_expression(&mut it.expression);
-            }
-            hoisted.push(statement);
-        } else if vitest.is_empty() && imports.is_empty() && is_export(&statement) {
-            exports.push(statement);
-        } else {
-            rest.push(statement);
-        }
-    }
-    for group in [exports, vitest, hoisted, imports, rest] {
-        program.body.extend(group);
-    }
-
-    // Vitest has rules of its own for calls inside a function or a block.
-    let mut nested = NestedMock(false);
-    for statement in &program.body {
-        match statement {
-            Statement::ExpressionStatement(it) => nested.visit_expression(&it.expression),
-            statement => nested.visit_statement(statement),
-        }
-    }
-    if nested.0 {
-        return Err(Error::Unsupported);
-    }
-    Ok(())
-}
-
-fn is_export(statement: &Statement) -> bool {
-    matches!(statement, Statement::ExpressionStatement(it)
-        if matches!(&it.expression, Expression::CallExpression(call)
-            if matches!(call.arguments.first(), Some(Argument::Identifier(first)) if first.name == "__vite_ssr_exports__")))
-}
-
 /// The generated exports say `Object.defineProperty`, and a file can have its own `Object`,
 /// as the one that typebox exports.
 fn protect_exports<'a>(program: &mut Program<'a>, ast: &AstBuilder<'a>) {
-    for statement in program.body.iter_mut().filter(|it| is_export(it)) {
+    for statement in program.body.iter_mut().filter(|it| mocks::is_export(it)) {
         if let Statement::ExpressionStatement(it) = statement
             && let Expression::CallExpression(call) = &mut it.expression
             && let Expression::StaticMemberExpression(callee) = &mut call.callee
             && let Expression::Identifier(object) = &mut callee.object
         {
             object.name = ast.allocator().alloc_str("globalThis.Object").into();
+        }
+    }
+}
+
+/// In a circle of imports, a file can read a value before it exists. For Vite that is
+/// `undefined`, and in the generated code it would be an error.
+fn forgive_exports<'a>(program: &mut Program<'a>, ast: &AstBuilder<'a>) {
+    for statement in program.body.iter_mut().filter(|it| mocks::is_export(it)) {
+        if let Statement::ExpressionStatement(it) = statement
+            && let Expression::CallExpression(call) = &mut it.expression
+            && let Some(Argument::ObjectExpression(descriptor)) = call.arguments.last_mut()
+            && let Some(ObjectPropertyKind::MethodProperty(getter)) =
+                descriptor.properties.last_mut()
+            && let Some(body) = &mut getter.value.body
+        {
+            let read = body.statements.take_in(ast);
+            let handler = CatchClause::boxed(SPAN, None, BlockStatement::boxed(SPAN, [], ast), ast);
+            let block = BlockStatement::boxed(SPAN, read, ast);
+            body.statements.push(Statement::new_try_statement(
+                SPAN,
+                block,
+                Some(handler),
+                None,
+                ast,
+            ));
         }
     }
 }
@@ -464,6 +400,35 @@ fn keep_export_comments(program: &Program) {
     }
 }
 
+/// `import a, * as b` as two imports, because the transform forgets the first name.
+fn split_imports<'a>(program: &mut Program<'a>, ast: &AstBuilder<'a>) {
+    let mut index = 0;
+    while index < program.body.len() {
+        if let Statement::ImportDeclaration(import) = &mut program.body[index]
+            && let Some(specifiers) = &mut import.specifiers
+            && matches!(
+                specifiers[..],
+                [_, ImportDeclarationSpecifier::ImportNamespaceSpecifier(_)]
+            )
+        {
+            let default = specifiers.remove(0);
+            let alone = ImportDeclaration::boxed(
+                import.span,
+                Some(ArenaVec::from_value_in(default, ast)),
+                import.source.clone(),
+                import.phase,
+                None,
+                import.import_kind,
+                ast,
+            );
+            program
+                .body
+                .insert(index, Statement::ImportDeclaration(alone));
+        }
+        index += 1;
+    }
+}
+
 /// `name` became `module.name`, and `name()` became `(0, module.name)()`. The new code says that
 /// it comes from the project but prints no position at its start. There, a coverage report and a
 /// stack trace would show the code before it.
@@ -494,30 +459,13 @@ impl<'a> VisitMut<'a> for Imported {
     }
 }
 
-/// Turns `vi.mock(import('./x'))` into `vi.mock('./x')`.
-struct MockPath<'b, 'a>(&'b AstBuilder<'a>);
-
-impl<'a> VisitMut<'a> for MockPath<'_, 'a> {
-    fn visit_call_expression(&mut self, call: &mut CallExpression<'a>) {
-        let Some(Argument::CallExpression(inner)) = call.arguments.first() else {
-            return;
-        };
-        if let Expression::Identifier(callee) = &inner.callee
-            && callee.name == "__vite_ssr_dynamic_import__"
-            && let Some(Argument::StringLiteral(path)) = inner.arguments.first()
-        {
-            let path = path.value;
-            call.arguments[0] = Argument::new_string_literal(SPAN, path, None, self.0);
-        }
-    }
-}
-
-struct NestedMock(bool);
-
-impl<'a> Visit<'a> for NestedMock {
-    fn visit_expression_statement(&mut self, it: &ExpressionStatement<'a>) {
-        self.0 |= vi_call(&it.expression, &["mock", "unmock"]).is_some();
-        walk::walk_expression_statement(self, it);
+/// Whether the code of a package has the syntax of ES modules.
+pub fn is_module(text: &str) -> bool {
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:import|export)\b").unwrap());
+    WORDS.is_match(text) && {
+        let allocator = Allocator::default();
+        let parsed = Parser::new(&allocator, text, SourceType::unambiguous()).parse();
+        parsed.program.source_type.is_module()
     }
 }
 
@@ -568,12 +516,13 @@ pub fn package(
         return Package::Native;
     }
 
+    let ast = AstBuilder::from_program(&allocator, &program);
+    split_imports(&mut program, &ast);
     let scoping = SemanticBuilder::new()
         .build(&program)
         .semantic
         .into_scoping();
     ModuleRunnerTransform::new().transform(&allocator, &mut program, scoping);
-    let ast = AstBuilder::from_program(&allocator, &program);
     protect_exports(&mut program, &ast);
     // Nothing else waits at the top level, so without these the module runs in one go, as
     // `require()` of an ES module needs.

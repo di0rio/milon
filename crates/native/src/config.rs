@@ -1,6 +1,6 @@
 //! What the engine needs from the project's Vitest config, as printed by `probe.mjs`.
 
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
 use milon_protocol::{Reports, Settings};
 use regex::Regex;
@@ -9,6 +9,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub version: String,
+    /// Functions of the config choose the tests of a changed file.
+    pub watch_patterns: bool,
+    /// Variables that the config changed. `None` where it removed one.
+    pub env: BTreeMap<String, Option<String>>,
+    /// Conditions for imports between packages, besides the ones of Node.js.
+    pub package_conditions: Vec<String>,
     /// The answer depends only on what the fingerprint covers.
     pub cacheable: bool,
     /// Changes with everything that decides how plugins compile. `None` where nothing they
@@ -140,6 +146,8 @@ pub struct Project {
     pub vite: Option<String>,
     /// What they compile depends only on files that milon can see.
     pub keeps_vite: bool,
+    /// Vitest 4 also hoists mocks out of functions and blocks.
+    pub nested_mocks: bool,
     pub ssr: ResolveOptions,
     pub client: ResolveOptions,
     pub jsx: Jsx,
@@ -157,6 +165,10 @@ pub struct Project {
     pub provided: String,
     /// Flags for the worker's `node`.
     pub exec_argv: Vec<String>,
+    /// Where the `.env` files are.
+    pub env_dirs: Vec<PathBuf>,
+    /// How the variables start that tests see in `import.meta.env`.
+    pub env_prefixes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

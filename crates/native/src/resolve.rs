@@ -1,19 +1,19 @@
 //! Finds the file behind an import, the way Vite does for the project's code and the way
 //! Node does inside packages.
 
-use std::path::Path;
-
-use oxc_resolver::{
-    ModuleType, ResolveOptions, Resolver, TsConfig, TsconfigDiscovery, TsconfigOptions,
-    TsconfigReferences,
+use std::{
+    path::Path,
+    sync::{Arc, LazyLock, Mutex},
 };
+
+use oxc_resolver::{ModuleType, ResolveOptions, Resolver, TsConfig, TsconfigDiscovery};
 use regex::Regex;
 use rustc_hash::FxHashMap;
 
 use crate::{
-    config::{self, Pattern, Project},
+    config::{Pattern, Project},
     glob::slashes,
-    transform::Request,
+    transform::{self, Request},
 };
 
 pub const NODE_BUILTINS: [&str; 56] = [
@@ -96,6 +96,11 @@ pub struct SourceResolver {
     inline: Vec<Find>,
     inline_all: bool,
     root: String,
+    /// In a DOM, a package such as `punycode` replaces the module of Node.js.
+    dom: bool,
+    packages: PackageResolver,
+    /// Whether Node.js can load these files of packages, as far as it was asked.
+    loadable: Mutex<FxHashMap<String, bool>>,
 }
 
 enum Find {
@@ -127,22 +132,9 @@ impl Find {
     }
 }
 
-fn conditions(options: &config::ResolveOptions) -> Vec<String> {
-    let mut names: Vec<_> = options
-        .conditions
-        .iter()
-        .map(|name| match name.as_str() {
-            "development|production" => "development".to_owned(),
-            name => name.to_owned(),
-        })
-        .collect();
-    names.push("import".into());
-    names
-}
-
 impl SourceResolver {
-    pub fn new(project: &Project, options: &config::ResolveOptions) -> Result<Self, String> {
-        let tsconfig = project.root.join("tsconfig.json");
+    pub fn new(project: &Project, dom: bool) -> Result<Self, String> {
+        let options = if dom { &project.client } else { &project.ssr };
         let alias = |from: &str, to: &[&str]| {
             (
                 from.to_owned(),
@@ -150,7 +142,7 @@ impl SourceResolver {
             )
         };
         let resolver = Resolver::new(ResolveOptions {
-            condition_names: conditions(options),
+            condition_names: [&options.conditions[..], &["import".into()]].concat(),
             extensions: options.extensions.clone(),
             // Vite falls back to `main` after the configured fields.
             main_fields: options
@@ -166,12 +158,11 @@ impl SourceResolver {
                 alias(".mjs", &[".mjs", ".mts"]),
                 alias(".cjs", &[".cjs", ".cts"]),
             ],
-            tsconfig: (project.tsconfig_paths && tsconfig.is_file()).then_some({
-                TsconfigDiscovery::Manual(TsconfigOptions {
-                    config_file: tsconfig,
-                    references: TsconfigReferences::Auto,
-                })
-            }),
+            // Of the importer, because each package of a monorepo can have its own.
+            // A file that no `tsconfig.json` includes has no `paths`, as in Vite.
+            tsconfig: project
+                .tsconfig_paths
+                .then_some(TsconfigDiscovery::AutoStrict),
             ..ResolveOptions::default()
         });
         Ok(Self {
@@ -193,6 +184,9 @@ impl SourceResolver {
                 .collect::<Result<_, _>>()?,
             inline_all: project.inline_all,
             root: slashes(&project.root),
+            dom,
+            packages: PackageResolver::default(),
+            loadable: Mutex::default(),
         })
     }
 
@@ -206,10 +200,15 @@ impl SourceResolver {
     pub fn resolve(&self, importer: &Path, specifier: &str) -> Option<Target> {
         let aliased = self.alias(specifier);
         let specifier = aliased.as_deref().unwrap_or(specifier);
-        if specifier.starts_with("node:") {
+        if specifier.starts_with("node:") || (!self.dom && is_builtin(specifier)) {
             return Some(Target::Builtin);
         }
         let specifier = specifier.strip_prefix("/@fs").unwrap_or(specifier);
+        // `/@fs/C:/x` on Windows.
+        let specifier = specifier
+            .strip_prefix('/')
+            .filter(|it| cfg!(windows) && it.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(specifier);
         let (path, query) = match specifier.find('?') {
             Some(at) => specifier.split_at(at),
             None => (specifier, ""),
@@ -223,12 +222,14 @@ impl SourceResolver {
                     .ok()
             })
             .flatten();
-        let directory = if self.is_deduped(path) {
-            Path::new(&self.root)
-        } else {
-            directory
-        };
-        let found = from_root.or_else(|| self.resolver.resolve(directory, path).ok());
+        let found = from_root.or_else(|| {
+            let found = if self.is_deduped(path) {
+                self.resolver.resolve(&self.root, path)
+            } else {
+                self.resolver.resolve_file(importer, path)
+            };
+            found.ok()
+        });
         let Some(found) = found else {
             return is_builtin(path).then_some(Target::Builtin);
         };
@@ -271,6 +272,31 @@ impl SourceResolver {
                 Find::Text(name) => file.contains(&format!("/node_modules/{name}")),
                 Find::Regex(regex) => regex.is_match(file),
             })
+            && self.is_loadable(file)
+    }
+
+    /// Vitest compiles what Node.js would not load, like code of the project.
+    fn is_loadable(&self, file: &str) -> bool {
+        static NAMED_ES: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\.(?:\w+-)?esm?(?:-\w+)?\.js$|/esm?/").unwrap());
+        let path = Path::new(file);
+        match path.extension().and_then(|it| it.to_str()) {
+            Some("mjs" | "cjs" | "node" | "wasm" | "json") => return true,
+            Some("js") if file.ends_with(".cjs.js") => return true,
+            Some("js") => {}
+            _ => return false,
+        }
+        if let Some(&known) = self.loadable.lock().unwrap().get(file) {
+            return known;
+        }
+        let loadable = self.packages.is_module(path) == Some(true)
+            || (!NAMED_ES.is_match(file)
+                && !crate::read_code(path).is_ok_and(|text| transform::is_module(&text)));
+        self.loadable
+            .lock()
+            .unwrap()
+            .insert(file.to_owned(), loadable);
+        loadable
     }
 }
 
@@ -292,10 +318,19 @@ pub struct PackageResolver {
 
 impl Default for PackageResolver {
     fn default() -> Self {
+        Self::new(&[])
+    }
+}
+
+impl PackageResolver {
+    /// `conditions` are the ones that `node` gets with `--conditions`.
+    pub fn new(conditions: &[String]) -> Self {
         let options = |kind: &str| ResolveOptions {
             condition_names: ["node", kind, "module-sync", "node-addons"]
                 .map(str::to_owned)
-                .into(),
+                .into_iter()
+                .chain(conditions.iter().cloned())
+                .collect(),
             extensions: [".js", ".json", ".node"].map(str::to_owned).into(),
             main_fields: vec!["main".into()],
             module_type: true,
@@ -307,9 +342,7 @@ impl Default for PackageResolver {
             import,
         }
     }
-}
 
-impl PackageResolver {
     pub fn resolve(&self, importer: &Path, request: Request, specifier: &str) -> Option<String> {
         if is_builtin(specifier) {
             return None;
@@ -330,32 +363,30 @@ impl PackageResolver {
             _ => {}
         }
         let found = self.import.resolve(path.parent()?, path.to_str()?).ok()?;
-        (found.module_type() == Some(ModuleType::Module)).then_some(true)
+        // A package without a `package.json` does not take the type of the project around it.
+        let package = found.package_json()?.directory();
+        let inside = path.strip_prefix(package).ok()?;
+        (found.module_type() == Some(ModuleType::Module)
+            && !inside.iter().any(|it| it == "node_modules"))
+        .then_some(true)
     }
 }
 
-/// Compiler options by folder, because each package of a monorepo can have its own.
-#[derive(Default)]
-pub struct Tsconfigs {
-    resolver: Resolver,
-    by_folder: std::sync::Mutex<FxHashMap<std::path::PathBuf, Option<std::sync::Arc<TsConfig>>>>,
+/// Compiler options by file, because each package of a monorepo can have its own, and a
+/// `tsconfig.json` can leave some files to others that it names in `references`.
+pub struct Tsconfigs(Resolver);
+
+impl Default for Tsconfigs {
+    fn default() -> Self {
+        Self(Resolver::new(ResolveOptions {
+            tsconfig: Some(TsconfigDiscovery::Auto),
+            ..ResolveOptions::default()
+        }))
+    }
 }
 
 impl Tsconfigs {
-    pub fn of(&self, file: &Path) -> Option<std::sync::Arc<TsConfig>> {
-        let folder = file.parent()?;
-        if let Some(known) = self.by_folder.lock().unwrap().get(folder) {
-            return known.clone();
-        }
-        let found = folder
-            .ancestors()
-            .map(|folder| folder.join("tsconfig.json"))
-            .find(|path| path.is_file())
-            .and_then(|path| self.resolver.resolve_tsconfig(path).ok());
-        self.by_folder
-            .lock()
-            .unwrap()
-            .insert(folder.to_owned(), found.clone());
-        found
+    pub fn of(&self, file: &Path) -> Option<Arc<TsConfig>> {
+        self.0.find_tsconfig(file).ok()?
     }
 }

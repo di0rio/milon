@@ -16,10 +16,20 @@ use crate::{
     config::Project,
     expand,
     glob::slashes,
+    mocks,
     resolve::{PackageResolver, SourceResolver, Target, Tsconfigs, is_builtin},
     transform::{self, Package, Request},
     vite::{Compiled, Vite},
 };
+
+/// The worker has its own of these. The same list is in `worker.mjs` and `config.mjs`.
+const OWN: [&str; 5] = [
+    "vitest",
+    "vitest/suite",
+    "vitest/environments",
+    "@vitest/runner",
+    "@vitest/spy",
+];
 
 /// One file of the project, as a worker needs it.
 #[derive(Debug, Default, Serialize)]
@@ -143,6 +153,11 @@ const ASSETS: [&str; 39] = [
     "heif",
 ];
 
+/// Vite changes these addresses for a browser.
+static ADDRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bnew\s+URL\s*\(\s*(?:'[^']+'|"[^"]+"|`[^`]+`)\s*,\s*import\.meta\.url"#).unwrap()
+});
+
 const STYLES: [&str; 9] = [
     "css", "scss", "sass", "less", "styl", "stylus", "pcss", "postcss", "sss",
 ];
@@ -166,7 +181,6 @@ impl Graph {
         dom: bool,
         store: Option<(PathBuf, String)>,
     ) -> Result<Self, String> {
-        let options = if dom { &project.client } else { &project.ssr };
         let (store, fingerprint) = store.unzip();
         let fingerprint = fingerprint.unwrap_or_default();
         let kept = store
@@ -187,7 +201,7 @@ impl Graph {
                 .transpose()?,
             kept,
             store,
-            resolver: SourceResolver::new(&project, options)
+            resolver: SourceResolver::new(&project, dom)
                 .map_err(|pattern| format!("the pattern {pattern} in the config"))?,
             tsconfigs: Tsconfigs::default(),
             modules: FxHashMap::default(),
@@ -268,7 +282,8 @@ impl Graph {
         }
         if !missing.is_empty() {
             let name = self.project.name.as_deref().unwrap_or("");
-            for compiled in vite.compile(name, self.environment, &missing)? {
+            for mut compiled in vite.compile(name, self.environment, &missing)? {
+                self.hoist(&mut compiled);
                 if self.store.is_some()
                     && compiled.error.is_none()
                     && let Some(hash) = reads.get(compiled.id.as_str()).and_then(|it| it.hash)
@@ -287,6 +302,43 @@ impl Graph {
         Ok(modules.collect())
     }
 
+    fn mock_rules<'b>(&'b self, id: &'b str) -> mocks::Rules<'b> {
+        let root = slashes(&self.project.root);
+        mocks::Rules {
+            file: id
+                .strip_prefix(&root)
+                .map_or(id, |it| it.trim_start_matches('/')),
+            nested: self.project.nested_mocks,
+        }
+    }
+
+    /// Vite leaves the mocks where they are.
+    fn hoist(&self, compiled: &mut Compiled) {
+        let rules = self.mock_rules(&compiled.id);
+        let (message, name, at) = match mocks::hoist_compiled(&compiled.code, &compiled.map, &rules)
+        {
+            Ok(None) => return,
+            Ok(Some((code, map))) => {
+                (compiled.code, compiled.map) = (code, map);
+                return;
+            }
+            Err(transform::Error::Syntax {
+                message,
+                line,
+                column,
+            }) => (message, "SyntaxError", (line, column)),
+            Err(transform::Error::Misplaced {
+                message,
+                line,
+                column,
+            }) => (message, "Error", (line, column)),
+            Err(transform::Error::Unsupported) => return,
+        };
+        compiled.error = Some(message);
+        compiled.error_name = Some(name.into());
+        compiled.error_at = Some(at);
+    }
+
     fn adopt(&self, compiled: Compiled, reads: Reads) -> Module {
         let mut module = Module {
             // So that a new or deleted file compiles it again while watching.
@@ -302,9 +354,11 @@ impl Graph {
         };
         for (text, id) in compiled.resolved {
             let id = slashes(Path::new(&id));
-            // The test runtime must exist only once, see `link`.
-            if id.contains("/node_modules/vitest/") || id.contains("/node_modules/@vitest/") {
-                let id = format!("/@fs/{}", id.trim_start_matches('/'));
+            // Node.js loads these, see `link`.
+            if OWN.contains(&id.as_str())
+                || id.contains("/node_modules/vitest/")
+                || id.contains("/node_modules/@vitest/")
+            {
                 module.resolved.insert(text, id);
                 continue;
             }
@@ -352,7 +406,7 @@ impl Graph {
             };
             let text = String::from_utf8_lossy(&text);
             hidden |= HIDDEN.is_match(&text);
-            globs |= next == 1 && text.contains("import.meta.glob");
+            globs |= next == 1 && expand::can_glob(&text);
             hasher.write(file.as_bytes());
             hasher.write(text.as_bytes());
             for found in TEXT.captures_iter(&text) {
@@ -543,6 +597,9 @@ impl Graph {
             _ => return None,
         };
 
+        if self.environment == "client" && ADDRESS.is_match(&text) {
+            return None;
+        }
         let mut module = Module {
             id: id.to_owned(),
             ..Module::default()
@@ -561,6 +618,7 @@ impl Graph {
             &self.project.jsx,
             tsconfig.as_ref().map(|it| &it.compiler_options),
             &files,
+            &self.mock_rules(id),
             |specifier| self.link(&mut module, path, specifier),
         );
         match result {
@@ -583,22 +641,28 @@ impl Graph {
                 module.error = Some(message);
                 module.error_at = Some((line, column));
             }
+            Err(transform::Error::Misplaced {
+                message,
+                line,
+                column,
+            }) => {
+                module.error = Some(message);
+                module.error_name = Some("Error".into());
+                module.error_at = Some((line, column));
+            }
             Err(transform::Error::Unsupported) => return None,
         }
         Some(module)
     }
 
     fn link(&self, module: &mut Module, path: &Path, specifier: &str) -> Option<String> {
-        // The test runtime must exist only once, so it does not go with the other packages.
-        if specifier == "vitest"
-            || specifier.starts_with("vitest/")
-            || specifier.starts_with("@vitest/")
-        {
+        if OWN.contains(&specifier) {
+            return Some(specifier.to_owned());
+        }
+        // Node.js loads the others, as `vitest/config`.
+        if specifier.starts_with("vitest/") || specifier.starts_with("@vitest/") {
             return match self.resolver.resolve(path, specifier)? {
-                // Vitest looks for this prefix, and on Windows does not find itself without it.
-                Target::Source(id) | Target::Package(id) => {
-                    Some(format!("/@fs/{}", id.trim_start_matches('/')))
-                }
+                Target::Source(id) | Target::Package(id) => Some(id),
                 Target::Builtin => None,
             };
         }
@@ -703,15 +767,14 @@ pub struct PackageModule {
 
 /// Compiles the packages that `entries` load. Broken files stay out, and Node reports them
 /// if a test really needs them.
-pub fn packages(entries: &[String]) -> Vec<PackageModule> {
-    let resolver = PackageResolver::default();
+pub fn packages(resolver: &PackageResolver, entries: &[String]) -> Vec<PackageModule> {
     let mut seen: FxHashSet<String> = entries.iter().cloned().collect();
     let mut level = entries.to_vec();
     let mut all = Vec::new();
     while !level.is_empty() {
         let loaded: Vec<_> = level
             .par_iter()
-            .filter_map(|id| package(&resolver, id))
+            .filter_map(|id| package(resolver, id))
             .collect();
         level = loaded
             .iter()

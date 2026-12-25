@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     config::{Config, Left, Project},
-    glob::{Matcher, relative, slashes},
+    glob::{Matcher, join, relative, slashes},
     graph::{Graph, Module},
     pack,
     probe::{self, Failure},
@@ -93,6 +93,7 @@ struct Planned {
     path: String,
     kind: Kind,
     options: Option<serde_json::Value>,
+    tags: Vec<String>,
 }
 
 struct Run {
@@ -223,9 +224,14 @@ fn matchers(config: &Config) -> Result<Vec<Arc<Matcher>>, String> {
         .projects
         .iter()
         .map(|project| {
-            Matcher::new(&project.include, &project.exclude)?
-                .with_sources(&project.include_source)
-                .map(Arc::new)
+            let Project {
+                dir,
+                include,
+                exclude,
+                include_source,
+                ..
+            } = project;
+            Matcher::new(dir, include, exclude, include_source).map(Arc::new)
         })
         .collect::<Result<_, _>>()
         .map_err(|glob| format!("the file pattern {glob}"))
@@ -255,6 +261,15 @@ fn environment_of(text: &str, project: &Project) -> (String, Option<serde_json::
     (name, options)
 }
 
+/// What `@module-tag` comments give to every test of the file.
+fn tags_of(text: &str) -> Vec<String> {
+    static TAG: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?://|\*)\s*@module-tag\s+([\w/-]+)\b").unwrap());
+    TAG.captures_iter(text)
+        .map(|found| found[1].to_owned())
+        .collect()
+}
+
 /// Splits like Vitest, by the hash of the path: every machine gets the same answer without
 /// knowing how long the files take. `vitest_adapter.mjs` has the same code, because one part
 /// can need Vitest's own engine while the others do not.
@@ -269,8 +284,20 @@ fn take_shard(plan: &mut Vec<Planned>, Shard { index, count }: Shard) {
     plan.drain(..start(index - 1));
 }
 
+/// What the config is read with, and cached for.
 fn json(options: &serde_json::Map<String, serde_json::Value>) -> String {
-    serde_json::to_string(options).expect("options are valid JSON")
+    let mut options = options.clone();
+    // Only the report needs it. Here, `--changed` would throw away the cache of other runs.
+    if let Some(coverage) = options
+        .get_mut("coverage")
+        .and_then(|it| it.as_object_mut())
+    {
+        coverage.remove("changed");
+        if coverage.is_empty() {
+            options.remove("coverage");
+        }
+    }
+    serde_json::to_string(&options).expect("options are valid JSON")
 }
 
 impl Session {
@@ -312,13 +339,16 @@ impl Session {
                 return Err(format!("coverage without {PROVIDER}"));
             }
         }
+        if settings.watch && config.watch_patterns {
+            return Err("watchTriggerPatterns".into());
+        }
         let matchers = matchers(&config)?;
         let durations = fs::read(cache.join("durations.json"))
             .ok()
             .and_then(|text| serde_json::from_slice(&text).ok())
             .unwrap_or_default();
         let (sender, replies) = mpsc::unbounded_channel();
-        let vite = Vite::new(&root, &cache, &config.vitest, &settings.options, closed);
+        let vite = Vite::new(&root, &cache, &settings.options, closed);
         Ok(Some(Self {
             coverage: measures.then(|| Coverage {
                 folder: cache.join(format!("coverage-{}", std::process::id())),
@@ -381,7 +411,7 @@ impl Session {
         if self.logs.borrow().filter.is_none() {
             let id = self.next_worker;
             self.next_worker += 1;
-            let filter = self.start_helper(id, worker::LOGS)?;
+            let filter = self.start_helper(id, "logs.mjs")?;
             self.logs.borrow_mut().filter = Some(filter);
         }
         let mut logs = self.logs.borrow_mut();
@@ -449,15 +479,21 @@ impl Session {
         }
     }
 
-    /// A process that reads the config again, with Vitest.
-    fn start_helper(&self, id: usize, code: &str) -> Result<Worker, String> {
-        let script = worker::script(&self.cache, code)
+    /// A process that reads the config again.
+    fn start_helper(&self, id: usize, name: &str) -> Result<Worker, String> {
+        let script = worker::helper(&self.cache, name)
             .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
         let kind = (0, "helper".to_owned());
-        let helper = Worker::start(id, kind, &self.root, &[], false, &script, &self.sender)
-            .map_err(|error| format!("Node.js did not start ({error})"))?;
+        let helper = Worker::start(
+            id,
+            kind,
+            &self.root,
+            &worker::Node::default(),
+            &script,
+            &self.sender,
+        )
+        .map_err(|error| format!("Node.js did not start ({error})"))?;
         helper.send(&Order::Prepare {
-            vitest: slashes(&self.config.vitest),
             options: &self.settings.options,
             merge: None,
         });
@@ -541,12 +577,12 @@ impl Session {
         let mut plan = Vec::new();
         for (index, project) in self.config.projects.iter().enumerate() {
             let paths = if files.is_empty() {
-                self.matchers[index].find(&project.dir, &project.dir)
+                self.matchers[index].find_all()
             } else {
                 files
                     .iter()
                     .filter(|file| file.project == project.name)
-                    .map(|file| self.root.join(&file.path))
+                    .map(|file| join(&self.root, &file.path))
                     .filter(|path| path.is_file())
                     .collect()
             };
@@ -591,19 +627,28 @@ impl Session {
             path: slashes(path),
             kind: (index, environment),
             options,
+            tags: tags_of(&text),
         })
+    }
+
+    /// The first of `files` that the config says to run every test for. `**/package.json` is one of
+    /// them, unless the config names others.
+    fn decides_everything<'a>(
+        &self,
+        mut files: impl Iterator<Item = &'a String>,
+    ) -> Result<Option<&'a String>, String> {
+        let triggers = Matcher::new(Path::new(""), &self.config.rerun_triggers, &[], &[])
+            .map_err(|glob| format!("the file pattern {glob}"))?;
+        Ok(files.find(|file| triggers.is_test(file.trim_start_matches('/'))))
     }
 
     /// Leaves out the tests that load none of the changed files.
     fn keep_affected(&mut self, plan: &mut Vec<Planned>, changed: &[String]) -> Result<(), String> {
-        let triggers = Matcher::new(&self.config.rerun_triggers, &[])
-            .map_err(|glob| format!("the file pattern {glob}"))?;
-        if let Some(file) = changed.iter().find(|file| {
+        let of_config = changed.iter().find(|file| {
             let path = PathBuf::from(file);
-            self.config.files.contains(&path)
-                || self.config.global_setup.contains(&path)
-                || triggers.is_test(file.trim_start_matches('/'))
-        }) {
+            self.config.files.contains(&path) || self.config.global_setup.contains(&path)
+        });
+        if let Some(file) = of_config.or(self.decides_everything(changed.iter())?) {
             let file = relative(&self.root, Path::new(file));
             self.emit(Event::Warning {
                 message: format!("{file} changed, so every test runs."),
@@ -685,7 +730,8 @@ impl Session {
         if complete {
             self.known.clear();
         }
-        let empty = plan.is_empty() && !update && !self.unaffected;
+        // `/update` has nothing to do when nothing failed.
+        let empty = plan.is_empty() && (complete || !update) && !self.unaffected;
         self.known
             .extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
         // The slowest first, so none is left alone at the end. New files count as slow.
@@ -735,6 +781,7 @@ impl Session {
             self.host = Some(
                 Host::start(
                     &self.root,
+                    &self.cache,
                     watch,
                     projects,
                     &self.settings.options,
@@ -831,7 +878,9 @@ impl Session {
         entries.extend(self.dom.values().cloned());
         entries.sort();
         entries.dedup();
-        let packages = pack::prepare(&self.cache, &probe::installed(&self.root), &entries)
+        let installed = probe::installed(&self.root);
+        let conditions = &self.config.package_conditions;
+        let packages = pack::prepare(&self.cache, &installed, conditions, &entries)
             .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
         if self.packages != packages {
             // Only workers that did not start yet can still take another script.
@@ -879,14 +928,17 @@ impl Session {
         let id = self.next_worker;
         self.next_worker += 1;
         let project = &self.config.projects[kind.0];
-        let script = worker::script(&self.cache, worker::RUNNER)
+        let script = worker::scripts(&self.cache, worker::RUNNER)
             .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
         let worker = Worker::start(
             id,
             kind,
             &self.root,
-            &project.exec_argv,
-            project.threads,
+            &worker::Node {
+                env: Some(&self.config.env),
+                exec_argv: &project.exec_argv,
+                thread: project.threads,
+            },
             &script,
             &self.sender,
         )
@@ -939,7 +991,7 @@ impl Session {
         self.next_worker += 1;
         probe::create_folder(&coverage.folder)
             .map_err(|error| format!("a cache folder that cannot be written ({error})"))?;
-        let reporter = self.start_helper(id, worker::COVERAGE)?;
+        let reporter = self.start_helper(id, "coverage.mjs")?;
         if let Some(coverage) = &mut self.coverage {
             coverage.reporter = Some(reporter);
         }
@@ -1080,6 +1132,7 @@ impl Session {
                 path: &planned.path,
                 modules,
                 environment_options: planned.options,
+                tags: planned.tags,
                 pattern: self.selection.pattern.as_deref(),
                 lines: self.selection.lines(&planned.file.path),
                 update: run.update,
@@ -1267,7 +1320,7 @@ impl Session {
                 self.setup = Some(Setup { env, provided });
                 self.init_workers();
             }
-            Reply::SetupWatches => return Err("a globalSetup that uses onTestsRerun".into()),
+            Reply::SetupUnfit { what } => return Err(what),
             Reply::SetupFailed { name, message } => self.setup_failed(name, message),
             Reply::HostExited { .. } if self.setup.is_none() => {
                 self.emit(Event::Fatal {
@@ -1415,6 +1468,12 @@ impl Session {
                 let file = worker.job.as_ref().map(|job| job.file.clone());
                 self.emit(Event::Log { stream, text, file });
             }
+            Reply::Unfit { what } => {
+                return Err(format!(
+                    "Vitest {}, which has no {what}",
+                    self.config.version
+                ));
+            }
             Reply::Broken { message } => return self.lost(index, &message),
             Reply::Exited => {
                 return self.lost(
@@ -1426,7 +1485,7 @@ impl Session {
             | Reply::Shown { .. }
             | Reply::Setup { .. }
             | Reply::SetupFailed { .. }
-            | Reply::SetupWatches
+            | Reply::SetupUnfit { .. }
             | Reply::HostExited { .. } => {}
         }
         Ok(())
@@ -1569,7 +1628,7 @@ impl Session {
         self.filter_said(Reply::Exited);
         self.matchers = matchers(&config)?;
         self.config = config;
-        self.vite.restart(&self.config.vitest);
+        self.vite.restart();
         self.dom.clear();
         self.graphs.clear();
         self.abandon();
@@ -1598,10 +1657,11 @@ impl Session {
             || paths.iter().any(|path| {
                 self.config.files.contains(path)
                     || self.config.global_setup.contains(path)
-                    || path
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with(".env"))
-                    || path.ends_with("tsconfig.json")
+                    || path.file_name().is_some_and(|name| {
+                        let name = name.to_string_lossy();
+                        name.starts_with(".env")
+                            || (name.starts_with("tsconfig") && name.ends_with(".json"))
+                    })
             })
         {
             match probe::read(&self.root, &self.cache, &json(&self.settings.options)).await {
@@ -1651,7 +1711,7 @@ impl Session {
                 if let Some(watcher) = &mut self.watcher {
                     watcher.follow(&project.root, &self.matchers[index]);
                 }
-                paths.extend(self.matchers[index].find(&project.dir, &folder));
+                paths.extend(self.matchers[index].find_below(&folder));
             }
         }
 
@@ -1668,7 +1728,18 @@ impl Session {
             };
         }
         self.vite.forget();
-        let mut run = self.affected(self.known.values(), &files, came_or_went);
+        // A test that makes a folder with a `package.json` in it would run forever.
+        let old = files.iter().filter(|file| {
+            let path = Path::new(file);
+            path.is_file() && !path.parent().is_some_and(|it| paths.contains(it))
+        });
+        let mut run = if self.decides_everything(old)?.is_some() {
+            // It can change where an import leads.
+            came_or_went = true;
+            self.known.keys().cloned().collect()
+        } else {
+            self.affected(self.known.values(), &files, came_or_went)
+        };
         let mut forgotten = Vec::new();
         for graph in self.graphs.values_mut() {
             forgotten.extend(if came_or_went {
@@ -1700,9 +1771,7 @@ impl Session {
                             path: shown.clone(),
                         });
                     }
-                } else if self.matchers[index].has_tests(&project.dir, path)
-                    && self.selection.includes(&shown)
-                {
+                } else if self.matchers[index].has_tests(path) && self.selection.includes(&shown) {
                     // Again even when known, because its environment comment can be new.
                     let planned = Self::planned(index, project, path, shown.clone())?;
                     self.known.insert(file.clone(), planned);

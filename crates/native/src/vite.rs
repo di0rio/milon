@@ -16,7 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::{glob::slashes, worker};
+use crate::worker;
 
 /// One file as Vite compiled it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,7 +43,6 @@ enum Answer {
 pub struct Vite {
     root: PathBuf,
     cache: PathBuf,
-    vitest: PathBuf,
     options: serde_json::Map<String, serde_json::Value>,
     process: Option<Process>,
     /// milon is gone.
@@ -76,14 +75,12 @@ impl Vite {
     pub fn new(
         root: &Path,
         cache: &Path,
-        vitest: &Path,
         options: &serde_json::Map<String, serde_json::Value>,
         closed: Arc<AtomicBool>,
     ) -> Self {
         Self {
             root: root.to_owned(),
             cache: cache.to_owned(),
-            vitest: vitest.to_owned(),
             options: options.clone(),
             process: None,
             closed,
@@ -126,8 +123,7 @@ impl Vite {
     }
 
     /// The config changed.
-    pub fn restart(&mut self, vitest: &Path) {
-        self.vitest = vitest.to_owned();
+    pub fn restart(&mut self) {
         self.process = None;
     }
 
@@ -135,7 +131,7 @@ impl Vite {
         let process = match &mut self.process {
             Some(process) => process,
             none => none.insert(
-                start(&self.root, &self.cache, &self.vitest, &self.options)
+                start(&self.root, &self.cache, &self.options)
                     .map_err(|error| format!("Node.js did not start ({error})"))?,
             ),
         };
@@ -174,13 +170,12 @@ fn listen(process: &Process, closed: &AtomicBool) -> std::io::Result<Answer> {
 fn start(
     root: &Path,
     cache: &Path,
-    vitest: &Path,
     options: &serde_json::Map<String, serde_json::Value>,
 ) -> std::io::Result<Process> {
     let mut command = Command::new("node");
     command
-        .arg(worker::script(cache, worker::VITE)?)
-        .arg(json!({ "vitest": slashes(vitest), "options": options }).to_string())
+        .arg(worker::helper(cache, "vite.mjs")?)
+        .arg(json!({ "options": options }).to_string())
         .current_dir(root)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
