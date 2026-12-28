@@ -4,7 +4,10 @@ import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 
-const thread = new Worker(pathToFileURL(process.argv[1]), { execArgv: [] })
+// The thread has all flags of this process already. These are named again, because `fork` in a
+// test gives the child what `process.execArgv` says.
+const execArgv = process.execArgv.flatMap((flag, at, all) => (flag === '--conditions' ? [flag, all[at + 1]] : []))
+const thread = new Worker(pathToFileURL(process.argv[1]), { execArgv })
 createInterface({ input: process.stdin })
   .on('line', line => thread.postMessage(line))
   // milon is gone. Do not outlive it.

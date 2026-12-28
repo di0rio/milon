@@ -3667,3 +3667,41 @@ fn a_package_that_needs_the_worker_of_vitest_moves_the_run_there() {
         assert!(said.contains("because of vitest/runtime"), "{said}");
     }
 }
+
+/// `fork` gives them the flags of the process or thread.
+#[test]
+fn child_processes_get_the_conditions_of_the_project() {
+    for engine in ENGINES {
+        for pool in ["forks", "threads"] {
+            let config = format!(
+                "export default {{ ssr: {{ resolve: {{ conditions: ['mine', 'module', 'node'] }} }}, test: {{ pool: '{pool}' }} }}"
+            );
+            let it = project(
+                &format!("conditions{engine}-{pool}"),
+                &[
+                    ("vitest.config.ts", &config),
+                    ("child.cjs", "process.send(require('two'))\n"),
+                    (
+                        "node_modules/two/package.json",
+                        r#"{ "name": "two", "version": "1.0.0", "exports": { "mine": "./mine.js", "default": "./other.js" } }"#,
+                    ),
+                    ("node_modules/two/mine.js", "module.exports = 'mine'\n"),
+                    ("node_modules/two/other.js", "module.exports = 'other'\n"),
+                    (
+                        "a.test.ts",
+                        "import { fork } from 'node:child_process'
+import { expect, it } from 'vitest'
+it('has them', async () => {
+  const child = fork(new URL('./child.cjs', import.meta.url))
+  expect(await new Promise(done => child.once('message', done))).toBe('mine')
+})
+",
+                    ),
+                ],
+            );
+            let output = milon(&it.0, &[engine]);
+            let text = stdout(&output) + &stderr(&output);
+            assert_eq!(output.status.code(), Some(0), "{engine} {pool} {text}");
+        }
+    }
+}
