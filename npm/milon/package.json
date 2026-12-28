@@ -19,7 +19,8 @@
   },
   "files": [
     "bin",
-    "binaries"
+    "binaries",
+    "THIRD-PARTY-LICENSES.txt"
   ],
   "engines": {
     "node": ">=22.12"

@@ -1,10 +1,11 @@
 // Builds the publishable package in npm/dist/milon, with the binary of every system inside.
-// One package of about 4 MB is easier to publish and to understand than one per system.
+// One package of about 21 MB is easier to publish and to understand than one per system.
 //
 //   node npm/pack.mjs <folder>            every target, from <folder>/<target>/milon[.exe]
 //   node npm/pack.mjs <folder> linux-x64  only this one, for a local try
-import { chmodSync, copyFileSync, cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { chmodSync, copyFileSync, cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 const [binaries, only] = process.argv.slice(2)
 const here = import.meta.dirname
@@ -12,7 +13,8 @@ const root = join(here, '..')
 const dist = join(here, 'dist')
 const folder = join(dist, 'milon')
 
-const targets = Object.keys(JSON.parse(readFileSync(join(here, 'targets.json'), 'utf8')))
+const systems = JSON.parse(readFileSync(join(here, 'targets.json'), 'utf8'))
+const targets = Object.keys(systems)
 const main = JSON.parse(readFileSync(join(here, 'milon/package.json'), 'utf8'))
 // Cargo.toml is the one place that holds the version.
 main.version = /\[workspace\.package\]\s+version = "([^"]+)"/.exec(readFileSync(join(root, 'Cargo.toml'), 'utf8'))[1]
@@ -21,6 +23,7 @@ rmSync(dist, { recursive: true, force: true })
 cpSync(join(here, 'milon'), folder, { recursive: true })
 writeFileSync(join(folder, 'package.json'), `${JSON.stringify(main, null, 2)}\n`)
 copyFileSync(join(root, 'LICENSE'), join(folder, 'LICENSE'))
+writeFileSync(join(folder, 'THIRD-PARTY-LICENSES.txt'), licenses())
 
 // npm does not serve files from the repository, so images and pages need full links.
 const repo = 'di0rio/milon'
@@ -38,3 +41,31 @@ for (const target of only ? [only] : targets) {
   chmodSync(join(to, binary), 0o755)
 }
 console.log(`npm/dist/milon is ready with version ${main.version}`)
+
+/** The licences of the Rust packages in the binaries, which ask to go along with every copy. */
+function licenses() {
+  const cargo = (...args) => execFileSync('cargo', [...args, '--locked'], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28 })
+  // What only runs while Rust compiles is in no binary.
+  const trees = Object.values(systems).map(({ rust }) => cargo('tree', '-p', 'milon', '-e', 'normal,no-proc-macro', '--target', rust, '--prefix', 'none', '-f', '{p}'))
+  const used = new Set(trees.join('\n').split('\n').map(line => line.split(' ').slice(0, 2).join(' ')))
+  const { packages } = JSON.parse(cargo('metadata', '--format-version', '1'))
+  const [, mit] = /(Permission is hereby granted[^]*)/.exec(readFileSync(join(root, 'LICENSE'), 'utf8'))
+
+  // Many packages have the same text.
+  const texts = new Map()
+  for (const { name, version, source, license, authors, repository, manifest_path } of packages) {
+    if (!source || !used.has(`${name} v${version}`)) continue
+    const from = dirname(manifest_path)
+    const all = readdirSync(from, { withFileTypes: true }).filter(file => file.isFile() && /^(licen[cs]e|copying|copyright|notice|unlicense)/i.test(file.name)).map(file => file.name)
+    // Of two licences to choose from, one is enough.
+    const ofMit = license?.includes('MIT') && !license.includes('AND') ? all.filter(file => /mit/i.test(file)) : []
+    const found = (ofMit.length > 0 ? ofMit : all).map(file => readFileSync(join(from, file), 'utf8').replaceAll('\r', '').trim())
+    if (found.length === 0) {
+      if (!license?.includes('MIT')) throw new Error(`${name} ${version} has no licence file, and its licence is ${license}. Add its text here.`)
+      found.push(`The package has no file with its licence, which is ${license}.\nAuthors: ${authors.join(', ') || 'see the repository'}\n${repository}\n\n${mit.trim()}`)
+    }
+    for (const text of found) texts.set(text, [...(texts.get(text) ?? []), `${name} ${version} (${license})`])
+  }
+  const parts = [...texts].map(([text, names]) => `${names.sort().join('\n')}\n\n${text}\n`).sort()
+  return `milon contains the packages below. Each one has the licence that follows its name.\n\n${parts.join(`\n${'-'.repeat(80)}\n\n`)}`
+}
