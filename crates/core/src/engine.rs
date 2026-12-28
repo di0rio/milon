@@ -745,7 +745,10 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
     /// Only the type tests run in Vitest, and its compiler notices changes by itself.
     #[tokio::test]
     async fn type_tests_watch_next_to_the_others() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tmp-watch-types");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../fixtures/tmp-watch-types-{}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let folder = Folder(root);

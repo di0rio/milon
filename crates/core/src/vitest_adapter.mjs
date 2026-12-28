@@ -72,6 +72,8 @@ let complete = false
 let cancelling = false
 let finish
 const unfinished = new Set()
+/** The files that failed. Vitest can say `passed` when the compiler of the type tests runs again. */
+const broken = new Set()
 const reported = new Set()
 
 /** Logs that show up only when their test fails. */
@@ -138,6 +140,7 @@ const reporter = {
     const specifications = withTypes(started)
     startedAt = performance.now()
     unfinished.clear()
+    broken.clear()
     reported.clear()
     quiet.clear()
     running = true
@@ -150,7 +153,7 @@ const reporter = {
       complete,
     })
     if (vitest.config.sequence.sequencer.name === 'RandomSequencer' || vitest.projects.some(({ config }) => config.sequence.shuffle)) {
-      emit({ type: 'log', stream: 'stdout', text: `Random order, with the seed ${vitest.config.sequence.seed}`, file: null })
+      emit({ type: 'log', stream: 'stdout', text: `Random order, with the seed ${vitest.getSeed?.() ?? vitest.config.sequence.seed}`, file: null })
     }
     // Runs that Vitest starts by itself cover only what changed.
     complete = false
@@ -195,7 +198,10 @@ const reporter = {
     for (const test of module.children.allTests('failed')) {
       if (!reported.has(test.id)) reporter.onTestCaseResult(test)
     }
-    if (module.state() === 'failed') printQuiet(module.id)
+    if (module.state() === 'failed') {
+      broken.add(module.id)
+      printQuiet(module.id)
+    } else broken.delete(module.id)
     const timing = module.diagnostic()
     emit({
       type: 'file_finished',
@@ -244,7 +250,7 @@ const reporter = {
     finish = () => emit({
       type: 'run_finished',
       // A missed coverage threshold only sets the exit code.
-      outcome: (failed || process.exitCode) && reason === 'passed' ? 'failed' : reason,
+      outcome: (failed || broken.size > 0 || process.exitCode) && reason === 'passed' ? 'failed' : reason,
       duration_ms: performance.now() - startedAt,
       errors: errors.map(error => ({
         path: error?.VITEST_TEST_PATH ? toPath(error.VITEST_TEST_PATH) : null,
