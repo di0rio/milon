@@ -822,18 +822,22 @@ async function saveCounts() {
 
 // ---- Debugger ------------------------------------------------------------------------------
 
-/** Opens the port, and waits there until a debugger comes. Then it stops in the first test file. */
+let breakpoints
+/** Opens the port, and waits there until a debugger comes. Then it stops in each test file. */
 async function openDebugger({ host, port, waits, stops }) {
   const inspector = await import('node:inspector')
   // The next files of this process keep the debugger.
-  if (inspector.url()) return
-  keepMapsInCode()
-  inspector.open(port, host, waits)
+  if (!inspector.url()) {
+    keepMapsInCode()
+    inspector.open(port, host, waits)
+  }
   if (!stops) return
-  const session = new inspector.Session()
-  session.connect()
-  session.post('Debugger.enable')
-  session.post('Debugger.setBreakpointByUrl', { lineNumber: 0, url: pathToFileURL(job.path).href })
+  if (!breakpoints) {
+    breakpoints = new inspector.Session()
+    breakpoints.connect()
+    breakpoints.post('Debugger.enable')
+  }
+  breakpoints.post('Debugger.setBreakpointByUrl', { lineNumber: 0, url: pathToFileURL(job.path).href })
 }
 
 // ---- Orders of Rust ------------------------------------------------------------------------

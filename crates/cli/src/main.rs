@@ -222,7 +222,13 @@ impl Options {
         if let Some(address) = &self.inspect_brk {
             set(
                 "inspectBrk",
-                address.clone().map_or(true.into(), Into::into),
+                match address {
+                    None => true.into(),
+                    // As text, it would be the name of a host.
+                    Some(address) => address
+                        .parse::<u16>()
+                        .map_or_else(|_| address.clone().into(), Value::from),
+                },
             );
             set("fileParallelism", false.into());
             set("testTimeout", 0.into());

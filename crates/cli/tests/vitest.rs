@@ -2080,13 +2080,17 @@ export default { test: { projects: [project('mine', {}), project('shared', { iso
 
 /// Starts milon for a debugger that never comes. Returns what it said until it waits.
 #[cfg(unix)]
-fn wait_for_debugger(fixture: &str) -> String {
+/// `host` can be empty, because a port alone is enough.
+fn wait_for_debugger(fixture: &str, host: &str) -> String {
     // The port is free again when the listener is gone.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
     let mut child = command(fixture)
-        .args(["--engine=native", &format!("--inspect-brk={address}")])
+        .args([
+            "--engine=native",
+            &format!("--inspect-brk={host}{}", address.port()),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -2190,14 +2194,16 @@ fn a_debugger_can_attach() {
             ("a.test.ts", test),
         ],
     );
-    let said = wait_for_debugger(&it.0);
-    assert!(said.starts_with("Debugger listening on"), "{said}");
+    for host in ["", "127.0.0.1:"] {
+        let said = wait_for_debugger(&it.0, host);
+        assert!(said.starts_with("Debugger listening on"), "{said}");
+    }
     // Two engines would open the same port.
     it.write(
         "vitest.config.mjs",
         "export default { test: { projects: [true, false].map(isolate => ({ test: { name: `${isolate}`, isolate } })) } }",
     );
-    let said = wait_for_debugger(&it.0);
+    let said = wait_for_debugger(&it.0, "127.0.0.1:");
     assert!(said.contains("This project runs with Vitest's"), "{said}");
 }
 
