@@ -798,16 +798,13 @@ impl Session {
         let empty = plan.is_empty() && (complete || !update) && !self.unaffected;
         self.known
             .extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
-        // The slowest first, so none is left alone at the end. New files count as slow.
-        plan.sort_by(|a, b| {
-            let time = |it: &Planned| {
-                self.durations
-                    .get(&it.file.path)
-                    .copied()
-                    .unwrap_or(f64::MAX)
-            };
-            let failed = |it: &Planned| self.failed.contains(&it.file);
-            failed(b).cmp(&failed(a)).then(time(b).total_cmp(&time(a)))
+        // The slowest first, so none is left alone at the end. New files count as slow, and the
+        // largest of them as the slowest, as in Vitest.
+        plan.sort_by_cached_key(|it| {
+            let time = self.durations.get(&it.file.path);
+            let size = || fs::metadata(&it.path).map_or(0, |data| data.len());
+            let guess = time.map_or_else(|| (true, size()), |time| (false, *time as u64));
+            std::cmp::Reverse((self.failed.contains(&it.file), guess))
         });
         if let Some(seed) = self.config.seed.filter(|_| self.config.shuffles_files) {
             let name =
