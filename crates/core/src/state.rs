@@ -18,6 +18,9 @@ pub struct RunState {
     pub run_done: usize,
 }
 
+/// Below this, nobody waits long enough to care.
+const SLOW_FILE_MS: f64 = 3000.0;
+
 /// A test that prints in a loop must not fill the memory.
 const MAX_LOG_LINES: usize = 1000;
 
@@ -185,6 +188,16 @@ impl RunState {
             .map(|(id, _)| id)
     }
 
+    /// A file whose tests were most of the run, when others could have shared its time.
+    pub fn slow_file(&self, run_ms: f64) -> Option<(&FileId, &FileState)> {
+        let (id, file) = self
+            .files
+            .iter()
+            .max_by(|a, b| a.1.timings.tests.total_cmp(&b.1.timings.tests))?;
+        let slow = file.timings.tests;
+        (self.files.len() > 1 && slow >= SLOW_FILE_MS && slow > run_ms * 0.6).then_some((id, file))
+    }
+
     fn file(&mut self, id: &FileId) -> &mut FileState {
         self.files.entry(id.clone()).or_default()
     }
@@ -194,6 +207,13 @@ impl FileState {
     pub fn duration_ms(&self) -> f64 {
         let t = &self.timings;
         t.environment + t.setup + t.import + t.tests
+    }
+
+    pub fn slowest_tests(&self) -> Vec<&TestReport> {
+        let mut tests: Vec<_> = self.tests.iter().collect();
+        tests.sort_by(|a, b| b.duration_ms.total_cmp(&a.duration_ms));
+        tests.truncate(3);
+        tests
     }
 
     pub fn failed_tests(&self) -> impl Iterator<Item = &TestReport> {
@@ -235,6 +255,28 @@ mod tests {
                 ..TestReport::default()
             },
         }
+    }
+
+    #[test]
+    fn a_file_that_is_most_of_the_run_is_found() {
+        let mut state = RunState::default();
+        for (path, tests) in [("a", 5000.0), ("b", 1000.0)] {
+            state.apply(&Event::FileFinished {
+                file: id(path),
+                status: Status::Passed,
+                errors: vec![],
+                timings: Timings {
+                    tests,
+                    ..Timings::default()
+                },
+                obsolete: vec![],
+            });
+        }
+        assert_eq!(state.slow_file(6000.0).unwrap().0, &id("a"));
+        // Other files filled the time.
+        assert!(state.slow_file(20_000.0).is_none());
+        state.files.remove(&id("b"));
+        assert!(state.slow_file(6000.0).is_none(), "nothing to share with");
     }
 
     #[test]

@@ -6,7 +6,7 @@ use anstream::{eprintln, println};
 use anstyle::{AnsiColor, Style};
 use milon_core::{
     state::{Counts, RunState},
-    text::{duration, file_name, plural},
+    text::{duration, file_name, plural, slow_file},
 };
 use milon_protocol::{Event, Kind, Location, Status, Stream, TestError, UnhandledError};
 
@@ -109,6 +109,10 @@ pub fn summary(state: &RunState, duration_ms: f64) {
         }
     }
     println!("{BOLD}Time{BOLD:#}   {}", duration(duration_ms));
+    let slow = slow_file(state, duration_ms);
+    if !slow.is_empty() {
+        println!("\n{DIM}{}{DIM:#}", slow.join("\n"));
+    }
 }
 
 /// Shows failures and annotations next to the code of a pull request on GitHub.
