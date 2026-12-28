@@ -3637,7 +3637,13 @@ fn a_missing_import_fails_the_file_only_with_a_dom() {
 
 #[test]
 fn files_of_the_public_folder_have_an_address() {
-    for engine in ENGINES {
+    // On Windows, Vitest itself takes the address for a path and fails.
+    let engines = if cfg!(windows) {
+        &ENGINES[1..]
+    } else {
+        &ENGINES
+    };
+    for engine in engines {
         for environment in ["node", "jsdom"] {
             let it = project(
                 &format!("public{engine}-{environment}"),
