@@ -42,6 +42,7 @@ const defaults = major => ({
   unstubEnvs: false,
   include: ['**/*.{test,spec}.?(c|m)[jt]s?(x)'],
   exclude: NEVER_TESTS,
+  typecheck: { checker: 'tsc', include: ['**/*.{test,spec}-d.?(c|m)[jt]s?(x)'], exclude: NEVER_TESTS },
   forceRerunTriggers: ['**/package.json', '**/{vitest,vite}.config.*'],
   reporters: [],
   silent: false,

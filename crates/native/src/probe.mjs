@@ -74,7 +74,8 @@ async function viteFiles({ vite, test, module }) {
 
 function blockers(test) {
   if (test.browser?.enabled) return 'browser mode'
-  if (test.typecheck?.enabled) return 'type tests'
+  // Then no other test runs.
+  if (test.typecheck?.enabled && test.typecheck.only) return 'typecheck.only'
   if (test.benchmark?.enabled) return 'benchmarks'
   if (typeof test.onUnhandledError === 'function') return 'onUnhandledError'
   if (test.isolate === false) return 'isolate: false'
@@ -200,6 +201,7 @@ try {
       const differs = String(conditions) !== String(package_conditions)
       projects.push({
         name: project.name || null,
+        types: test.typecheck?.enabled ? { include: test.typecheck.include, exclude: test.typecheck.exclude } : null,
         blocker: blockers(test) ?? (differs ? 'ssr.resolve.conditions that other projects do not have' : null),
         plain_class_names: test.css?.modules?.classNameStrategy === 'non-scoped',
         root: test.root,

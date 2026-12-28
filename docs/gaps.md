@@ -10,7 +10,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 
 | What | Notes |
 |---|---|
-| Type tests (`typecheck.enabled`) | The whole project goes to Vitest, also its normal tests. 2 of the 5 open source projects below |
+| Type tests (`typecheck.enabled`) | Only the type tests. The others stay in milon's engine, unless the project has a `globalSetup`, `typecheck.only` or another reason of this list |
 | Browser mode | |
 | `isolate: false` | |
 | Benchmarks | |
@@ -34,6 +34,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 
 ## Different, and seldom noticed
 
+- Type tests run at the same time as the others, and Vitest runs them last. So `--bail` does not leave them out, and a coverage report is also written when only a type test failed. The exit code is the same.
 - A cleanup that fails in a fixture of the worker fails the run. Vitest can lose that error.
 - When an `aroundEach` or `aroundAll` hook returns without waiting for `runTest()` or `runSuite()`, milon waits and gives the real result. Vitest leaves the test as pending, and the run passes even when the test fails later.
 - With more parts in `--shard` than test files, milon fails only the parts without a file. Vitest fails all of them.

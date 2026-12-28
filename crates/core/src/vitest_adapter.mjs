@@ -20,7 +20,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, coverage, bail, shard, options, coverage_file: coverageFile } = JSON.parse(process.argv[1])
+const { watch, coverage, bail, shard, options, coverage_file: coverageFile, only_types: onlyTypes } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -121,8 +121,21 @@ function printLog(log, onConsoleLog) {
   })
 }
 
+/** The type tests so far, while watching. */
+const typeTests = new Map()
+
+/** The compiler checks all type tests of a project at once, also when one of them changed. */
+function withTypes(specifications) {
+  const types = specifications.filter(({ pool }) => pool === 'typescript')
+  if (!watch || types.length === 0) return specifications
+  for (const spec of types) typeTests.set(`${spec.project.name}:${spec.moduleId}`, spec)
+  const checked = new Set(types.map(({ project }) => project))
+  return [...specifications.filter(({ pool }) => pool !== 'typescript'), ...[...typeTests.values()].filter(({ project }) => checked.has(project))]
+}
+
 const reporter = {
-  onTestRunStart(specifications) {
+  onTestRunStart(started) {
+    const specifications = withTypes(started)
     startedAt = performance.now()
     unfinished.clear()
     reported.clear()
@@ -143,6 +156,8 @@ const reporter = {
     complete = false
   },
   onTestModuleQueued(module) {
+    // The compiler watches the files too, and Vitest does not announce the runs that it starts.
+    if (!running) reporter.onTestRunStart([...typeTests.values()].filter(({ project }) => project.name === module.project.name))
     unfinished.add(module.id)
     emit({ type: 'file_started', file: fileId(module.project, module.moduleId) })
   },
@@ -212,6 +227,8 @@ const reporter = {
     if (file) emit({ type: 'file_removed', path: toPath(file) })
   },
   onTestRunEnd(modules, errors, reason) {
+    // The compiler started again before the last run was over, and this is its real end.
+    if (watch && !running) process.exitCode = undefined
     running = false
     for (const text of leaks()) emit({ type: 'warning', message: text })
     // Vitest 3 skips onTestModuleEnd when a file fails to import, and every version does it
@@ -274,6 +291,16 @@ async function loadVitest() {
 }
 
 let vitest
+
+/** milon runs the other tests. While watching, Vitest must not take them for its own. */
+function prepareTypes() {
+  if (!onlyTypes || !watch) return
+  for (const { config } of vitest.projects) {
+    config.typecheck.only = true
+    config.include = []
+    config.includeSource = []
+  }
+}
 
 async function prepareCoverage() {
   if (!vitest.config.coverage.enabled) return
@@ -352,12 +379,14 @@ async function run(command) {
   // This also fills the cache that `getModuleSpecifications` reads.
   const found = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
   const chosen = changed && files.length === 0 ? await affected(changed, found, filters) : found
-  const specifications =
+  const all =
     files.length > 0
       ? files.flatMap(({ path, project = '' }) =>
           vitest.getModuleSpecifications(resolve(root, path)).filter(spec => (spec.project.name || '') === project),
         )
       : shard ? takeShard(chosen) : chosen
+  // The parts count every file, so this comes after them.
+  const specifications = onlyTypes ? all.filter(({ pool }) => pool === 'typescript') : all
   if (specifications.length === 0) {
     // Vitest reports nothing for an empty run, and milon would wait forever.
     emit({ type: 'run_started', files: [], complete: true })
@@ -388,17 +417,19 @@ try {
   // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
   vitest = await createVitest(
     'test',
-    { root, watch, ...options, ...(bail !== null && { bail }), ...(coverage && { coverage: { ...options.coverage, enabled: true } }) },
+    { root, watch, ...options, ...(bail !== null && { bail }), ...(coverage && { coverage: { ...options.coverage, enabled: true } }), ...(onlyTypes && { coverage: { enabled: false } }) },
     { plugins: [replaceReporters(reporter)] },
     { stdout: logStream('stdout'), stderr: logStream('stderr') },
   )
   await prepareCoverage()
+  prepareTypes()
   if (reports.junit) reports.junit = resolve(vitest.config.root, reports.junit)
   emit({ type: 'ready', protocol: PROTOCOL_VERSION, engine: 'vitest', engine_version: version, reports })
 
   // A change in the config file replaces the Vite server and forgets the tests.
   vitest.onAfterSetServer(async () => {
     await prepareCoverage()
+    prepareTypes()
     if (lastRun) return run(lastRun)
   })
 

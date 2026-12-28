@@ -3409,3 +3409,67 @@ fn a_changed_env_file_of_a_project_is_read_again() {
         assert!(run().contains("is 2"), "{engine}");
     }
 }
+
+/// Only the type tests need Vitest. Both engines count them for the parts in the same way.
+#[test]
+fn type_tests_run_next_to_the_native_engine() {
+    let run = |engine: &str, args: &[&str]| {
+        let output = milon("types", &[&[engine, "--json"], args].concat());
+        let mut results = BTreeSet::new();
+        for line in stdout(&output).lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let kind = event["type"].as_str().unwrap();
+            if kind == "test_finished" {
+                let test = &event["test"];
+                let message = &test["errors"][0]["message"];
+                results.insert(format!("{} {} {message}", event["file"], test["status"]));
+            } else if kind == "run_finished" {
+                results.insert(format!("{} {}", event["outcome"], event["errors"]));
+            }
+        }
+        (output.status.code(), results, stdout(&output))
+    };
+    let [test, good, wrong] = ["src/double.test.ts", "good.test-d", "wrong.test-d.ts:5"];
+    for (args, has_types) in [
+        (&[][..], true),
+        (&["-t", "gives a number"], true),
+        (&["--shard=1/3"], false),
+        (&["--shard=2/3"], true),
+        (&["--shard=3/3"], true),
+        (&["--bail=1"], true),
+        (&[test], false),
+        (&[good], true),
+        (&[&format!("src/{wrong}")], true),
+        (&["nothing"], false),
+    ] {
+        let [vitest, native] = ENGINES.map(|engine| run(engine, args));
+        assert_eq!(native.0, vitest.0, "{args:?} {}", native.2);
+        assert_eq!(native.1, vitest.1, "{args:?} {}", native.2);
+        let said = native.2.contains("The type tests run with Vitest");
+        assert_eq!(said, has_types, "{args:?} {}", native.2);
+        // The project itself did not leave.
+        assert!(!native.2.contains("This project"), "{args:?} {}", native.2);
+    }
+}
+
+/// Vitest would prepare the setup a second time.
+#[test]
+fn type_tests_with_a_global_setup_stay_in_vitest() {
+    let it = project(
+        "types-setup",
+        &[
+            (
+                "vitest.config.ts",
+                "export default { test: { globalSetup: './setup.ts', typecheck: { enabled: true } } }",
+            ),
+            ("setup.ts", "export default () => {}"),
+            (
+                "a.test.ts",
+                "import { it } from 'vitest'\nit('passes', () => {})\n",
+            ),
+        ],
+    );
+    let output = milon(&it.0, &["--engine=native"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("because of type tests"));
+}

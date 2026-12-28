@@ -1,6 +1,7 @@
 //! Runs an engine process and speaks the protocol with it.
 
 use std::{
+    collections::BTreeSet,
     io,
     path::{Path, PathBuf},
     process::Stdio,
@@ -18,6 +19,7 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+use milon_native::Left;
 pub use milon_native::{merge_coverage, real_path};
 
 /// Embedded so milon stays a single binary with nothing to install in the project.
@@ -52,10 +54,15 @@ pub struct Engine {
     leaving: bool,
 }
 
-/// Vitest with some of the projects. Whoever reads the events sees a single run.
+type Ended = (Outcome, f64, Vec<UnhandledError>);
+
+/// Vitest with some of the projects or with the type tests. Whoever reads the events sees a
+/// single run.
 struct Side {
     process: Box<Process>,
     projects: Vec<String>,
+    /// The files that ran there, to find the type tests again.
+    files: BTreeSet<FileId>,
     gone: bool,
     /// How many runs the native engine and this one still have to finish.
     owed: [usize; 2],
@@ -63,13 +70,16 @@ struct Side {
     has_files: [bool; 2],
     /// The run that both work on was announced.
     open: bool,
-    /// What the first one said at its end.
-    ended: Option<(Outcome, f64, Vec<UnhandledError>)>,
+    /// Which one ended first, and what it said.
+    ended: Option<(usize, Ended)>,
 }
 
 impl Side {
     /// `None` when there is nothing to tell yet. `from` is 0 for the native engine.
     fn merge(&mut self, from: usize, event: Event) -> Option<Event> {
+        if let (1, Event::RunStarted { files, .. }) = (from, &event) {
+            self.files.extend(files.iter().cloned());
+        }
         match event {
             Event::Ready { .. } if from == 1 => None,
             Event::RunStarted {
@@ -105,9 +115,11 @@ impl Side {
                         outcome = Outcome::Passed;
                     }
                 }
-                let all = match self.ended.take() {
+                // The compiler of the type tests can start again, and then only its last word counts.
+                let other = self.ended.take().filter(|(other, _)| *other != from);
+                let all = match other {
                     None => (outcome, duration_ms, errors),
-                    Some((other, time, mut others)) => {
+                    Some((_, (other, time, mut others))) => {
                         others.extend(errors);
                         let worst = [Outcome::Interrupted, Outcome::Failed]
                             .into_iter()
@@ -117,7 +129,7 @@ impl Side {
                     }
                 };
                 if self.owed != [0, 0] {
-                    self.ended = Some(all);
+                    self.ended = Some((from, all));
                     return None;
                 }
                 self.open = false;
@@ -147,7 +159,8 @@ impl Side {
         [false, true].map(|side| {
             let is_mine = |file: &&FileId| {
                 let project = file.project.as_ref();
-                project.is_some_and(|it| self.projects.contains(it)) == side
+                let is_there = project.is_some_and(|it| self.projects.contains(it));
+                (is_there || self.files.contains(file)) == side
             };
             let mine: Vec<_> = files.iter().filter(is_mine).cloned().collect();
             // An empty list would mean every file.
@@ -260,9 +273,24 @@ impl Engine {
                         if self.leaving => {}
                     Some(milon_native::Output::Left(left)) => {
                         let mut settings = settings.clone();
-                        settings
-                            .options
-                            .insert("project".into(), left.projects.clone().into());
+                        let (projects, message) = match left {
+                            Left::Projects { projects, reason } => {
+                                let run = if projects.len() == 1 { "runs" } else { "run" };
+                                let names = projects.join(", ");
+                                let message = format!(
+                                    "{names} {run} with Vitest's own engine, because of {reason}."
+                                );
+                                settings
+                                    .options
+                                    .insert("project".into(), projects.clone().into());
+                                (projects, message)
+                            }
+                            Left::Types => {
+                                settings.only_types = true;
+                                let message = "The type tests run with Vitest's own engine.";
+                                (vec![], message.into())
+                            }
+                        };
                         let process = match Process::vitest(root, &settings) {
                             Ok(process) => process,
                             Err(error) => {
@@ -271,19 +299,10 @@ impl Engine {
                                 });
                             }
                         };
-                        let message = format!(
-                            "{} {} with Vitest's own engine, because of {}.",
-                            left.projects.join(", "),
-                            if left.projects.len() == 1 {
-                                "runs"
-                            } else {
-                                "run"
-                            },
-                            left.reason
-                        );
                         let side = self.side.insert(Side {
                             process: Box::new(process),
-                            projects: left.projects,
+                            projects,
+                            files: BTreeSet::new(),
                             gone: false,
                             owed: [0, 0],
                             has_files: [false; 2],
@@ -721,5 +740,89 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
         engine.request_shutdown().await;
         while engine.next_event().await.is_some() {}
         assert!(engine.exited_cleanly());
+    }
+
+    /// Only the type tests run in Vitest, and its compiler notices changes by itself.
+    #[tokio::test]
+    async fn type_tests_watch_next_to_the_others() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/tmp-watch-types");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = Folder(root);
+        let write = |file: &str, text: &str| std::fs::write(folder.0.join(file), text).unwrap();
+        let types = |kind: &str| {
+            format!(
+                "import {{ expectTypeOf, it }} from 'vitest'\nimport {{ one }} from './one'\nit('x', () => expectTypeOf(one()).toEqualTypeOf<{kind}>())\n"
+            )
+        };
+        write(
+            "vitest.config.mjs",
+            "export default { test: { typecheck: { enabled: true } } }",
+        );
+        write(
+            "tsconfig.json",
+            r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "skipLibCheck": true, "types": [] } }"#,
+        );
+        write("one.ts", "export const one = () => 1\n");
+        write(
+            "a.test.ts",
+            "import { expect, it } from 'vitest'\nimport { one } from './one'\nit('x', () => expect(one()).toBe(1))\n",
+        );
+        write("b.test-d.ts", &types("number"));
+        let settings = Settings {
+            watch: true,
+            ..Settings::default()
+        };
+        let mut engine = Engine::start(Kind::Native, &folder.0, settings).unwrap();
+        let run = Command::Run {
+            files: vec![],
+            filters: vec![],
+            changed: None,
+            name_pattern: None,
+            update: false,
+        };
+        engine.send(&run).await.unwrap();
+        let [test, type_test] = ["a.test.ts", "b.test-d.ts"].map(str::to_owned);
+        // New files can make the compiler start twice.
+        until(&mut engine, &type_test, Outcome::Passed).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for (kind, outcome) in [("string", Outcome::Failed), ("number", Outcome::Passed)] {
+            write("b.test-d.ts", &types(kind));
+            until(&mut engine, &type_test, outcome).await;
+        }
+        // Both engines notice this one.
+        write("one.ts", "export const one = () => 'one'\n");
+        let mut left = BTreeSet::from([test.clone(), type_test.clone()]);
+        while !left.is_empty() {
+            let (files, outcome) = next_run(&mut engine).await;
+            for file in files {
+                assert_eq!(outcome, Outcome::Failed, "{file}");
+                left.remove(&file);
+            }
+        }
+        // The interface asks for a single file by its name.
+        let again = Command::Run {
+            files: vec![FileId {
+                path: test.clone(),
+                project: None,
+            }],
+            filters: vec![],
+            changed: None,
+            name_pattern: None,
+            update: false,
+        };
+        engine.send(&again).await.unwrap();
+        assert_eq!(next_run(&mut engine).await, (vec![test], Outcome::Failed));
+        engine.request_shutdown().await;
+        while engine.next_event().await.is_some() {}
+    }
+
+    /// Waits for the run in which `file` ends like this. The watcher and the compiler can both
+    /// start one for the same change.
+    async fn until(engine: &mut Engine, file: &String, outcome: Outcome) {
+        while {
+            let (files, found) = next_run(engine).await;
+            !(files.contains(file) && found == outcome)
+        } {}
     }
 }
