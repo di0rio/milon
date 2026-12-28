@@ -90,7 +90,7 @@ The native engine, `crates/native/src`:
 - **Packages that Node.js cannot load are compiled like the project**, as in Vitest: `.ts`, `.css` and ES modules without `"type": "module"`. See `is_loadable` in `resolve.rs`.
 - **Nothing passes between test files.** Workers are reused, so new global state has to be restored in `worker.mjs`, or the worker marked `dirty`.
 - **No secrets in the cache of a CI.** There, `config.json` is never read or written. `in_ci` in `probe.rs` and `inCi` in `config.mjs` have the same names of variables. Do not cache anything else that comes from the config or from variables, such as what plugins compiled.
-- **The cache holds code that runs.** Never put it in a folder that other users can write to. `create_folder` refuses one that belongs to someone else.
+- **The cache holds code that runs.** Never put it in a folder that other users can write to. `create_folder` refuses one that belongs to someone else, except for root.
 - **A failed cache write never stops a run.** On Windows another process, such as an antivirus, can hold a file open, and then removing it fails too. Ignore the error, without a `catch` that can throw again. See `savePackages` in `worker.mjs`.
 - **No process stays behind.** Workers have their own process group and end with milon. On Windows a job (`job` in `worker.rs`) ends them when milon is killed. Look at `Drop` before you change how one starts.
 - **Paths use `/`** in ids and events, also on Windows. See `glob::slashes` and `real_path`.

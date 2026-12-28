@@ -82,7 +82,7 @@ pub fn cache_folder(root: &Path) -> PathBuf {
 pub fn create_folder(folder: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         let milon = folder
             .ancestors()
             .find(|it| it.file_name().is_some_and(|name| name == "milon"));
@@ -94,11 +94,12 @@ pub fn create_folder(folder: &Path) -> io::Result<()> {
             .recursive(true)
             .mode(0o700)
             .create(folder)?;
-        // Older versions left it open. Only its owner can close it, and code that another user
-        // can change must not run. Any other failure, such as a read-only disk, is no danger.
+        // Older versions left it open. Code that another user can change must not run, but root
+        // may use the cache of someone else, as containers do. A failure in a folder of one's own
+        // is no danger: the disk can be read-only, or know no modes.
         if let Some(milon) = milon
             && let Err(error) = fs::set_permissions(milon, fs::Permissions::from_mode(0o700))
-            && error.raw_os_error() == Some(nix::errno::Errno::EPERM as i32)
+            && fs::metadata(milon)?.uid() != nix::unistd::geteuid().as_raw()
         {
             return Err(io::Error::new(
                 error.kind(),
@@ -348,8 +349,14 @@ pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Fa
     // keep the cache where others can read it.
     let public = in_ci(|name| std::env::var_os(name));
     if public {
-        // Before anything can fail, because an older milon can have left one.
-        let _ = fs::remove_file(&path);
+        // Before anything can fail, because an older milon can have left them. What Vite
+        // compiled can hold values too.
+        for entry in fs::read_dir(cache).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            if name == "config.json" || name.to_string_lossy().starts_with("vite-") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     } else if let Some(cached) = fs::read(&path)
         .ok()
         .and_then(|text| serde_json::from_slice::<Cached>(&text).ok())
@@ -581,12 +588,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_cache_of_another_user_is_refused() {
-        use std::os::unix::fs::MetadataExt;
         let base = std::env::temp_dir().join(format!("milon-owner-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         // Root could close the folder of the system, so this must not run as root.
-        if fs::metadata(&base).unwrap().uid() != 0 {
+        if !nix::unistd::geteuid().is_root() {
             let milon = base.join("milon");
             std::os::unix::fs::symlink("/usr", &milon).unwrap();
             let error = create_folder(&milon).unwrap_err().to_string();

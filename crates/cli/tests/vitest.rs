@@ -504,7 +504,12 @@ fn a_ci_keeps_no_values_of_variables() {
             .unwrap()
             .next()
             .unwrap();
-        folder.unwrap().path().join("config.json").is_file()
+        let folder = folder.unwrap().path();
+        let compiled = folder.join("vite-0-false.json");
+        let kept = [folder.join("config.json"), compiled.clone()].map(|it| it.is_file());
+        // For the next run, as if Vite had compiled something.
+        std::fs::write(compiled, "{}").unwrap();
+        kept.contains(&true)
     };
     let token = ("VITE_TOKEN", "secret");
     assert!(kept(&[token]));
