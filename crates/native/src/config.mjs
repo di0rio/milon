@@ -19,7 +19,8 @@ const from = (root, path) => slashes(resolve(root, path))
 
 const { env } = process
 const CLOUDS = ['TF_BUILD', 'TEAMCITY_VERSION', 'JENKINS_URL', 'CODEBUILD_BUILD_ARN']
-export const inCi = env.CI ? env.CI !== 'false' : CLOUDS.some(name => env[name])
+// As in Vitest, any text counts, also `false`.
+export const inCi = Boolean(env.CI) || CLOUDS.some(name => env[name])
 
 const CONFIGS = ['vitest.config', 'vite.config'].flatMap(name => ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs'].map(type => `${name}.${type}`))
 const configIn = folder => {

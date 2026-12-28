@@ -1667,7 +1667,24 @@ fn a_snapshot_in_a_test_that_has_to_fail_is_a_mistake() {
     let test = "import { it } from 'vitest'\nit.fails('x', ({ expect }) => { expect(1).toMatchSnapshot() })\n";
     for engine in ENGINES {
         let it = project(&format!("must-fail{engine}"), &[("a.test.ts", test)]);
-        assert_eq!(milon(&it.0, &[engine]).status.code(), Some(1), "{engine}");
+        // Without `-u`, Vitest 4 writes no snapshot in a CI, and then the test does fail.
+        let output = milon(&it.0, &[engine, "-u"]);
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+    }
+}
+
+/// For Vitest any text in `CI` means a CI, where a new snapshot is a mistake.
+#[test]
+fn a_ci_that_is_false_is_still_a_ci() {
+    let test = "import { expect, it } from 'vitest'\nit('x', () => expect(1).toMatchSnapshot())\n";
+    for engine in ENGINES {
+        let it = project(&format!("ci-false{engine}"), &[("a.test.ts", test)]);
+        let output = command(&it.0)
+            .arg(engine)
+            .env("CI", "false")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{engine}");
     }
 }
 
