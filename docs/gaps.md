@@ -71,11 +71,11 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 | NestJS config | Decorators | 206 | 0 | 0 |
 | NestJS | A plugin that can change every file | 8,465 | 0 | 4 |
 
-Not compared: browsers.
+One test of Vue core has to end in 30 ms. On a busy computer it fails now and then, in both engines. Not compared: browsers.
 
 ## Decided against
 
 - **More options in the native engine**, for now. Of about 678,000 public files called `vitest.config`, 1.5 % name the browser mode, 0.9 % Istanbul, 0.7 % `isolate: false`, 0.3 % `vmThreads` or `vmForks` and 0.2 % benchmarks (search of GitHub, 28 December 2026). They run in Vitest with the right result.
 - **Splitting one file between workers.** Tests of a file share variables and hooks, and nobody can tell from outside whether they do. milon names the slow file and its slowest tests instead.
 - **Another memory allocator** for the Linux build. In ufo, zustand and hono, the build with musl was as fast as one with glibc.
-- **More speed in the first run.** Without a cache, zustand needs 0.14 s for the config, 0.12 s to compile and 0.18 s more than usual until V8 read the packages. No part is large, and the run was still shorter than the one of Vitest in every project.
+- **More speed in the first run**, besides starting the largest files first. Without a cache, zustand needs 0.14 s for the config, 0.12 s to compile and 0.18 s more than usual until V8 read the packages. No part is large.

@@ -7,7 +7,7 @@
 
 **Um executor de testes rápido pra projetos com Vitest, que mora no terminal do seu editor.**
 
-Motor em Rust · 2x a 3x mais rápido que o `vitest run` na maioria dos projetos medidos · os mesmos testes e a mesma config · roda de novo quando você salva · texto puro no CI
+Motor em Rust · 1,2x a 4,6x mais rápido que o `vitest run` nos projetos medidos · os mesmos testes e a mesma config · roda de novo quando você salva · texto puro no CI
 
 [npm](https://www.npmjs.com/package/milon-cli) · [Começo rápido](#começo-rápido) · [Um tour rápido](#um-tour-rápido) · [Como funciona](#como-funciona) · [No CI](#no-ci)
 
@@ -186,16 +186,20 @@ Um teste que trava ou quebra derruba o processo dele, não a interface.
 
 ### Velocidade
 
-| Projeto | milon | `vitest run` |
-|---|---|---|
-| 36 arquivos, Node, mocks | **1,15 s** | 3,53 s |
-| 11 arquivos, jsdom + React | **1,01 s** | 2,66 s |
-| 35 arquivos, Node | **0,66 s** | 1,54 s |
-| 28 arquivos, jsdom + React | **2,68 s** | 5,70 s |
-| 6 arquivos, Node | **0,16 s** | 0,49 s |
-| 49 arquivos, jsdom + React, um leva 4,7 s sozinho | **5,73 s** | 6,95 s |
+| Projeto | milon | milon, primeira rodada | `vitest run` | `--no-isolate` | `--pool=vmThreads` |
+|---|---|---|---|---|---|
+| zustand (React, jsdom) | **0,55 s** | 1,15 s | 1,70 s | 1,76 s | falha |
+| jotai (React, jsdom) | **1,48 s** | 2,11 s | 6,78 s | falha | 4,57 s |
+| Svelte Testing Library (jsdom) | **2,12 s** | 2,48 s | 5,10 s | 4,31 s | 4,47 s |
+| ufo (Node, type tests) | **0,64 s** | 0,85 s | 0,96 s | 0,97 s | 1,09 s |
+| NestJS config (Node, plugins) | **10,28 s** | 10,35 s | 14,24 s | falha | falha |
+| h3 (Node, type tests) | **3,55 s** | 3,96 s | 4,22 s | falha | falha |
 
-Medianas de 2 a 5 rodadas alternadas com o cache quente, num computador com 16 threads. A primeira rodada num projeto é mais lenta. O resultado foi o mesmo nos 2.267 testes de 10 pacotes reais.
+Medianas de 5 rodadas alternadas da versão 0.4.0 no Linux, num computador com 16 threads. Um projeto em que um só arquivo ou o compilador de tipos leva quase todo o tempo ganha pouco, como o h3. A primeira rodada não tem cache, e é o que um CI sem cache guardado recebe.
+
+Sem isolamento, os arquivos dividem o que os outros mudaram, então alguns projetos falham. Num projeto de arquivos pequenos que permite isso, o `--no-isolate` pode ser tão rápido quanto o milon.
+
+Repita com `node compare/compare.mjs --time`. O mesmo script compara os resultados: foram iguais em todos os testes de 11 projetos open source, mais de 25.000. Veja a [lista](docs/gaps.md#how-it-was-compared) (em inglês).
 
 ### O que ainda roda no Vitest
 
