@@ -61,3 +61,13 @@ jobs:
           filters_by no_matching junit_report coverage_can shards_run parts_can unhandled_error
           update_writes related_runs flags_of options_win projects_follow max_workers
           ctrl_c_ends dead_engine vitest_4_0
+
+  # The one check that `main` asks for, so that the rows above can change.
+  passed:
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: '[ "$RESULT" = success ]'
+        env:
+          RESULT: ${{ needs.test.result }}

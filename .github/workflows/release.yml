@@ -116,7 +116,7 @@ jobs:
     if: needs.targets.outputs.new == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Waits for an approval, set in the repository: Settings > Environments > npm.
+    # npm trusts only this environment, and it only takes `main`.
     environment: npm
     permissions:
       contents: write

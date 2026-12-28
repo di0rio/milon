@@ -160,7 +160,7 @@ The first run in a project compiles the packages. Keep the folder between CI run
     restore-keys: milon-${{ runner.os }}-
 ```
 
-On macOS the folder is `~/Library/Caches/milon`, and on Windows `~/AppData/Local/milon`. Where the variable `CI` is set, milon never keeps the config in the folder, because it can hold secrets, and reads it each time.
+On macOS the folder is `~/Library/Caches/milon`, and on Windows `~/AppData/Local/milon`. In a CI, milon never keeps the config in the folder, because it can hold secrets, and reads it each time. It knows a CI by the variable `CI`, or by the ones of Azure Pipelines, TeamCity, Jenkins and AWS CodeBuild.
 
 `CI` counts with any value, also `CI=false`, as in Vitest: a missing snapshot then fails instead of being written. Leave the variable out to turn that off.
 

@@ -160,7 +160,7 @@ A primeira rodada num projeto compila os pacotes. Guarde a pasta entre as execu�
     restore-keys: milon-${{ runner.os }}-
 ```
 
-No macOS a pasta é `~/Library/Caches/milon`, e no Windows `~/AppData/Local/milon`. Onde a variável `CI` existe, o milon nunca guarda a config na pasta, porque ela pode ter segredos, e lê a config toda vez.
+No macOS a pasta é `~/Library/Caches/milon`, e no Windows `~/AppData/Local/milon`. Num CI, o milon nunca guarda a config na pasta, porque ela pode ter segredos, e lê a config toda vez. Ele reconhece um CI pela variável `CI`, ou pelas do Azure Pipelines, TeamCity, Jenkins e AWS CodeBuild.
 
 O `CI` conta com qualquer valor, até `CI=false`, como no Vitest: um snapshot que falta faz o teste falhar em vez de ser gravado. Pra desligar isso, não defina a variável.
 
