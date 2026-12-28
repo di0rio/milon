@@ -3474,3 +3474,48 @@ fn type_tests_with_a_global_setup_stay_in_vitest() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(stderr(&output).contains("because of type tests"));
 }
+
+/// Found in the tests of NestJS. A plugin that can change every file makes Vite answer for all
+/// imports, and it leaves some of them as they are written.
+#[test]
+fn names_that_vite_leaves_in_the_code_lead_where_vitest_goes() {
+    for engine in ENGINES {
+        let it = project(
+            &format!("names{engine}"),
+            &[
+                (
+                    "vitest.config.ts",
+                    "export default {
+  plugins: [{ name: 'mine', transform() {} }],
+  test: { alias: { '@lib': './lib' } },
+}",
+                ),
+                (
+                    "node_modules/buffer/package.json",
+                    r#"{ "name": "buffer", "version": "1.0.0", "main": "index.js" }"#,
+                ),
+                ("node_modules/buffer/index.js", "exports.old = true\n"),
+                ("lib/index.ts", "export * from './error'\n"),
+                ("lib/error.ts", "export class Missing extends Error {}\n"),
+                (
+                    "lib/find.ts",
+                    "import { Missing } from '@lib'\nexport const find = () => { throw new Missing() }\n",
+                ),
+                (
+                    "a.test.ts",
+                    "import { isUtf8 } from 'buffer'
+import { expect, it } from 'vitest'
+import { find } from './lib/find'
+import { Missing } from './lib/error'
+it('uses the module of Node.js', () => expect(isUtf8(new Uint8Array())).toBe(true))
+it('loads a file once', () => expect(find).toThrow(Missing))
+it('also later', async () => expect((await import('@lib' + '/error')).Missing).toBe(Missing))
+",
+                ),
+            ],
+        );
+        let output = milon(&it.0, &[engine]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+    }
+}
