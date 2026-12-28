@@ -1373,7 +1373,7 @@ export default project => {{
 #[test]
 fn a_setup_that_needs_more_than_milon_has_runs_in_vitest() {
     for (index, setup) in [
-        "export default project => { project.config.testTimeout = 9 }",
+        "export default project => { project.config.testTimeout = 4000 }",
         "export default project => { project.config.sequence.hooks = 'list' }",
         "export default project => { if (!project.config.api) throw new Error('no api') }",
         "export default project => { ({ ...project.config }) }",
