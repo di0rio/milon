@@ -505,13 +505,16 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     let mut events = Vec::new();
     let mut cancelling = false;
     let mut terminated = pin!(terminated());
+    // One for both loops. A new one in each turn would miss a Ctrl-C that comes between two.
+    let mut interrupted = pin!(tokio::signal::ctrl_c());
     let outcome = loop {
         let event = tokio::select! {
             event = engine.next_event() => {
                 event.ok_or("the test engine stopped before the run finished")?
             }
             () = &mut terminated => return Ok(EXIT_INTERRUPTED),
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut interrupted => {
+                interrupted.set(tokio::signal::ctrl_c());
                 // The second Ctrl-C does not wait. Dropping the engine kills it.
                 if cancelling || state.phase == Phase::Idle {
                     return Ok(EXIT_INTERRUPTED);
@@ -581,7 +584,7 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
         let event = tokio::select! {
             event = engine.next_event() => event,
             () = &mut terminated => return Ok(EXIT_INTERRUPTED),
-            _ = tokio::signal::ctrl_c() => return Ok(EXIT_INTERRUPTED),
+            _ = &mut interrupted => return Ok(EXIT_INTERRUPTED),
             () = &mut slow, if !warned => {
                 warned = true;
                 report::note(milon_core::text::STILL_FINISHING);

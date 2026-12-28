@@ -927,7 +927,16 @@ fn dead_engine_does_not_hang_milon() {
 fn ctrl_c_ends_a_stuck_teardown() {
     use std::io::{BufRead, BufReader};
 
+    // milon waits for a reader of this pipe between the summary and the teardown, which is
+    // where it once lost a Ctrl-C.
+    let report = std::env::temp_dir().join(format!("milon-pipe-{}", std::process::id()));
+    let _ = std::fs::remove_file(&report);
+    let made = Command::new("mkfifo").arg(&report).status().unwrap();
+    assert!(made.success());
+
     let mut child = command("stuck-teardown")
+        .arg("--junit")
+        .arg(&report)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -946,8 +955,21 @@ fn ctrl_c_ends_a_stuck_teardown() {
         .status()
         .unwrap();
     assert!(interrupted.success());
-    assert_eq!(child.wait().unwrap().code(), Some(130));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    std::fs::read(&report).unwrap();
+    std::fs::remove_file(&report).unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            // Not `kill`, which gives milon no chance to end its workers.
+            let id = child.id().to_string();
+            Command::new("kill").args(["-TERM", &id]).status().unwrap();
+            panic!("milon did not end");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(130));
 }
 
 #[test]
