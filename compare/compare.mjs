@@ -96,20 +96,33 @@ async function compare(project, folder) {
   return { name: project.name, passed: count('passed'), skipped: count('skipped'), failed: count('failed'), different, warnings: native.warnings }
 }
 
-/** The middle of some runs, in seconds. */
-async function measure(project, folder, engine, keepsCache) {
+/** The middle of five runs each, in seconds. They take turns, so that a busy moment hits all of them. */
+async function measure(project, folder) {
   const cache = join(work, 'cache', `${project.name}-time`)
-  const env = { XDG_CACHE_HOME: cache }
-  const args = ['run', `--root=${folder}`, `--engine=${engine}`, ...(project.options ?? [])]
-  const taken = []
-  if (keepsCache) await run(milon, args, { cwd: folder, ok: [0, 1], env })
-  for (let i = 0; i < 5; i++) {
-    if (!keepsCache) rmSync(cache, { recursive: true, force: true })
-    const start = performance.now()
-    await run(milon, args, { cwd: folder, ok: [0, 1], env })
-    taken.push((performance.now() - start) / 1000)
+  const options = project.options ?? []
+  const native = ['run', `--root=${folder}`, '--engine=native', ...options]
+  const vitest = [join(folder, 'node_modules/vitest/vitest.mjs'), 'run', ...options]
+  const ways = [
+    ['node', vitest],
+    // Faster, but the files share their globals or their modules.
+    ['node', [...vitest, '--no-isolate']],
+    ['node', [...vitest, '--pool=vmThreads']],
+    [milon, native, true],
+    [milon, native],
+  ]
+  const taken = ways.map(() => [])
+  for (let round = 0; round < 5; round++) {
+    for (const [at, [command, args, forgets]] of ways.entries()) {
+      if (forgets) rmSync(cache, { recursive: true, force: true })
+      const start = performance.now()
+      const { code } = await run(command, args, { cwd: folder, ok: [0, 1], env: { XDG_CACHE_HOME: cache } })
+      taken[at].push([(performance.now() - start) / 1000, code])
+    }
   }
-  return taken.sort((a, b) => a - b)[2]
+  return taken.map(runs => {
+    const [time, code] = runs.sort(([a], [b]) => a - b)[2]
+    return `${time.toFixed(2)} s${code === 0 ? '' : ' (fails)'}`
+  })
 }
 
 mkdirSync(work, { recursive: true })
@@ -121,10 +134,7 @@ for (const [index, project] of projects.entries()) {
   try {
     if (reason) throw reason
     if (times) {
-      const vitest = await measure(project, folder, 'vitest', false)
-      const first = await measure(project, folder, 'native', false)
-      const next = await measure(project, folder, 'native', true)
-      rows.push([project.name, ...[vitest, first, next].map(it => `${it.toFixed(2)} s`)])
+      rows.push([project.name, ...(await measure(project, folder))])
     } else {
       const { name, passed, skipped, failed: broken, different, warnings } = await compare(project, folder)
       rows.push([name, passed, skipped, broken, different.length])
@@ -137,6 +147,6 @@ for (const [index, project] of projects.entries()) {
     console.log(`${project.name}: ${error.message}`)
   }
 }
-const head = times ? ['Project', 'Vitest', 'milon, first run', 'milon, later runs'] : ['Project', 'Passed', 'Skipped', 'Failed in Vitest', 'Different']
+const head = times ? ['Project', 'Vitest', '--no-isolate', 'vmThreads', 'milon, first run', 'milon, later runs'] : ['Project', 'Passed', 'Skipped', 'Failed in Vitest', 'Different']
 console.log(['', ...[head, head.map(() => '---'), ...rows].map(row => `| ${row.join(' | ')} |`)].join('\n'))
 process.exitCode = failed ? 1 : 0

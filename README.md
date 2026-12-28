@@ -125,11 +125,13 @@ If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milo
 | `Esc` | clear or go back |
 | `Ctrl-C` | quit with exit code `130`, after the teardown of `globalSetup`. Press it again to quit at once |
 
+`/update` writes the snapshots of the files that failed. It does not look at files that passed, so to remove the snapshots that no test uses any more, run `milon run -u`.
+
 A test that never ends does not lock milon. `/stop` replaces the engine after 3 seconds and names the file.
 
 ## In CI
 
-In CI and in pipes, milon runs once and prints plain text. `milon run` does the same anywhere, and `--json` prints one event per line.
+In CI and in pipes, milon runs once and prints plain text. `milon run` does the same anywhere, and `--json` prints one event per line. [Reports for other tools](docs/reports.md) describes that format, and how the JUnit report differs from the one of Vitest.
 
 In GitHub Actions, failures also show up next to the code of the pull request.
 
@@ -160,10 +162,12 @@ The first run in a project compiles the packages. Keep the folder between CI run
 
 On macOS the folder is `~/Library/Caches/milon`, and on Windows `~/AppData/Local/milon`. Where the variable `CI` is set, milon never keeps the config in the folder, because it can hold secrets, and reads it each time.
 
+`CI` counts with any value, also `CI=false`, as in Vitest: a missing snapshot then fails instead of being written. Leave the variable out to turn that off.
+
 | Exit code | Meaning |
 |---|---|
 | `0` | passed |
-| `1` | tests failed, or coverage is below its threshold |
+| `1` | tests failed, coverage is below its threshold, or a teardown failed |
 | `2` | could not run |
 | `130` | interrupted, also with `Ctrl-C` in the interface |
 
@@ -195,7 +199,9 @@ Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 thre
 
 ### What still runs in Vitest
 
-milon switches to Vitest's own engine and says why when a project uses browser mode, benchmarks, `isolate: false`, a pool other than `forks` and `threads`, a custom environment, a custom `runner` or `sequence.sequencer`, `watchTriggerPatterns` while it watches, projects with different `ssr.resolve.conditions`, coverage with a provider other than V8, or a Vitest older than 4.1. `--engine vitest` forces it.
+milon switches to Vitest's own engine and says why when a project uses browser mode, benchmarks, `isolate: false`, a pool other than `forks` and `threads`, a custom environment, a custom `runner` or `sequence.sequencer`, `watchTriggerPatterns` while it watches, projects with different `ssr.resolve.conditions`, coverage with a provider other than V8, or a Vitest older than 4.1. The [full list](docs/gaps.md#runs-in-vitests-own-engine) also has rarer options. `--engine vitest` forces it.
+
+Type tests (`typecheck.enabled`) also need Vitest and TypeScript, but only they run there. The other tests stay in milon's engine, and both results come as one.
 
 This is the only part that needs the package `vitest`. Without it, milon still runs the other projects, by the rules of Vitest 5. A config that imports `vitest/config` then needs Node.js 22.15 or newer. The [list of differences](docs/gaps.md) says what else is missing.
 
