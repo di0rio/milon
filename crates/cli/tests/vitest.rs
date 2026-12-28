@@ -927,7 +927,16 @@ fn dead_engine_does_not_hang_milon() {
 fn ctrl_c_ends_a_stuck_teardown() {
     use std::io::{BufRead, BufReader};
 
+    // milon waits for a reader of this pipe between the summary and the teardown, which is
+    // where it once lost a Ctrl-C.
+    let report = std::env::temp_dir().join(format!("milon-pipe-{}", std::process::id()));
+    let _ = std::fs::remove_file(&report);
+    let made = Command::new("mkfifo").arg(&report).status().unwrap();
+    assert!(made.success());
+
     let mut child = command("stuck-teardown")
+        .arg("--junit")
+        .arg(&report)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -946,8 +955,21 @@ fn ctrl_c_ends_a_stuck_teardown() {
         .status()
         .unwrap();
     assert!(interrupted.success());
-    assert_eq!(child.wait().unwrap().code(), Some(130));
-    assert!(started.elapsed() < Duration::from_secs(5));
+    std::fs::read(&report).unwrap();
+    std::fs::remove_file(&report).unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(5) {
+            // Not `kill`, which gives milon no chance to end its workers.
+            let id = child.id().to_string();
+            Command::new("kill").args(["-TERM", &id]).status().unwrap();
+            panic!("milon did not end");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(130));
 }
 
 #[test]
@@ -1351,7 +1373,7 @@ export default project => {{
 #[test]
 fn a_setup_that_needs_more_than_milon_has_runs_in_vitest() {
     for (index, setup) in [
-        "export default project => { project.config.testTimeout = 9 }",
+        "export default project => { project.config.testTimeout = 4000 }",
         "export default project => { project.config.sequence.hooks = 'list' }",
         "export default project => { if (!project.config.api) throw new Error('no api') }",
         "export default project => { ({ ...project.config }) }",
@@ -1645,7 +1667,24 @@ fn a_snapshot_in_a_test_that_has_to_fail_is_a_mistake() {
     let test = "import { it } from 'vitest'\nit.fails('x', ({ expect }) => { expect(1).toMatchSnapshot() })\n";
     for engine in ENGINES {
         let it = project(&format!("must-fail{engine}"), &[("a.test.ts", test)]);
-        assert_eq!(milon(&it.0, &[engine]).status.code(), Some(1), "{engine}");
+        // Without `-u`, Vitest 4 writes no snapshot in a CI, and then the test does fail.
+        let output = milon(&it.0, &[engine, "-u"]);
+        assert_eq!(output.status.code(), Some(1), "{engine}");
+    }
+}
+
+/// For Vitest any text in `CI` means a CI, where a new snapshot is a mistake.
+#[test]
+fn a_ci_that_is_false_is_still_a_ci() {
+    let test = "import { expect, it } from 'vitest'\nit('x', () => expect(1).toMatchSnapshot())\n";
+    for engine in ENGINES {
+        let it = project(&format!("ci-false{engine}"), &[("a.test.ts", test)]);
+        let output = command(&it.0)
+            .arg(engine)
+            .env("CI", "false")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{engine}");
     }
 }
 
@@ -2041,13 +2080,17 @@ export default { test: { projects: [project('mine', {}), project('shared', { iso
 
 /// Starts milon for a debugger that never comes. Returns what it said until it waits.
 #[cfg(unix)]
-fn wait_for_debugger(fixture: &str) -> String {
+/// `host` can be empty, because a port alone is enough.
+fn wait_for_debugger(fixture: &str, host: &str) -> String {
     // The port is free again when the listener is gone.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
     let mut child = command(fixture)
-        .args(["--engine=native", &format!("--inspect-brk={address}")])
+        .args([
+            "--engine=native",
+            &format!("--inspect-brk={host}{}", address.port()),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -2151,14 +2194,16 @@ fn a_debugger_can_attach() {
             ("a.test.ts", test),
         ],
     );
-    let said = wait_for_debugger(&it.0);
-    assert!(said.starts_with("Debugger listening on"), "{said}");
+    for host in ["", "127.0.0.1:"] {
+        let said = wait_for_debugger(&it.0, host);
+        assert!(said.starts_with("Debugger listening on"), "{said}");
+    }
     // Two engines would open the same port.
     it.write(
         "vitest.config.mjs",
         "export default { test: { projects: [true, false].map(isolate => ({ test: { name: `${isolate}`, isolate } })) } }",
     );
-    let said = wait_for_debugger(&it.0);
+    let said = wait_for_debugger(&it.0, "127.0.0.1:");
     assert!(said.contains("This project runs with Vitest's"), "{said}");
 }
 

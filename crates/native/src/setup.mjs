@@ -2,7 +2,7 @@
 // runs the teardown.
 import { inspect } from 'node:util'
 import { serialize } from 'node:v8'
-import { clean, list, open } from './config.mjs'
+import { clean, inCi, list, open } from './config.mjs'
 
 process.execArgv = []
 
@@ -108,8 +108,8 @@ try {
   const { root: main, projects } = opened
   const everyone = [...new Set([...projects, main])]
   for (const project of everyone) {
-    // Before Vitest 5, only the root knew whether it watches.
-    const watches = opened.major < 5 && project !== main ? undefined : Boolean(watch)
+    // Before Vitest 5, only the root knew whether it watches. Projects had the default.
+    const watches = opened.major < 5 && project !== main ? (inCi ? false : undefined) : Boolean(watch)
     project.parts = { ...project.config, mode: project.vite.mode, watch: watches }
     project.shown = only('project.config', project.parts)
   }

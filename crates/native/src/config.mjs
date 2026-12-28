@@ -19,7 +19,8 @@ const from = (root, path) => slashes(resolve(root, path))
 
 const { env } = process
 const CLOUDS = ['TF_BUILD', 'TEAMCITY_VERSION', 'JENKINS_URL', 'CODEBUILD_BUILD_ARN']
-export const inCi = env.CI ? env.CI !== 'false' : CLOUDS.some(name => env[name])
+// As in Vitest, any text counts, also `false`.
+export const inCi = Boolean(env.CI) || CLOUDS.some(name => env[name])
 
 const CONFIGS = ['vitest.config', 'vite.config'].flatMap(name => ['ts', 'mts', 'cts', 'js', 'mjs', 'cjs'].map(type => `${name}.${type}`))
 const configIn = folder => {
@@ -199,8 +200,10 @@ function plugins({ start, vite, change, folder, prepare, forNode }) {
         const { alias } = config.test
         delete config.test.alias
         const defaultResolve = { mainFields: [], conditions: serverConditions }
-        if (config.oxc !== false) (config.oxc ??= {}).target ??= 'node22'
-        if (!vite.rolldownVersion && config.esbuild !== false) Object.assign((config.esbuild ??= {}), { target: config.esbuild.target ?? 'node22', sourcemap: 'external', legalComments: 'inline' })
+        // Only for the compiler that this Vite has. The other name would hide the JSX settings.
+        if (vite.rolldownVersion) {
+          if (config.oxc !== false) (config.oxc ??= {}).target ??= 'node22'
+        } else if (config.esbuild !== false) Object.assign((config.esbuild ??= {}), { target: config.esbuild.target ?? 'node22', sourcemap: 'external', legalComments: 'inline' })
         const strategy = config.test.css?.modules?.classNameStrategy ?? 'stable'
         const generateScopedName = (name, file) => (strategy === 'non-scoped' ? name : `_${name}_${classHash(slashes(relative(root, file)))}`)
         return {
@@ -388,6 +391,16 @@ function settleCoverage(test, vite) {
   coverage.exclude = [...coverage.exclude, ...ownFiles(test), vite.configFile && slashes(vite.configFile), ...CONFIGS, '**/virtual:*', '**/__x00__*', '**/node_modules/**'].filter(it => typeof it === 'string')
 }
 
+/** `--inspect` and `--inspect-brk`: `true`, a port, a host or `host:port`. */
+function debuggerFor({ inspect, inspectBrk, inspector, maxWorkers }) {
+  const address = inspect || inspectBrk
+  if (!address) return
+  if (maxWorkers !== 1) throw new Error(`You cannot use --inspect${inspectBrk ? '-brk' : ''} without "--no-file-parallelism"`)
+  if (/https?:\//.test(address)) throw new Error(`Inspector host cannot be a URL. Use "host:port" instead of "${address}"`)
+  const [host, port] = typeof address === 'number' ? [undefined, address] : address === true ? [] : address.split(':')
+  return { host, port: port && (Number(port) || 9229), waits: inspector?.waitForDebugger ?? !!inspectBrk, stops: !!inspectBrk }
+}
+
 const NOT_INHERITED = ['name', 'projects', 'root']
 /** Options of the command line that the projects get too. */
 const FOR_PROJECTS = 'logHeapUsage detectAsyncLeaks allowOnly sequence testTimeout pool update globals expandSnapshotDiff disableConsoleIntercept retry repeats testNamePattern passWithNoTests bail isolate printConsoleTrace fileParallelism maxWorkers tagsFilter'.split(' ')
@@ -464,6 +477,7 @@ function forWorker({ config, vite }, above, major, version) {
     definesScript: config.definesScript,
     tags: config.tags,
     strictTags: config.strictTags ?? true,
+    debugger: debuggerFor(above),
     major,
     version,
   }
