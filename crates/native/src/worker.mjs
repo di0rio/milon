@@ -19,7 +19,7 @@ import { isPage, openEnvironment, populateGlobal } from './runtime/environment.m
 import { chai, createExpect, custom, follow, globalExpect, hooks } from './runtime/expect.mjs'
 import * as vitest from './runtime/index.mjs'
 import { watchLeaks } from './runtime/leaks.mjs'
-import { compiledFiles, Modules } from './runtime/modules.mjs'
+import { compiledFiles, keepMapsInCode, Modules } from './runtime/modules.mjs'
 import * as runner from './runtime/runner.mjs'
 import { addSerializer, clearSerializers, setLocator, SnapshotFile } from './runtime/snapshot.mjs'
 import * as spy from './runtime/spy.mjs'
@@ -820,6 +820,22 @@ async function saveCounts() {
   send({ type: 'measured', measured: { testFiles: [job.path], environment, projectName: config.name, coverage: path } })
 }
 
+// ---- Debugger ------------------------------------------------------------------------------
+
+/** Opens the port, and waits there until a debugger comes. Then it stops in the first test file. */
+async function openDebugger({ host, port, waits, stops }) {
+  const inspector = await import('node:inspector')
+  // The next files of this process keep the debugger.
+  if (inspector.url()) return
+  keepMapsInCode()
+  inspector.open(port, host, waits)
+  if (!stops) return
+  const session = new inspector.Session()
+  session.connect()
+  session.post('Debugger.enable')
+  session.post('Debugger.setBreakpointByUrl', { lineNumber: 0, url: pathToFileURL(job.path).href })
+}
+
 // ---- Orders of Rust ------------------------------------------------------------------------
 
 async function init(message) {
@@ -992,6 +1008,7 @@ async function run(message) {
   obsolete = []
   quiet.clear()
   loaded = new Map()
+  if (baseConfig.debugger) await openDebugger(baseConfig.debugger)
   const environmentVariables = { ...process.env }
   const restoreSettings = keepSettings()
   const resources = process.getActiveResourcesInfo()

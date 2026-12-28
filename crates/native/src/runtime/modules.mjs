@@ -15,6 +15,10 @@ const PARAMETERS = ['__vite_ssr_exports__', '__vite_ssr_import_meta__', '__vite_
 // Strict, as every ES module.
 const HEAD = `'use strict';async (${PARAMETERS.join(',')})=>{{`
 
+let debugging = false
+/** A debugger finds the source of a file only through a map inside of the code. */
+export const keepMapsInCode = () => (debugging = true)
+
 const compiled = new Map()
 /** The function of a file. Test files that run in the same process share it. */
 function compile({ id, code, sourceMap }) {
@@ -22,7 +26,8 @@ function compile({ id, code, sourceMap }) {
   if (known?.code === code) return known.run
   const options = { filename: id, columnOffset: -HEAD.length, importModuleDynamically: vm.constants.USE_MAIN_CONTEXT_DEFAULT_LOADER }
   // `#!` can only be the first thing of a file.
-  const run = new vm.Script(`${HEAD}${code.replace(/^#!/, '//')}\n}}`, options).runInThisContext()
+  const map = debugging && sourceMap ? `\n//# sourceMappingURL=data:application/json;base64,${Buffer.from(sourceMap).toString('base64')}` : ''
+  const run = new vm.Script(`${HEAD}${code.replace(/^#!/, '//')}\n}}${map}`, options).runInThisContext()
   addMap(id, sourceMap)
   compiled.set(id, { code, run })
   return run
