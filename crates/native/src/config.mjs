@@ -199,8 +199,10 @@ function plugins({ start, vite, change, folder, prepare, forNode }) {
         const { alias } = config.test
         delete config.test.alias
         const defaultResolve = { mainFields: [], conditions: serverConditions }
-        if (config.oxc !== false) (config.oxc ??= {}).target ??= 'node22'
-        if (!vite.rolldownVersion && config.esbuild !== false) Object.assign((config.esbuild ??= {}), { target: config.esbuild.target ?? 'node22', sourcemap: 'external', legalComments: 'inline' })
+        // Only for the compiler that this Vite has. The other name would hide the JSX settings.
+        if (vite.rolldownVersion) {
+          if (config.oxc !== false) (config.oxc ??= {}).target ??= 'node22'
+        } else if (config.esbuild !== false) Object.assign((config.esbuild ??= {}), { target: config.esbuild.target ?? 'node22', sourcemap: 'external', legalComments: 'inline' })
         const strategy = config.test.css?.modules?.classNameStrategy ?? 'stable'
         const generateScopedName = (name, file) => (strategy === 'non-scoped' ? name : `_${name}_${classHash(slashes(relative(root, file)))}`)
         return {
