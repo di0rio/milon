@@ -20,6 +20,7 @@
   "files": [
     "bin",
     "binaries",
+    "RUST-LICENSES.html",
     "THIRD-PARTY-LICENSES.txt"
   ],
   "engines": {

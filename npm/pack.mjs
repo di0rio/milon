@@ -23,7 +23,12 @@ rmSync(dist, { recursive: true, force: true })
 cpSync(join(here, 'milon'), folder, { recursive: true })
 writeFileSync(join(folder, 'package.json'), `${JSON.stringify(main, null, 2)}\n`)
 copyFileSync(join(root, 'LICENSE'), join(folder, 'LICENSE'))
+// Code that a package took from somewhere else, with a licence of its own.
+const INNER = { 'regex-syntax': ['src/unicode_tables/LICENSE-UNICODE'], 'tracing-core': ['src/spin/LICENSE'] }
 writeFileSync(join(folder, 'THIRD-PARTY-LICENSES.txt'), licenses())
+// Rust comes with this file, for programs that contain its standard library.
+const rust = execFileSync('rustc', ['--print', 'sysroot'], { cwd: root, encoding: 'utf8' }).trim()
+copyFileSync(join(rust, 'share/doc/rust/COPYRIGHT-library.html'), join(folder, 'RUST-LICENSES.html'))
 
 // npm does not serve files from the repository, so images and pages need full links.
 const repo = 'di0rio/milon'
@@ -58,14 +63,16 @@ function licenses() {
     const from = dirname(manifest_path)
     const all = readdirSync(from, { withFileTypes: true }).filter(file => file.isFile() && /^(licen[cs]e|copying|copyright|notice|unlicense)/i.test(file.name)).map(file => file.name)
     // Of two licences to choose from, one is enough.
-    const ofMit = license?.includes('MIT') && !license.includes('AND') ? all.filter(file => /mit/i.test(file)) : []
-    const found = (ofMit.length > 0 ? ofMit : all).map(file => readFileSync(join(from, file), 'utf8').replaceAll('\r', '').trim())
+    const wanted = license?.includes(' AND ') ? undefined : license?.includes('MIT') ? /mit/i : license?.includes('Apache') ? /apache/i : undefined
+    const chosen = wanted ? all.filter(file => wanted.test(file)) : []
+    const found = [...(chosen.length > 0 ? chosen : all), ...(INNER[name] ?? [])].map(file => readFileSync(join(from, file), 'utf8').replaceAll('\r', '').trim())
     if (found.length === 0) {
       if (!license?.includes('MIT')) throw new Error(`${name} ${version} has no licence file, and its licence is ${license}. Add its text here.`)
       found.push(`The package has no file with its licence, which is ${license}.\nAuthors: ${authors.join(', ') || 'see the repository'}\n${repository}\n\n${mit.trim()}`)
     }
     for (const text of found) texts.set(text, [...(texts.get(text) ?? []), `${name} ${version} (${license})`])
   }
+  texts.set(readFileSync(join(here, 'licenses/musl.txt'), 'utf8').trim(), ['musl (MIT), in the binaries for Linux'])
   const parts = [...texts].map(([text, names]) => `${names.sort().join('\n')}\n\n${text}\n`).sort()
-  return `milon contains the packages below. Each one has the licence that follows its name.\n\n${parts.join(`\n${'-'.repeat(80)}\n\n`)}`
+  return `milon contains the packages below. Each one has the licence that follows its name.\nRUST-LICENSES.html has the ones of the Rust standard library.\n\n${parts.join(`\n${'-'.repeat(80)}\n\n`)}`
 }
