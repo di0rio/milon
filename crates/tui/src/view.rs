@@ -4,7 +4,7 @@ use std::{collections::HashMap, fs, path::Path, time::Duration};
 
 use milon_core::{
     state::{FilePhase, FileState, Phase},
-    text::{duration, file_name, plural, remark},
+    text::{duration, file_name, plural, remark, slow_file},
 };
 use milon_protocol::{FileId, Location, Status, TestError, TestReport, UnhandledError};
 use ratatui::{
@@ -42,6 +42,9 @@ impl Context<'_> {
         }
     }
 }
+
+/// Narrow, because panels are.
+const TAB: &str = "  ";
 
 /// Rows of the live area that are not results: header, gap, rule, input, hint.
 const CHROME: usize = 5;
@@ -420,7 +423,7 @@ fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
         lines.extend(
             file.logs
                 .iter()
-                .map(|log| Line::styled(log.clone(), t.muted)),
+                .map(|(_, log)| Line::styled(log.clone(), t.muted)),
         );
     }
     lines
@@ -477,7 +480,7 @@ fn source<'a>(context: &Context, at: &Location) -> Vec<Line<'a>> {
     let target = at.line as usize;
     text.lines()
         .enumerate()
-        .map(|(i, line)| (i + 1, line.replace('\t', "  ")))
+        .map(|(i, line)| (i + 1, line.replace('\t', TAB)))
         .skip(target.saturating_sub(3))
         .take_while(|(number, _)| *number <= target + 2)
         .map(|(number, line)| {
@@ -561,6 +564,13 @@ fn slowest<'a>(app: &App, t: &Theme, width: usize) -> Vec<Line<'a>> {
             Span::styled(format!("  {about}"), t.muted),
         ]));
     }
+    if let Phase::Finished { duration_ms, .. } = app.run.phase {
+        let slow = slow_file(&app.run, duration_ms);
+        if !slow.is_empty() {
+            lines.push(Line::default());
+        }
+        lines.extend(slow.into_iter().map(|text| Line::styled(text, t.text)));
+    }
     lines.extend([Line::default(), Line::styled("Slowest files", t.heading)]);
     for (id, file) in files.iter().take(15) {
         let time = duration(file.duration_ms());
@@ -635,10 +645,11 @@ fn spread<'a>(left: impl Into<Line<'a>>, right: Span<'a>, width: usize) -> Line<
     line
 }
 
-/// Cuts the end.
+/// Cuts the end. A terminal row cannot hold line breaks and tabs.
 fn fit(text: &str, width: usize) -> String {
-    if Span::raw(text).width() <= width {
-        return text.to_owned();
+    let text = text.replace(char::is_control, " ");
+    if Span::raw(text.as_str()).width() <= width {
+        return text;
     }
     let mut cut = String::new();
     for c in text.chars() {
@@ -665,11 +676,20 @@ fn fit_path(path: &str, width: usize) -> String {
     format!("…{}", &path[start..])
 }
 
-/// Ratatui can wrap, but does not say into how many lines, and scrolling needs that.
-fn wrap<'a>(line: &Line<'a>, width: usize) -> Vec<Line<'a>> {
+/// Ratatui can wrap, but does not say into how many lines, and scrolling needs that. It also
+/// drops line breaks and tabs without a trace.
+pub fn wrap<'a>(line: &Line<'a>, width: usize) -> Vec<Line<'a>> {
     let mut lines = vec![Line::default().style(line.style)];
     let mut used = 0;
-    for span in &line.spans {
+    let parts = line.spans.iter().flat_map(|span| {
+        let parts = span.content.split('\n').enumerate();
+        parts.map(|(at, part)| (at > 0, Span::styled(part.replace('\t', TAB), span.style)))
+    });
+    for (breaks, span) in parts {
+        if breaks {
+            lines.push(Line::default().style(line.style));
+            used = 0;
+        }
         for grapheme in span.styled_graphemes(Style::new()) {
             let piece = Span::styled(grapheme.symbol.to_owned(), grapheme.style);
             if used + piece.width() > width.max(1) {
@@ -764,4 +784,126 @@ mod tests {
         assert!(output.starts_with("Unhandled errors"), "{output}");
         assert!(!output.contains("Printed outside"), "{output}");
     }
+
+    /// What a terminal of 60 x 12 shows.
+    fn drawn(app: &App, elapsed: Duration, draw: impl Fn(&mut Frame, &App, &Context)) -> String {
+        let theme = Theme::new(Background::Dark, Colors::None);
+        let running_for = HashMap::new();
+        let context = Context {
+            theme: &theme,
+            root: Path::new("."),
+            elapsed,
+            running_for: &running_for,
+        };
+        let backend = ratatui::backend::TestBackend::new(60, 12);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| draw(frame, app, &context)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let rows = (0..12).map(|y| {
+            let row: String = (0..60).map(|x| buffer[(x, y)].symbol()).collect();
+            row.trim_end().to_owned()
+        });
+        rows.collect::<Vec<_>>().join("\n")
+    }
+
+    /// One file passed, one failed, one still runs, and one waits.
+    fn half_done() -> App {
+        let id = |path: &str| FileId {
+            path: path.into(),
+            project: None,
+        };
+        let mut app = App::default();
+        app.on_event(Event::RunStarted {
+            files: ["a", "b", "c", "d"]
+                .map(|it| id(&format!("src/{it}.test.ts")))
+                .into(),
+            complete: true,
+            joins: false,
+        });
+        for (path, status) in [
+            ("src/a.test.ts", Status::Passed),
+            ("src/b.test.ts", Status::Failed),
+        ] {
+            let failed = status == Status::Failed;
+            let error = TestError {
+                name: "AssertionError".into(),
+                message: "expected 1\tto be 2\nsecond line".into(),
+                diff: Some("- 2\n+ 1".into()),
+                stack: vec![],
+            };
+            app.on_event(Event::TestFinished {
+                file: id(path),
+                test: TestReport {
+                    id: path.into(),
+                    path: vec!["cart".into(), "adds\nup".into()],
+                    status,
+                    duration_ms: 12.0,
+                    errors: failed.then_some(error).into_iter().collect(),
+                    ..TestReport::default()
+                },
+            });
+            app.on_event(Event::Log {
+                stream: milon_protocol::Stream::Stdout,
+                text: "a\tb".into(),
+                file: Some(id(path)),
+            });
+            app.on_event(Event::FileFinished {
+                file: id(path),
+                status,
+                errors: vec![],
+                timings: Timings {
+                    tests: 12.0,
+                    ..Timings::default()
+                },
+                obsolete: vec![],
+            });
+        }
+        app.on_event(Event::FileStarted {
+            file: id("src/c.test.ts"),
+        });
+        app
+    }
+
+    #[test]
+    fn the_list_in_a_small_panel() {
+        let shown = drawn(&half_done(), Duration::ZERO, list);
+        assert_eq!(shown, LIST, "\n{shown}");
+    }
+
+    #[test]
+    fn one_failure_in_a_small_panel() {
+        let mut app = half_done();
+        app.screen = Screen::Detail(app.failures().remove(0));
+        let shown = drawn(&app, Duration::ZERO, |frame, app, context| {
+            reading(frame, app, context);
+        });
+        assert_eq!(shown, DETAIL, "\n{shown}");
+    }
+
+    const LIST: &str = "\
+◐ 2 of 4 files  1 failed  1 passed  0ms
+
+▌ ✗ src/b.test.ts                            1 test     12ms
+    ✗ cart > adds up  expected 1 to be 2
+  ◐ src/c.test.ts
+  · src/d.test.ts
+  ✓ src/a.test.ts                            1 test     12ms
+────────────────────────────────────────────────────────────
+  › type to filter, / for commands
+  enter open   tab rerun   ↑↓ move   ctrl-c quit
+
+";
+    const DETAIL: &str = "\
+src/b.test.ts
+tests 12ms
+
+✗ cart > adds
+up  12ms
+AssertionError: expected 1  to be 2
+second line
+
+  - 2
+  + 1
+────────────────────────────────────────────────────────────
+esc back   tab rerun                                   ↑↓ 0%";
 }

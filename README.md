@@ -7,7 +7,7 @@
 
 **A fast test runner for Vitest projects that lives in your editor's terminal.**
 
-Rust engine · 2x to 3x faster than `vitest run` on most projects we measured · same tests, same config · reruns when you save · plain text in CI
+Rust engine · 1.2x to 4.6x faster than `vitest run` in the projects we measured · same tests, same config · reruns when you save · plain text in CI
 
 [npm](https://www.npmjs.com/package/milon-cli) · [Quick start](#quick-start) · [A quick tour](#a-quick-tour) · [How it works](#how-it-works) · [In CI](#in-ci)
 
@@ -125,11 +125,13 @@ If milon is only in the project, put `npx`, `pnpm` or `bunx` in front: `npx milo
 | `Esc` | clear or go back |
 | `Ctrl-C` | quit with exit code `130`, after the teardown of `globalSetup`. Press it again to quit at once |
 
+`/update` writes the snapshots of the files that failed. It does not look at files that passed, so to remove the snapshots that no test uses any more, run `milon run -u`.
+
 A test that never ends does not lock milon. `/stop` replaces the engine after 3 seconds and names the file.
 
 ## In CI
 
-In CI and in pipes, milon runs once and prints plain text. `milon run` does the same anywhere, and `--json` prints one event per line.
+In CI and in pipes, milon runs once and prints plain text. `milon run` does the same anywhere, and `--json` prints one event per line. [Reports for other tools](docs/reports.md) describes that format, and how the JUnit report differs from the one of Vitest.
 
 In GitHub Actions, failures also show up next to the code of the pull request.
 
@@ -160,10 +162,12 @@ The first run in a project compiles the packages. Keep the folder between CI run
 
 On macOS the folder is `~/Library/Caches/milon`, and on Windows `~/AppData/Local/milon`. Where the variable `CI` is set, milon never keeps the config in the folder, because it can hold secrets, and reads it each time.
 
+`CI` counts with any value, also `CI=false`, as in Vitest: a missing snapshot then fails instead of being written. Leave the variable out to turn that off.
+
 | Exit code | Meaning |
 |---|---|
 | `0` | passed |
-| `1` | tests failed, or coverage is below its threshold |
+| `1` | tests failed, coverage is below its threshold, or a teardown failed |
 | `2` | could not run |
 | `130` | interrupted, also with `Ctrl-C` in the interface |
 
@@ -182,20 +186,26 @@ A test that hangs or crashes takes its process down, not the interface.
 
 ### How fast
 
-| Project | milon | `vitest run` |
-|---|---|---|
-| 36 files, Node, mocks | **1.15 s** | 3.53 s |
-| 11 files, jsdom + React | **1.01 s** | 2.66 s |
-| 35 files, Node | **0.66 s** | 1.54 s |
-| 28 files, jsdom + React | **2.68 s** | 5.70 s |
-| 6 files, Node | **0.16 s** | 0.49 s |
-| 49 files, jsdom + React, one takes 4.7 s alone | **5.73 s** | 6.95 s |
+| Project | milon | milon, first run | `vitest run` | `--no-isolate` | `--pool=vmThreads` |
+|---|---|---|---|---|---|
+| zustand (React, jsdom) | **0.55 s** | 1.15 s | 1.70 s | 1.76 s | fails |
+| jotai (React, jsdom) | **1.48 s** | 2.11 s | 6.78 s | fails | 4.57 s |
+| Svelte Testing Library (jsdom) | **2.12 s** | 2.48 s | 5.10 s | 4.31 s | 4.47 s |
+| ufo (Node, type tests) | **0.64 s** | 0.85 s | 0.96 s | 0.97 s | 1.09 s |
+| NestJS config (Node, plugins) | **10.28 s** | 10.35 s | 14.24 s | fails | fails |
+| h3 (Node, type tests) | **3.55 s** | 3.96 s | 4.22 s | fails | fails |
 
-Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 threads. The first run in a project is slower. The results were the same in all 2,267 tests of 10 real packages.
+Medians of 5 alternating runs of version 0.4.0 on Linux, on a computer with 16 threads. A project where one file or the type compiler takes most of the time gains little, as h3 does. The first run has no cache, and that is what a CI without a saved cache gets.
+
+Without isolation, files share what others changed, so some projects fail. In a project of small files that allows it, `--no-isolate` can be as fast as milon.
+
+Repeat it with `node compare/compare.mjs --time`. The same script compares the results: they were the same in all tests of 11 open source projects, more than 25,000. See the [list](docs/gaps.md#how-it-was-compared).
 
 ### What still runs in Vitest
 
-milon switches to Vitest's own engine and says why when a project uses browser mode, type tests, benchmarks, `isolate: false`, a pool other than `forks` and `threads`, a custom environment, a custom `runner` or `sequence.sequencer`, `server.deps.external`, `watchTriggerPatterns` while it watches, projects with different `ssr.resolve.conditions`, coverage with a provider other than V8, or a Vitest older than 4.1. `--engine vitest` forces it.
+milon switches to Vitest's own engine and says why when a project uses browser mode, benchmarks, `isolate: false`, a pool other than `forks` and `threads`, a custom environment, a custom `runner` or `sequence.sequencer`, `watchTriggerPatterns` while it watches, projects with different `ssr.resolve.conditions`, coverage with a provider other than V8, or a Vitest older than 4.1. The [full list](docs/gaps.md#runs-in-vitests-own-engine) also has rarer options. `--engine vitest` forces it.
+
+Type tests (`typecheck.enabled`) also need Vitest and TypeScript, but only they run there. The other tests stay in milon's engine, and both results come as one.
 
 This is the only part that needs the package `vitest`. Without it, milon still runs the other projects, by the rules of Vitest 5. A config that imports `vitest/config` then needs Node.js 22.15 or newer. The [list of differences](docs/gaps.md) says what else is missing.
 

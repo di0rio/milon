@@ -20,7 +20,7 @@ use milon_core::{
 use milon_protocol::{Command, Event, FileId, Status};
 use ratatui::{
     DefaultTerminal, Terminal, TerminalOptions, Viewport,
-    backend::CrosstermBackend,
+    backend::{Backend, CrosstermBackend},
     crossterm::{
         event::{self, Event as Input, KeyEventKind},
         execute,
@@ -99,6 +99,19 @@ pub fn has_room() -> bool {
 fn live_height() -> io::Result<u16> {
     let (_, rows) = ratatui::crossterm::terminal::size()?;
     Ok(space::MAX_LIVE_HEIGHT.min(rows.saturating_sub(1)).max(1))
+}
+
+/// A long reason takes more than one row in a narrow panel.
+fn insert_history<B: Backend>(terminal: &mut Terminal<B>, line: &Line) -> Result<(), B::Error> {
+    let width = terminal.size()?.width;
+    let lines = view::wrap(line, usize::from(width));
+    // More than this would only be the end of a very long message.
+    let rows = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    terminal.insert_before(rows, |buffer| {
+        for (y, line) in (0..rows).zip(&lines) {
+            buffer.set_line(0, y, line, width);
+        }
+    })
 }
 
 fn inline(height: u16) -> TerminalOptions {
@@ -239,9 +252,7 @@ impl Session<'_> {
                 self.height = height;
             }
             for line in self.history.drain(..) {
-                self.terminal.insert_before(1, |buffer| {
-                    buffer.set_line(0, 0, &line, buffer.area.width);
-                })?;
+                insert_history(&mut self.terminal, &line)?;
             }
         } else if self.reader.is_none() {
             execute!(stdout(), EnterAlternateScreen)?;
@@ -345,4 +356,24 @@ fn read_input() -> mpsc::UnboundedReceiver<Input> {
         }
     });
     receiver
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+
+    #[test]
+    fn a_long_reason_is_not_cut_in_a_narrow_panel() {
+        let mut terminal =
+            Terminal::with_options(TestBackend::new(60, 8), inline(2)).expect("it has room");
+        let text = "- This project runs with Vitest's own engine, because of onConsoleLog with the test as an argument.";
+        insert_history(&mut terminal, &Line::raw(text)).expect("nothing can fail here");
+        let buffer = terminal.backend().buffer();
+        let rows: Vec<String> = (0..8)
+            .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect();
+        assert!(rows.concat().contains(text), "{rows:#?}");
+    }
 }

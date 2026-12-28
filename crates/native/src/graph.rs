@@ -17,7 +17,7 @@ use crate::{
     expand,
     glob::slashes,
     mocks,
-    resolve::{PackageResolver, SourceResolver, Target, Tsconfigs, is_builtin},
+    resolve::{PUBLIC, PackageResolver, SourceResolver, Target, Tsconfigs, is_builtin},
     transform::{self, Package, Request},
     vite::{Compiled, Vite},
 };
@@ -91,6 +91,19 @@ struct Reads {
 }
 
 /// What Vite compiled earlier, by id.
+/// The line and column of a name in quotes.
+fn place_of(text: &str, name: &str) -> Option<(u32, u32)> {
+    let places = text.lines().zip(1..);
+    let quoted = ['"', '\'', '`'].map(|quote| format!("{quote}{name}{quote}"));
+    places
+        .filter_map(|(line, number)| {
+            let at = quoted.iter().find_map(|it| line.find(it))?;
+            let column = line[..at].encode_utf16().count() + 1;
+            Some((number, u32::try_from(column).ok()?))
+        })
+        .next()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Kept {
     /// Of the config that compiled them.
@@ -556,7 +569,7 @@ impl Graph {
                 Err(failed) => return Some(*failed),
             },
             "url" if extension != "svg" && !STYLES.contains(&extension.as_str()) => {
-                return Some(value(quote(&self.url(file))));
+                return Some(value(quote(&self.url(file, query))));
             }
             // Vitest empties stylesheets it does not compile, whatever the suffix.
             _ if STYLES.contains(&extension.as_str()) => {
@@ -570,14 +583,16 @@ impl Graph {
                 Ok(text) => text,
                 Err(failed) => return Some(*failed),
             },
-            "" | "url" => match extension.as_str() {
+            "" | "url" | PUBLIC => match extension.as_str() {
                 "svg" => match crate::read_code(path) {
                     Ok(text) if text.len() < self.project.assets_inline_limit => {
                         return Some(value(inline_svg(&text)));
                     }
-                    _ => return Some(value(quote(&self.url(file)))),
+                    _ => return Some(value(quote(&self.url(file, query)))),
                 },
-                kind if ASSETS.contains(&kind) => return Some(value(quote(&self.url(file)))),
+                kind if ASSETS.contains(&kind) => {
+                    return Some(value(quote(&self.url(file, query))));
+                }
                 "json" => match read() {
                     Ok(text) => {
                         return Some(Module {
@@ -612,6 +627,10 @@ impl Graph {
             alias: &|specifier| self.resolver.alias(specifier),
             tsconfig_paths: self.project.tsconfig_paths,
         };
+        // For a DOM, Vite refuses a file with an import that leads nowhere, also when it never
+        // runs. With plugins, only Vite knows all names.
+        let refuses = self.environment == "client" && self.vite.is_none();
+        let mut missing = None;
         let result = transform::source(
             path,
             &text,
@@ -619,9 +638,27 @@ impl Graph {
             tsconfig.as_ref().map(|it| &it.compiler_options),
             &files,
             &self.mock_rules(id),
-            |specifier| self.link(&mut module, path, specifier),
+            |specifier| {
+                let before = std::mem::take(&mut module.incomplete);
+                let to = self.link(&mut module, path, specifier);
+                let is_address = specifier.starts_with("data:") || specifier.contains("//");
+                if refuses && module.incomplete && !is_address && !self.is_optional(path, specifier)
+                {
+                    missing.get_or_insert_with(|| specifier.to_owned());
+                }
+                module.incomplete |= before;
+                to
+            },
         );
         match result {
+            Ok(_) if let Some(name) = missing => {
+                let shown = crate::glob::relative(&self.project.root, path);
+                module.error = Some(format!(
+                    "Failed to resolve import \"{name}\" from \"{shown}\". Does the file exist?"
+                ));
+                module.error_name = Some("Error".into());
+                module.error_at = place_of(&text, &name);
+            }
             Ok(source) => {
                 for path_text in source.mocks {
                     if let Some(to) = self.link(&mut module, path, &path_text) {
@@ -653,6 +690,29 @@ impl Graph {
             Err(transform::Error::Unsupported) => return None,
         }
         Some(module)
+    }
+
+    /// Vite lets a package leave out what its `package.json` calls an optional peer, except in
+    /// files right in the root.
+    fn is_optional(&self, importer: &Path, specifier: &str) -> bool {
+        let mut parts = specifier.split('/');
+        let name = match (parts.next(), parts.next()) {
+            (Some(scope), Some(name)) if scope.starts_with('@') => format!("{scope}/{name}"),
+            (name, _) => name.unwrap_or_default().to_owned(),
+        };
+        let folder = importer.parent().unwrap_or(importer);
+        if folder == self.project.root {
+            return false;
+        }
+        let package = folder.ancestors().find_map(|folder| {
+            let text = std::fs::read(folder.join("package.json")).ok()?;
+            let package: serde_json::Value = serde_json::from_slice(&text).ok()?;
+            package["name"].is_string().then_some(package)
+        });
+        package.is_some_and(|it| {
+            it["peerDependencies"][&name].is_string()
+                && it["peerDependenciesMeta"][&name]["optional"] == true
+        })
     }
 
     fn link(&self, module: &mut Module, path: &Path, specifier: &str) -> Option<String> {
@@ -702,12 +762,22 @@ impl Graph {
     }
 
     /// Where Vite's server would serve a file.
-    fn url(&self, file: &str) -> String {
+    fn url(&self, file: &str, query: &str) -> String {
+        let public = self.project.public_dir.as_deref().map(slashes);
+        if let Some(public) = public.filter(|_| query == PUBLIC) {
+            return file.strip_prefix(&public).unwrap_or(file).to_owned();
+        }
         match file.strip_prefix(&slashes(&self.project.root)) {
             Some(rest) if rest.starts_with('/') => rest.to_owned(),
             _ => format!("/@fs/{}", file.trim_start_matches('/')),
         }
     }
+}
+
+/// Whether the code gets the address of the file, or a small image itself.
+pub fn is_asset(file: &str) -> bool {
+    let kind = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    kind == "svg" || ASSETS.contains(&kind.as_str())
 }
 
 /// Vite puts small images of this kind in the code, also while developing.

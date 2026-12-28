@@ -49,11 +49,22 @@ pub struct Config {
     pub projects: Vec<Project>,
 }
 
-/// Projects that need Vitest itself, while milon runs the others.
+/// What needs Vitest itself, while milon runs the rest.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Left {
-    pub projects: Vec<String>,
-    pub reason: String,
+pub enum Left {
+    Projects {
+        projects: Vec<String>,
+        reason: String,
+    },
+    /// The type tests of every project.
+    Types,
+}
+
+/// Which files hold type tests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Types {
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,10 +79,22 @@ pub enum Silent {
 impl Config {
     /// Takes out the projects that only Vitest can run. `Err` says why it has to run all.
     pub fn split(&mut self, settings: &Settings) -> Result<Option<Left>, String> {
+        const TYPES: &str = "type tests";
+        // Vitest prepares a `globalSetup` for the type tests too, and it must run once.
+        let types_too = !self.global_setup.is_empty();
         let blocked = |project: &Project| project.blocker.clone();
-        let Some(reason) = self.projects.iter().find_map(blocked) else {
+        let Some(reason) = self.projects.iter().find_map(blocked).or_else(|| {
+            let has_types = self.projects.iter().any(|it| it.types.is_some());
+            (types_too && has_types).then(|| TYPES.into())
+        }) else {
             return Ok(None);
         };
+        // There is a single Vitest next to milon, and it runs whole projects now.
+        for project in &mut self.projects {
+            if project.types.take().is_some() {
+                project.blocker.get_or_insert_with(|| TYPES.into());
+            }
+        }
         // Neither engine waits for the other, and each of them uses all the cores.
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
         let group = self.projects[0].group();
@@ -100,7 +123,7 @@ impl Config {
         match names {
             Some(projects) if !shares && !mine.is_empty() => {
                 self.projects = mine;
-                Ok(Some(Left { projects, reason }))
+                Ok(Some(Left::Projects { projects, reason }))
             }
             _ => Err(reason),
         }
@@ -125,6 +148,8 @@ pub struct Project {
     pub name: Option<String>,
     /// Why only Vitest can run it.
     pub blocker: Option<String>,
+    /// Present when it has type tests, which only Vitest can run.
+    pub types: Option<Types>,
     pub root: PathBuf,
     pub dir: PathBuf,
     pub include: Vec<String>,
@@ -141,6 +166,8 @@ pub struct Project {
     pub threads: bool,
     pub inline: Vec<Pattern>,
     pub inline_all: bool,
+    /// Files that Node.js loads, although they would be compiled otherwise.
+    pub external: Vec<Pattern>,
     pub alias: Vec<Alias>,
     /// An expression for the files that the plugins of the project compile. Rust does the rest.
     pub vite: Option<String>,
@@ -156,6 +183,8 @@ pub struct Project {
     /// CSS modules give the class name as written, without a hash.
     pub plain_class_names: bool,
     pub tsconfig_paths: bool,
+    /// Its files have an address without the name of the folder.
+    pub public_dir: Option<PathBuf>,
     /// Images smaller than this become part of the code.
     pub assets_inline_limit: usize,
     pub ignore_unhandled: bool,

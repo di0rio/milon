@@ -74,15 +74,16 @@ async function viteFiles({ vite, test, module }) {
 
 function blockers(test) {
   if (test.browser?.enabled) return 'browser mode'
-  if (test.typecheck?.enabled) return 'type tests'
+  // Then no other test runs.
+  if (test.typecheck?.enabled && test.typecheck.only) return 'typecheck.only'
   if (test.benchmark?.enabled) return 'benchmarks'
   if (typeof test.onUnhandledError === 'function') return 'onUnhandledError'
-  if (test.isolate === false) return 'isolate: false'
+  // Before `isolate`, which these pools turn off by themselves.
   if (!['forks', 'threads', undefined].includes(test.pool)) return `the pool "${test.pool}"`
+  if (test.isolate === false) return 'isolate: false'
   if (typeof test.resolveSnapshotPath === 'function') return 'resolveSnapshotPath'
   if (test.runner) return 'a runner of its own'
   if (test.snapshotEnvironment) return 'snapshotEnvironment'
-  if (test.server?.deps?.external?.length > 0) return 'server.deps.external'
   if (test.deps?.interopDefault === false) return 'deps.interopDefault: false'
   if (test.injectCjsGlobals === false) return 'injectCjsGlobals: false'
   if (test.experimental?.viteModuleRunner === false) return 'viteModuleRunner: false'
@@ -200,6 +201,7 @@ try {
       const differs = String(conditions) !== String(package_conditions)
       projects.push({
         name: project.name || null,
+        types: test.typecheck?.enabled ? { include: test.typecheck.include, exclude: test.typecheck.exclude } : null,
         blocker: blockers(test) ?? (differs ? 'ssr.resolve.conditions that other projects do not have' : null),
         plain_class_names: test.css?.modules?.classNameStrategy === 'non-scoped',
         root: test.root,
@@ -215,6 +217,7 @@ try {
         threads: test.pool === 'threads',
         inline: [test.server?.deps?.inline ?? []].flat(2).filter(value => value !== true).map(pattern),
         inline_all: test.server?.deps?.inline === true,
+        external: [test.server?.deps?.external ?? []].flat(2).map(pattern),
         alias: config.resolve.alias.map(({ find, replacement }) => ({ find: pattern(find), replacement: String(replacement) })),
         vite: compiled,
         nested_mocks: opened.major < 5,
@@ -224,6 +227,7 @@ try {
         jsx: jsxOptions(config),
         css: (test.css?.include?.length ?? 0) > 0 || test.css === true,
         tsconfig_paths: !!config.resolve.tsconfigPaths || config.plugins.some(({ name }) => /^(vite-)?tsconfig-paths/.test(name)),
+        public_dir: config.publicDir || null,
         assets_inline_limit: typeof config.build.assetsInlineLimit === 'number' ? config.build.assetsInlineLimit : 4096,
         // Only the root config decides it.
         ignore_unhandled: !!main.config.dangerouslyIgnoreUnhandledErrors,

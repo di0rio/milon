@@ -20,7 +20,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, coverage, bail, shard, options, coverage_file: coverageFile } = JSON.parse(process.argv[1])
+const { watch, coverage, bail, shard, options, coverage_file: coverageFile, only_types: onlyTypes } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -72,6 +72,8 @@ let complete = false
 let cancelling = false
 let finish
 const unfinished = new Set()
+/** The files that failed. Vitest can say `passed` when the compiler of the type tests runs again. */
+const broken = new Set()
 const reported = new Set()
 
 /** Logs that show up only when their test fails. */
@@ -121,12 +123,45 @@ function printLog(log, onConsoleLog) {
   })
 }
 
+/** The type tests so far, while watching. */
+const typeTests = new Map()
+/** The ones of this run without a result. */
+const waiting = new Set()
+const typeKey = (project, id) => `${project.name}:${id}`
+/** The compiler goes on to report type tests that were deleted. */
+const isGone = ({ project, moduleId }) => typeTests.has(typeKey(project, moduleId)) && !existsSync(moduleId)
+
+/** The compiler checks all type tests of a project at once, also when one of them changed. */
+function withTypes(specifications) {
+  const types = specifications.filter(({ pool }) => pool === 'typescript')
+  if (!watch || types.length === 0) return specifications
+  for (const spec of types) typeTests.set(typeKey(spec.project, spec.moduleId), spec)
+  const checked = new Set(types.map(({ project }) => project))
+  return [...specifications.filter(({ pool }) => pool !== 'typescript'), ...[...typeTests.values()].filter(spec => checked.has(spec.project) && !isGone(spec))]
+}
+
+/** Nothing changed, so the compiler has nothing to say, and Vitest reports no file. */
+function repeatTypes() {
+  for (const key of [...waiting]) {
+    const { project, moduleId } = typeTests.get(key)
+    const file = project.typechecker?.getTestFiles().find(({ filepath }) => filepath === moduleId)
+    const module = file && vitest.state.getReportedEntity(file)
+    if (!module) continue
+    for (const test of module.children.allTests()) reporter.onTestCaseResult(test)
+    reporter.onTestModuleEnd(module)
+  }
+}
+
 const reporter = {
-  onTestRunStart(specifications) {
+  onTestRunStart(started) {
+    const specifications = withTypes(started)
     startedAt = performance.now()
     unfinished.clear()
+    broken.clear()
     reported.clear()
     quiet.clear()
+    waiting.clear()
+    if (watch) for (const { pool, project, moduleId } of specifications) if (pool === 'typescript') waiting.add(typeKey(project, moduleId))
     running = true
     cancelling = false
     // A failure of the last run stays here, and nobody starts Vitest again while watching.
@@ -137,16 +172,20 @@ const reporter = {
       complete,
     })
     if (vitest.config.sequence.sequencer.name === 'RandomSequencer' || vitest.projects.some(({ config }) => config.sequence.shuffle)) {
-      emit({ type: 'log', stream: 'stdout', text: `Random order, with the seed ${vitest.config.sequence.seed}`, file: null })
+      emit({ type: 'log', stream: 'stdout', text: `Random order, with the seed ${vitest.getSeed?.() ?? vitest.config.sequence.seed}`, file: null })
     }
     // Runs that Vitest starts by itself cover only what changed.
     complete = false
   },
   onTestModuleQueued(module) {
+    // The compiler watches the files too, and Vitest does not announce the runs that it starts.
+    if (!running) reporter.onTestRunStart([...typeTests.values()].filter(({ project }) => project.name === module.project.name))
+    if (isGone(module)) return
     unfinished.add(module.id)
     emit({ type: 'file_started', file: fileId(module.project, module.moduleId) })
   },
   onTestCaseResult(test) {
+    if (isGone(test.module)) return
     reported.add(test.id)
     if (test.result().state === 'failed') printQuiet(test.id)
     const { state, errors } = test.result()
@@ -168,6 +207,8 @@ const reporter = {
     })
   },
   onTestModuleEnd(module) {
+    waiting.delete(typeKey(module.project, module.moduleId))
+    if (isGone(module)) return
     unfinished.delete(module.id)
     const cutShort = module.state() === 'queued' || module.state() === 'pending'
     // Vitest marks the tests it did not reach as skipped, like the ones skipped on purpose.
@@ -180,7 +221,10 @@ const reporter = {
     for (const test of module.children.allTests('failed')) {
       if (!reported.has(test.id)) reporter.onTestCaseResult(test)
     }
-    if (module.state() === 'failed') printQuiet(module.id)
+    if (module.state() === 'failed') {
+      broken.add(module.id)
+      printQuiet(module.id)
+    } else broken.delete(module.id)
     const timing = module.diagnostic()
     emit({
       type: 'file_finished',
@@ -202,8 +246,7 @@ const reporter = {
     if (silent === true) return
     if (silent === 'passed-only') {
       // Vitest gives no result yet, so they wait for it.
-      const waiting = quiet.get(log.taskId) ?? []
-      quiet.set(log.taskId, [...waiting, log])
+      quiet.set(log.taskId, [...(quiet.get(log.taskId) ?? []), log])
       return
     }
     printLog(log, onConsoleLog)
@@ -212,6 +255,8 @@ const reporter = {
     if (file) emit({ type: 'file_removed', path: toPath(file) })
   },
   onTestRunEnd(modules, errors, reason) {
+    // The compiler started again before the last run was over, and this is its real end.
+    if (watch && !running) process.exitCode = undefined
     running = false
     for (const text of leaks()) emit({ type: 'warning', message: text })
     // Vitest 3 skips onTestModuleEnd when a file fails to import, and every version does it
@@ -220,6 +265,7 @@ const reporter = {
       if (unfinished.has(module.id)) reporter.onTestModuleEnd(module)
       else if (vitest.isCancelling && module.state() === 'queued') emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
     }
+    if (!cancelling) repeatTypes()
     // Enough failures end a run like the user does.
     if (reason === 'interrupted' && !cancelling) reason = 'failed'
     // Vitest reports `passed` here and turns unhandled errors into a failure later, in its CLI.
@@ -227,17 +273,16 @@ const reporter = {
     finish = () => emit({
       type: 'run_finished',
       // A missed coverage threshold only sets the exit code.
-      outcome: (failed || process.exitCode) && reason === 'passed' ? 'failed' : reason,
+      outcome: (failed || broken.size > 0 || process.exitCode) && reason === 'passed' ? 'failed' : reason,
       duration_ms: performance.now() - startedAt,
       errors: errors.map(error => ({
         path: error?.VITEST_TEST_PATH ? toPath(error.VITEST_TEST_PATH) : null,
         error: toError(error),
       })),
     })
-    const { enabled, reportOnFailure } = vitest.config.coverage
-    if (!enabled || (vitest.state.getCountOfFailedTests() > 0 && !reportOnFailure)) finish()
+    // `run` says it after the coverage report, which comes later and can fail the run.
+    if (!vitest.config.coverage.enabled) finish()
   },
-  onFinishedReportCoverage: () => finish(),
 }
 
 function fatal(message) {
@@ -274,6 +319,16 @@ async function loadVitest() {
 }
 
 let vitest
+
+/** milon runs the other tests. While watching, Vitest must not take them for its own. */
+function prepareTypes() {
+  if (!onlyTypes || !watch) return
+  for (const { config } of vitest.projects) {
+    config.typecheck.only = true
+    config.include = []
+    config.includeSource = []
+  }
+}
 
 async function prepareCoverage() {
   if (!vitest.config.coverage.enabled) return
@@ -352,12 +407,14 @@ async function run(command) {
   // This also fills the cache that `getModuleSpecifications` reads.
   const found = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
   const chosen = changed && files.length === 0 ? await affected(changed, found, filters) : found
-  const specifications =
+  const all =
     files.length > 0
       ? files.flatMap(({ path, project = '' }) =>
           vitest.getModuleSpecifications(resolve(root, path)).filter(spec => (spec.project.name || '') === project),
         )
       : shard ? takeShard(chosen) : chosen
+  // The parts count every file, so this comes after them.
+  const specifications = onlyTypes ? all.filter(({ pool }) => pool === 'typescript') : all
   if (specifications.length === 0) {
     // Vitest reports nothing for an empty run, and milon would wait forever.
     emit({ type: 'run_started', files: [], complete: true })
@@ -367,6 +424,7 @@ async function run(command) {
   }
   complete = files.length === 0
   await vitest.runTestSpecifications(specifications, files.length + filters.length === 0)
+  if (vitest.config.coverage.enabled) finish()
 }
 
 async function shutdown() {
@@ -388,17 +446,19 @@ try {
   // Vitest 5 deprecates the mode argument, but 3 and 4 require it.
   vitest = await createVitest(
     'test',
-    { root, watch, ...options, ...(bail !== null && { bail }), ...(coverage && { coverage: { ...options.coverage, enabled: true } }) },
+    { root, watch, ...options, ...(bail !== null && { bail }), ...(coverage && { coverage: { ...options.coverage, enabled: true } }), ...(onlyTypes && { coverage: { enabled: false } }) },
     { plugins: [replaceReporters(reporter)] },
     { stdout: logStream('stdout'), stderr: logStream('stderr') },
   )
   await prepareCoverage()
+  prepareTypes()
   if (reports.junit) reports.junit = resolve(vitest.config.root, reports.junit)
   emit({ type: 'ready', protocol: PROTOCOL_VERSION, engine: 'vitest', engine_version: version, reports })
 
   // A change in the config file replaces the Vite server and forgets the tests.
   vitest.onAfterSetServer(async () => {
     await prepareCoverage()
+    prepareTypes()
     if (lastRun) return run(lastRun)
   })
 

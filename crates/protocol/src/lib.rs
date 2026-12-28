@@ -98,6 +98,8 @@ pub struct Settings {
     pub shard: Option<Shard>,
     /// Keep the coverage in this file for `milon merge`, instead of making the report.
     pub coverage_file: Option<std::path::PathBuf>,
+    /// Run nothing but the type tests, because another engine runs the rest.
+    pub only_types: bool,
     /// Options of Vitest that win over the config, by the names that `createVitest` takes.
     pub options: serde_json::Map<String, serde_json::Value>,
 }

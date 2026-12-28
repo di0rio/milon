@@ -584,6 +584,7 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         bail: options.bail,
         shard: options.shard,
         options: options.for_vitest(),
+        only_types: false,
     };
     Engine::start(kind, root, settings).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "Node.js was not found in PATH".to_owned(),

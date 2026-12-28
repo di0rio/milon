@@ -37,7 +37,7 @@ pub enum Output {
     Event(Event),
     /// The project uses something this engine does not have. Nothing ran yet.
     Unsupported(String),
-    /// Vitest has to run these projects, next to this engine. Comes before anything else.
+    /// Vitest has to run this, next to this engine. Comes before the run starts.
     Left(Left),
     /// The teardown of `globalSetup` failed or did not end.
     ShutdownFailed,
@@ -175,6 +175,8 @@ pub struct Session {
     settings: Settings,
     config: Config,
     matchers: Vec<Arc<Matcher>>,
+    /// Finds the type tests of each project that has them.
+    types: Vec<Option<Arc<Matcher>>>,
     graphs: BTreeMap<(usize, bool), Graph>,
     packages: PathBuf,
     workers: Vec<Worker>,
@@ -232,6 +234,19 @@ fn matchers(config: &Config) -> Result<Vec<Arc<Matcher>>, String> {
                 ..
             } = project;
             Matcher::new(dir, include, exclude, include_source).map(Arc::new)
+        })
+        .collect::<Result<_, _>>()
+        .map_err(|glob| format!("the file pattern {glob}"))
+}
+
+fn type_matchers(config: &Config) -> Result<Vec<Option<Arc<Matcher>>>, String> {
+    let projects = config.projects.iter();
+    projects
+        .map(|project| {
+            let types = project.types.as_ref();
+            types
+                .map(|it| Matcher::new(&project.dir, &it.include, &it.exclude, &[]).map(Arc::new))
+                .transpose()
         })
         .collect::<Result<_, _>>()
         .map_err(|glob| format!("the file pattern {glob}"))
@@ -343,6 +358,7 @@ impl Session {
             return Err("watchTriggerPatterns".into());
         }
         let matchers = matchers(&config)?;
+        let types = type_matchers(&config)?;
         let durations = fs::read(cache.join("durations.json"))
             .ok()
             .and_then(|text| serde_json::from_slice(&text).ok())
@@ -361,6 +377,7 @@ impl Session {
             settings,
             config,
             matchers,
+            types,
             graphs: BTreeMap::new(),
             packages: PathBuf::new(),
             workers: Vec::new(),
@@ -602,10 +619,57 @@ impl Session {
             self.unaffected = true;
             self.keep_affected(&mut plan, &changed)?;
         }
-        if let Some(shard) = self.settings.shard {
-            take_shard(&mut plan, shard);
+        if files.is_empty() {
+            self.leave_types(&mut plan)?;
         }
         Ok(plan)
+    }
+
+    /// Takes the part of `plan` for this machine, and starts Vitest when type tests need it.
+    fn leave_types(&mut self, plan: &mut Vec<Planned>) -> Result<(), String> {
+        let mut types = Vec::new();
+        for (index, matcher) in self.types.iter().enumerate() {
+            let project = &self.config.projects[index];
+            for path in matcher.iter().flat_map(Matcher::find_all) {
+                let shown = relative(&self.root, &path);
+                // Both results would have the same name.
+                if self.matchers[index].has_tests(&path) {
+                    return Err(format!("{shown}, which is both a test and a type test"));
+                }
+                if self.selection.includes(&shown) {
+                    types.push(Planned {
+                        file: FileId {
+                            path: shown,
+                            project: project.name.clone(),
+                        },
+                        path: slashes(&path),
+                        kind: (index, String::new()),
+                        options: None,
+                        tags: vec![],
+                    });
+                }
+            }
+        }
+        // Only Vitest knows which type tests a change reaches, and the parts count only those.
+        if self.selection.changed.is_some() && self.settings.shard.is_some() && !types.is_empty() {
+            return Err("type tests with both --changed and --shard".into());
+        }
+        // They count for the parts too, as in Vitest.
+        let is_type: BTreeSet<_> = types.iter().map(|it| it.file.clone()).collect();
+        if let Some(shard) = self.settings.shard {
+            plan.append(&mut types);
+            take_shard(plan, shard);
+            types = plan
+                .extract_if(.., |it| is_type.contains(&it.file))
+                .collect();
+        }
+        // While watching, the first one can still come.
+        let watches = self.watcher.is_some() && self.types.iter().any(Option::is_some);
+        if self.left.is_none() && (watches || !types.is_empty()) {
+            self.left = Some(Left::Types);
+            let _ = self.outputs.send(Output::Left(Left::Types));
+        }
+        Ok(())
     }
 
     fn planned(
@@ -734,16 +798,13 @@ impl Session {
         let empty = plan.is_empty() && (complete || !update) && !self.unaffected;
         self.known
             .extend(plan.iter().map(|it| (it.file.clone(), it.clone())));
-        // The slowest first, so none is left alone at the end. New files count as slow.
-        plan.sort_by(|a, b| {
-            let time = |it: &Planned| {
-                self.durations
-                    .get(&it.file.path)
-                    .copied()
-                    .unwrap_or(f64::MAX)
-            };
-            let failed = |it: &Planned| self.failed.contains(&it.file);
-            failed(b).cmp(&failed(a)).then(time(b).total_cmp(&time(a)))
+        // The slowest first, so none is left alone at the end. New files count as slow, and the
+        // largest of them as the slowest, as in Vitest.
+        plan.sort_by_cached_key(|it| {
+            let time = self.durations.get(&it.file.path);
+            let size = || fs::metadata(&it.path).map_or(0, |data| data.len());
+            let guess = time.map_or_else(|| (true, size()), |time| (false, *time as u64));
+            std::cmp::Reverse((self.failed.contains(&it.file), guess))
         });
         if let Some(seed) = self.config.seed.filter(|_| self.config.shuffles_files) {
             let name =
@@ -1622,6 +1683,7 @@ impl Session {
         // It has the old `onConsoleLog`.
         self.filter_said(Reply::Exited);
         self.matchers = matchers(&config)?;
+        self.types = type_matchers(&config)?;
         self.config = config;
         self.vite.restart();
         self.dom.clear();
@@ -1662,12 +1724,21 @@ impl Session {
             match probe::read(&self.root, &self.cache, &json(&self.settings.options)).await {
                 Ok(mut config) => {
                     let left = config.split(&self.settings)?;
-                    // The other engine knows only the projects that it started with.
-                    if left.as_ref().map(|it| &it.projects)
-                        != self.left.as_ref().map(|it| &it.projects)
-                    {
-                        let reason = left.or(self.left.take()).map(|it| it.reason);
-                        return Err(reason.unwrap_or_default());
+                    // The other engine knows only what it started with.
+                    let has_types = config.projects.iter().any(|it| it.types.is_some());
+                    let left = left.or(has_types.then_some(Left::Types));
+                    let same = match (&left, &self.left) {
+                        (
+                            Some(Left::Projects { projects: new, .. }),
+                            Some(Left::Projects { projects: old, .. }),
+                        ) => new == old,
+                        (new, old) => new == old,
+                    };
+                    if !same {
+                        return Err(match left.or(self.left.take()) {
+                            Some(Left::Projects { reason, .. }) => reason,
+                            Some(Left::Types) | None => "type tests".into(),
+                        });
                     }
                     return self.reconfigure(config, commands).await;
                 }

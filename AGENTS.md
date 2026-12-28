@@ -42,8 +42,10 @@ Dependencies go one way: `cli` > `tui` > `core` > `native` > `protocol`.
 | `crates/tui/src/theme.rs` | Every colour, mark and distance |
 | `crates/cli/src/main.rs` | Flags, exit codes, and the run without the interface |
 | `crates/cli/src/report.rs`, `junit.rs`, `git.rs`, `merge.rs` | Plain text, `--junit`, `--changed`, `milon merge` |
-| `npm/` | The package: `pack.mjs` builds it, with the licences of the Rust packages. `targets.json` lists the systems |
+| `npm/` | The package: `pack.mjs` builds it, with the licences of the Rust packages. `try.mjs` installs and tries it. `targets.json` lists the systems |
 | `fixtures/` | Small Vitest projects for the tests |
+| `compare/` | Runs real projects in both engines, and measures them with `--time` |
+| `docs/reports.md` | The format of `--json`, `--save` and `--junit`. Tools depend on it |
 | `docs/gaps.md` | Where milon and Vitest still differ. Keep it true |
 | `design/`, `DESIGN.md` | Rules of the interface, the logo, and the log of decisions |
 
@@ -73,7 +75,7 @@ The native engine, `crates/native/src`:
 ## How a run goes
 
 1. `cli` starts `Engine`, which starts the native engine on its own thread.
-2. `probe` reads the config. When something is not supported, `Engine` starts Vitest instead, repeats the orders, and warns with the reason. When only some projects need it, Vitest runs those next to the native engine, and `Side` in `engine.rs` makes one run of both.
+2. `probe` reads the config. When something is not supported, `Engine` starts Vitest instead, repeats the orders, and warns with the reason. When only some projects or the type tests need it, Vitest runs those next to the native engine, and `Side` in `engine.rs` makes one run of both.
 3. `session` finds the files, compiles them with their imports, and sends them to workers that stay warm.
 4. Workers send events back, one JSON per line after the character `\x1e`. Any other line is output of a test.
 5. `RunState` applies the events. The interface and the plain output only read it.
@@ -93,7 +95,7 @@ The native engine, `crates/native/src`:
 - **No process stays behind.** Workers have their own process group and end with milon. On Windows a job (`job` in `worker.rs`) ends them when milon is killed. Look at `Drop` before you change how one starts.
 - **Paths use `/`** in ids and events, also on Windows. See `glob::slashes` and `real_path`.
 - **Changes to messages:** raise `PROTOCOL_VERSION` when an older side would misread them, and change `vitest_adapter.mjs` too.
-- **Two copies of the shard logic:** `take_shard` in `session.rs` and `vitest_adapter.mjs` must agree.
+- **Two copies of the shard logic:** the parts count type tests too, so each engine splits all files and then takes its own. `take_shard` in `session.rs` and `vitest_adapter.mjs` must agree.
 - **`build()` in `pack.rs`** lists the sources that decide how packages are compiled. Add a new one there, or old caches stay in use.
 - **The adapter replaces a method of Vitest's coverage provider only with its last step kept.** `reportCoverage` ends with `cleanAfterRun`, which frees the lock that Vitest 5 keeps on the folder of the report. `keepForMerge` in `reports.mjs` calls it too. `coverage.mjs` takes and frees the same lock by itself. A lock left behind stops a later run when its process id comes back, which is common on Windows.
 
@@ -109,6 +111,7 @@ Read `DESIGN.md` and `design/system.md` before you change how it looks or reacts
 ## Tests
 
 - `crates/cli/tests/vitest.rs` runs the real binary on `fixtures`. Most behaviour belongs here, with both `ENGINES`.
+- `node compare/compare.mjs` finds what no fixture has. Run it before a release that changes the native engine. It needs `cargo build --release` first.
 - `fixtures/parity` compares both engines in detail. Add a case there when you fix a difference.
 - Unit tests stay at the end of their file. Names say the behaviour: `a_package_installed_later_is_found`.
 - Many fixtures fail, hang or crash on purpose. Do not fix them.

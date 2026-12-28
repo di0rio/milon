@@ -22,12 +22,21 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         node: [24]
-        # The one in the lockfile. Without a value here, the last row would replace the first.
+        # The ones in the lockfile. Without a value here, a row below would replace the first.
         vitest: [locked]
+        vite: [locked]
         include:
           # The oldest Node.js line and the oldest Vitest that the native engine supports.
           - { os: ubuntu-latest, node: 22, vitest: locked }
           - { os: ubuntu-latest, node: 24, vitest: 4.1.0 }
+          # Compiles with esbuild, and other options hold the JSX settings.
+          - { os: ubuntu-latest, node: 24, vitest: locked, vite: 7 }
+          # These run in their own engine, so only what milon adds to it is tested.
+          - { os: ubuntu-latest, node: 24, vitest: 4.0.18, only: true }
+          - { os: ubuntu-latest, node: 24, vitest: 3.2.7, only: true }
+          # Says early what the next Vitest changes, without stopping anyone.
+          - { os: ubuntu-latest, node: 24, vitest: beta, next: true }
+    continue-on-error: ${{ matrix.next == true }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -39,12 +48,16 @@ jobs:
       - run: npm ci --prefix fixtures
       - if: matrix.vitest != 'locked'
         run: npm install --prefix fixtures --no-save vitest@${{ matrix.vitest }} @vitest/coverage-v8@${{ matrix.vitest }}
+      - if: matrix.vite == 7
+        run: npm install --prefix fixtures --no-save vite@7
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       # Only Vitest 5 fails a run for its setup or teardown in the way that these two check.
-      - run: cargo test -- ${{ matrix.vitest != 'locked' && '--skip failing_setup --skip failing_teardown' || '' }}
-      # Before Vite 8, other options hold the JSX settings.
-      - if: matrix.vitest != 'locked'
-        run: |
-          npm install --prefix fixtures --no-save vitest@${{ matrix.vitest }} @vitest/coverage-v8@${{ matrix.vitest }} vite@7
-          cargo test --test vitest classic_jsx
+      - if: ${{ !matrix.only }}
+        run: cargo test -- ${{ matrix.vitest != 'locked' && '--skip failing_setup --skip failing_teardown' || '' }}
+      - if: matrix.only
+        run: >-
+          cargo test --test vitest --
+          filters_by no_matching junit_report coverage_can shards_run parts_can unhandled_error
+          update_writes related_runs flags_of options_win projects_follow max_workers
+          ctrl_c_ends dead_engine vitest_4_0

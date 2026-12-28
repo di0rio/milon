@@ -11,9 +11,25 @@ import vm from 'node:vm'
 import { automock } from './automock.mjs'
 import { addMap } from './stacks.mjs'
 
-const PARAMETERS = ['__vite_ssr_exports__', '__vite_ssr_import_meta__', '__vite_ssr_import__', '__vite_ssr_dynamic_import__', '__vite_ssr_exportAll__', '__vite_ssr_exportName__', '__filename', '__dirname', 'module', 'exports', 'require']
+const PARAMETERS = ['__vite_ssr_exports__', '__vite_ssr_import_meta__', '__vite_ssr_import__', '__vite_ssr_dynamic_import__', '__vite_ssr_exportAll__', '__vite_ssr_exportName__', '__filename', '__dirname', 'module', 'exports', 'require', 'babelHelpers']
 // Strict, as every ES module.
 const HEAD = `'use strict';async (${PARAMETERS.join(',')})=>{{`
+
+/** Compiled decorators call these. */
+const babelHelpers = {
+  decorate(decorators, target, key, descriptor) {
+    const isMember = arguments.length >= 3
+    // `decorateMetadata` gives nothing without the `reflect-metadata` package.
+    decorators = decorators.filter(Boolean)
+    let result = isMember ? (descriptor === null ? (descriptor = Object.getOwnPropertyDescriptor(target, key)) : descriptor) : target
+    if (typeof Reflect.decorate === 'function') result = Reflect.decorate(decorators, target, key, descriptor)
+    else for (const decorator of [...decorators].reverse()) result = (isMember ? decorator(target, key, result) : decorator(result)) || result
+    if (isMember && result) Object.defineProperty(target, key, result)
+    return result
+  },
+  decorateMetadata: (key, value) => Reflect.metadata?.(key, value),
+  decorateParam: (index, decorator) => (target, key) => decorator(target, key, index),
+}
 
 let debugging = false
 /** A debugger finds the source of a file only through a map inside of the code. */
@@ -257,7 +273,7 @@ export class Modules {
     }
     const define = (name, get) => Object.defineProperty(exports, name, { enumerable: true, configurable: true, get })
     const [module, moduleExports, require] = commonJs(exports, importing.url.startsWith('file:') ? importing.url : pathToFileURL(`${this.root}/x.js`).href, this.interop && !file.endsWith('.mjs'))
-    await run(exports, importing, load, loadLater, from => exportAll(exports, from), define, importing.filename, importing.dirname, module, moduleExports, require)
+    await run(exports, importing, load, loadLater, from => exportAll(exports, from), define, importing.filename, importing.dirname, module, moduleExports, require, babelHelpers)
     return exports
   }
 

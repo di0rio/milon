@@ -1,0 +1,13 @@
+[
+  { "name": "ufo", "repo": "unjs/ufo", "commit": "f06c800d0c59f2a4a1b9ba65eb6cb61a84419be6", "options": ["--typecheck"] },
+  { "name": "zustand", "repo": "pmndrs/zustand", "commit": "6fd8b3920fcfeab8d3b977db40e548ff66e5264b" },
+  { "name": "jotai", "repo": "pmndrs/jotai", "commit": "40d93a0f7dcbc61a46da86ba7c3de16bd6c5d152" },
+  { "name": "h3", "repo": "h3js/h3", "commit": "238aa8ae9ec53ed0a70d37df9f0e525daaf62b1e", "skipOnWindows": ["test/unit/cli.test.ts"] },
+  { "name": "pinia", "repo": "vuejs/pinia", "commit": "dd9292add52384c6700748d9421dd8a60969cfcb", "prepare": "dev:prepare" },
+  { "name": "hono", "repo": "honojs/hono", "commit": "e5918fd32b515eae9fdc6660b2213e301ff51aaf" },
+  { "name": "vue-test-utils", "repo": "vuejs/test-utils", "commit": "88f8cc31e739a60ccbd0195d16817ca5bc2775cb", "options": ["--project=jsdom", "--pool=forks"] },
+  { "name": "svelte-testing-library", "repo": "testing-library/svelte-testing-library", "commit": "7d5ebf855a176f5e3fdc6cead18e67c3488c0433" },
+  { "name": "vue-core", "repo": "vuejs/core", "commit": "79fb253e7fc416c8d38f2473cec57aa9527a74df", "options": ["--project=unit", "--project=unit-jsdom"] },
+  { "name": "nestjs-config", "repo": "nestjs/config", "commit": "c72057483c7f8f26f7c0254829a2ab1871835247" },
+  { "name": "nest", "repo": "nestjs/nest", "commit": "cc01faea7adbe6a549707b5d77a9016e97b8fc64" }
+]

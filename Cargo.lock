@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "milon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1185,13 +1185,14 @@ dependencies = [
  "milon-core",
  "milon-protocol",
  "milon-tui",
+ "nix 0.31.4",
  "serde_json",
  "tokio",
 ]
 
 [[package]]
 name = "milon-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "milon-native",
  "milon-protocol",
@@ -1202,7 +1203,7 @@ dependencies = [
 
 [[package]]
 name = "milon-native"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ignore",
  "milon-protocol",
@@ -1224,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "milon-protocol"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1232,7 +1233,7 @@ dependencies = [
 
 [[package]]
 name = "milon-tui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "milon-core",
  "milon-protocol",

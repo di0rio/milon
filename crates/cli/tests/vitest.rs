@@ -32,6 +32,14 @@ fn vitest_major() -> u32 {
     version.split('.').next().unwrap().parse().unwrap()
 }
 
+/// Older ones compile with esbuild, and do not know some options of the fixtures.
+fn vite_major() -> u32 {
+    let package = std::fs::read_to_string(format!("{FIXTURES}node_modules/vite/package.json"));
+    let package: Value = serde_json::from_str(&package.unwrap()).unwrap();
+    let version = package["version"].as_str().unwrap();
+    version.split('.').next().unwrap().parse().unwrap()
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).unwrap()
 }
@@ -412,7 +420,8 @@ fn junit_report_has_every_result() {
         std::fs::remove_file(&path).unwrap();
         for part in [
             r#"<testsuites name="milon" tests="5" failures="2" errors="0""#,
-            r#"<testsuite name="src/pass.test.ts" tests="3" failures="0" errors="0" skipped="1""#,
+            r#"<testsuite name="src/pass.test.ts" timestamp="20"#,
+            r#"tests="3" failures="0" errors="0" skipped="1""#,
             r#"name="math &gt; adds two numbers""#,
             // It has no test, because an import failed.
             r#"<testcase classname="src/broken-import.test.ts" name="src/broken-import.test.ts""#,
@@ -511,11 +520,17 @@ fn a_ci_keeps_no_values_of_variables() {
 fn native_engine_agrees_with_vitest() {
     // milon says what Vitest 5 says. With an older one, only the results are the same.
     let same_text = vitest_major() >= 5;
+    // It uses an option that came with Vite 8.
+    let unknown_option =
+        |event: &Value| vite_major() < 8 && event["file"]["path"] == "src/glob.test.ts";
     let results = |engine| {
         let output = milon("parity", &[engine, "--json"]);
         let mut results = BTreeSet::new();
         for line in stdout(&output).lines() {
             let event: Value = serde_json::from_str(line).unwrap();
+            if unknown_option(&event) {
+                continue;
+            }
             match event["type"].as_str().unwrap() {
                 "test_finished" => {
                     let test = &event["test"];
@@ -786,8 +801,11 @@ fn a_plain_group_in_a_glob_finds_the_same_files() {
 
 #[test]
 fn a_relative_jsx_import_source_starts_at_the_project_folder() {
-    let config =
-        "export default { oxc: { jsx: { runtime: 'automatic', importSource: './src/jsx' } } }";
+    let config = if vite_major() >= 8 {
+        "export default { oxc: { jsx: { runtime: 'automatic', importSource: './src/jsx' } } }"
+    } else {
+        "export default { esbuild: { jsx: 'automatic', jsxImportSource: './src/jsx' } }"
+    };
     let runtime = "export const jsxDEV = tag => `<${tag}>`\n";
     let test = "import { expect, it } from 'vitest'\nit('x', () => expect(<b />).toBe('<b>'))\n";
     let files = [
@@ -856,6 +874,10 @@ fn coverage_can_be_asked_for() {
 
 #[test]
 fn both_engines_measure_the_same_coverage() {
+    // esbuild gives an enum another place, see `docs/gaps.md`.
+    if vite_major() < 8 {
+        return;
+    }
     let [vitest, native] = ENGINES.map(|engine| {
         let folder = format!("{FIXTURES}coverage-cases/coverage/{engine}");
         let output = command("coverage-cases")
@@ -3358,6 +3380,10 @@ fn projects_have_the_same_result_in_both_engines() {
         ),
     ];
     for (name, files, passes) in cases {
+        // `resolve.tsconfigPaths` came with Vite 8.
+        if vite_major() < 8 && name.starts_with("tsconfig-paths") {
+            continue;
+        }
         for (index, engine) in ENGINES.into_iter().enumerate() {
             let it = project(&format!("alike-{name}-{index}"), files);
             if !files.iter().any(|(file, _)| *file == "vitest.config.mjs") {
@@ -3408,4 +3434,350 @@ fn a_changed_env_file_of_a_project_is_read_again() {
         it.write("packages/a/.env.test", "VITE_X=2\n");
         assert!(run().contains("is 2"), "{engine}");
     }
+}
+
+/// Only the type tests need Vitest. Both engines count them for the parts in the same way.
+#[test]
+fn type_tests_run_next_to_the_native_engine() {
+    let run = |engine: &str, args: &[&str]| {
+        let output = milon("types", &[&[engine, "--json"], args].concat());
+        let mut results = BTreeSet::new();
+        for line in stdout(&output).lines() {
+            let event: Value = serde_json::from_str(line).unwrap();
+            let kind = event["type"].as_str().unwrap();
+            if kind == "test_finished" {
+                let test = &event["test"];
+                let message = &test["errors"][0]["message"];
+                results.insert(format!("{} {} {message}", event["file"], test["status"]));
+            } else if kind == "run_finished" {
+                results.insert(format!("{} {}", event["outcome"], event["errors"]));
+            }
+        }
+        (output.status.code(), results, stdout(&output))
+    };
+    let [test, good, wrong] = ["src/double.test.ts", "good.test-d", "wrong.test-d.ts:5"];
+    for (args, has_types) in [
+        (&[][..], true),
+        (&["-t", "gives a number"], true),
+        (&["--shard=1/3"], false),
+        (&["--shard=2/3"], true),
+        (&["--shard=3/3"], true),
+        (&["--bail=1"], true),
+        (&[test], false),
+        (&[good], true),
+        (&[&format!("src/{wrong}")], true),
+        (&["nothing"], false),
+    ] {
+        let [vitest, native] = ENGINES.map(|engine| run(engine, args));
+        assert_eq!(native.0, vitest.0, "{args:?} {}", native.2);
+        assert_eq!(native.1, vitest.1, "{args:?} {}", native.2);
+        let said = native.2.contains("The type tests run with Vitest");
+        assert_eq!(said, has_types, "{args:?} {}", native.2);
+        // The project itself did not leave.
+        assert!(!native.2.contains("This project"), "{args:?} {}", native.2);
+    }
+}
+
+/// Vitest would prepare the setup a second time.
+#[test]
+fn type_tests_with_a_global_setup_stay_in_vitest() {
+    let it = project(
+        "types-setup",
+        &[
+            (
+                "vitest.config.ts",
+                "export default { test: { globalSetup: './setup.ts', typecheck: { enabled: true } } }",
+            ),
+            ("setup.ts", "export default () => {}"),
+            (
+                "a.test.ts",
+                "import { it } from 'vitest'\nit('passes', () => {})\n",
+            ),
+        ],
+    );
+    let output = milon(&it.0, &["--engine=native"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(stderr(&output).contains("because of type tests"));
+}
+
+/// Found in the tests of NestJS. A plugin that can change every file makes Vite answer for all
+/// imports, and it leaves some of them as they are written.
+#[test]
+fn names_that_vite_leaves_in_the_code_lead_where_vitest_goes() {
+    for engine in ENGINES {
+        let it = project(
+            &format!("names{engine}"),
+            &[
+                (
+                    "vitest.config.ts",
+                    "export default {
+  plugins: [{ name: 'mine', transform() {} }],
+  test: { alias: { '@lib': './lib' } },
+}",
+                ),
+                (
+                    "node_modules/buffer/package.json",
+                    r#"{ "name": "buffer", "version": "1.0.0", "main": "index.js" }"#,
+                ),
+                ("node_modules/buffer/index.js", "exports.old = true\n"),
+                ("lib/index.ts", "export * from './error'\n"),
+                ("lib/error.ts", "export class Missing extends Error {}\n"),
+                (
+                    "lib/find.ts",
+                    "import { Missing } from '@lib'\nexport const find = () => { throw new Missing() }\n",
+                ),
+                (
+                    "a.test.ts",
+                    "import { isUtf8 } from 'buffer'
+import { expect, it } from 'vitest'
+import { find } from './lib/find'
+import { Missing } from './lib/error'
+it('uses the module of Node.js', () => expect(isUtf8(new Uint8Array())).toBe(true))
+it('loads a file once', () => expect(find).toThrow(Missing))
+it('also later', async () => expect((await import('@lib' + '/error')).Missing).toBe(Missing))
+",
+                ),
+            ],
+        );
+        let output = milon(&it.0, &[engine]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+    }
+}
+
+#[test]
+fn packages_named_as_external_are_loaded_by_node() {
+    for engine in ENGINES {
+        let it = project(
+            &format!("external{engine}"),
+            &[
+                (
+                    "vitest.config.ts",
+                    "export default { test: { server: { deps: { external: ['raw', /old\\.js$/], inline: ['both'] } } } }",
+                ),
+                // Without `type`, Vitest would compile an ES module. Node.js finds out by itself.
+                (
+                    "node_modules/raw/package.json",
+                    r#"{ "name": "raw", "version": "1.0.0", "main": "index.js" }"#,
+                ),
+                (
+                    "node_modules/raw/index.js",
+                    "export const compiled = import.meta.env !== undefined\n",
+                ),
+                (
+                    "node_modules/both/package.json",
+                    r#"{ "name": "both", "version": "1.0.0", "type": "module", "main": "index.js" }"#,
+                ),
+                (
+                    "node_modules/both/index.js",
+                    "export const compiled = import.meta.env !== undefined\n",
+                ),
+                (
+                    "old.js",
+                    "export const compiled = import.meta.env !== undefined\n",
+                ),
+                (
+                    "a.test.ts",
+                    "import { expect, it } from 'vitest'
+import * as raw from 'raw'
+import * as both from 'both'
+import * as old from './old.js'
+it('runs', () => expect([raw.compiled, both.compiled, old.compiled]).toEqual([false, true, false]))
+",
+                ),
+            ],
+        );
+        let output = milon(&it.0, &[engine]);
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+        assert!(!text.contains("own engine"), "{text}");
+    }
+}
+
+/// Vite refuses these files for a DOM, also when the import never runs.
+#[test]
+fn a_missing_import_fails_the_file_only_with_a_dom() {
+    let test = "import { it } from 'vitest'\nit('passes', () => {})\n";
+    let missing = format!("{test}if (globalThis.never) import('./none')\n");
+    let mocked = "import { it, vi } from 'vitest'\nvi.mock('./none', () => ({}))\nit('passes', () => import('./none'))\n";
+    for engine in ENGINES {
+        let it = project(
+            &format!("missing{engine}"),
+            &[
+                ("vitest.config.ts", "export default {}"),
+                ("node.test.ts", &missing),
+                (
+                    "dom.test.ts",
+                    &format!("// @vitest-environment jsdom\n{missing}"),
+                ),
+                (
+                    "mocked.test.ts",
+                    &format!("// @vitest-environment jsdom\n{mocked}"),
+                ),
+                (
+                    "fine.test.ts",
+                    &format!("// @vitest-environment jsdom\n{test}"),
+                ),
+                (
+                    "package.json",
+                    r#"{ "name": "mine", "peerDependencies": { "extra": "*" }, "peerDependenciesMeta": { "extra": { "optional": true } } }"#,
+                ),
+                (
+                    "src/optional.test.ts",
+                    &format!(
+                        "// @vitest-environment jsdom\n{test}if (globalThis.never) import('extra')\n"
+                    ),
+                ),
+            ],
+        );
+        let output = milon(&it.0, &[engine]);
+        let text = stdout(&output);
+        assert!(
+            text.contains("Files  2 failed, 3 passed"),
+            "{engine} {text}"
+        );
+        for name in ["dom", "mocked"] {
+            let error = format!(
+                "Error: Failed to resolve import \"./none\" from \"{name}.test.ts\". Does the file exist?"
+            );
+            assert!(text.contains(&error), "{engine} {text}");
+        }
+    }
+}
+
+#[test]
+fn files_of_the_public_folder_have_an_address() {
+    // On Windows, Vitest itself takes the address for a path and fails.
+    let engines = if cfg!(windows) {
+        &ENGINES[1..]
+    } else {
+        &ENGINES
+    };
+    for engine in engines {
+        for environment in ["node", "jsdom"] {
+            let it = project(
+                &format!("public{engine}-{environment}"),
+                &[
+                    (
+                        "vitest.config.ts",
+                        &format!("export default {{ test: {{ environment: '{environment}' }} }}"),
+                    ),
+                    ("public/img/logo.png", "x"),
+                    (
+                        "a.test.ts",
+                        "import { expect, it } from 'vitest'
+import logo from '/img/logo.png'
+import same from './public/img/logo.png'
+it('has its address', () => expect([logo, same]).toEqual(['/img/logo.png', '/public/img/logo.png']))
+",
+                    ),
+                ],
+            );
+            let output = milon(&it.0, &[engine]);
+            let text = stdout(&output);
+            assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+        }
+    }
+}
+
+/// Only a worker of Vitest has what `vitest/runtime` gives.
+#[test]
+fn a_package_that_needs_the_worker_of_vitest_moves_the_run_there() {
+    let it = project(
+        "runtime",
+        &[
+            ("vitest.config.ts", "export default {}"),
+            (
+                "node_modules/helper/package.json",
+                r#"{ "name": "helper", "version": "1.0.0", "type": "module", "main": "index.js" }"#,
+            ),
+            (
+                "node_modules/helper/index.js",
+                "export * from 'vitest/runtime'\n",
+            ),
+            (
+                "a.test.ts",
+                "import { expect, it } from 'vitest'\nimport * as helper from 'helper'\nit('has it', () => expect(Object.keys(helper)).not.toEqual([]))\n",
+            ),
+        ],
+    );
+    let output = milon(&it.0, &["--engine=native"]);
+    let said = stdout(&output) + &stderr(&output);
+    // Vitest 4.1 has other names for it.
+    if vitest_major() >= 5 {
+        assert_eq!(output.status.code(), Some(0), "{said}");
+        assert!(said.contains("because of vitest/runtime"), "{said}");
+    }
+}
+
+/// `fork` gives them the flags of the process or thread.
+#[test]
+fn child_processes_get_the_conditions_of_the_project() {
+    for engine in ENGINES {
+        for pool in ["forks", "threads"] {
+            let config = format!(
+                "export default {{ ssr: {{ resolve: {{ conditions: ['mine', 'module', 'node'] }} }}, test: {{ pool: '{pool}' }} }}"
+            );
+            let it = project(
+                &format!("conditions{engine}-{pool}"),
+                &[
+                    ("vitest.config.ts", &config),
+                    ("child.cjs", "process.send(require('two'))\n"),
+                    (
+                        "node_modules/two/package.json",
+                        r#"{ "name": "two", "version": "1.0.0", "exports": { "mine": "./mine.js", "default": "./other.js" } }"#,
+                    ),
+                    ("node_modules/two/mine.js", "module.exports = 'mine'\n"),
+                    ("node_modules/two/other.js", "module.exports = 'other'\n"),
+                    (
+                        "a.test.ts",
+                        "import { fork } from 'node:child_process'
+import { expect, it } from 'vitest'
+it('has them', async () => {
+  const child = fork(new URL('./child.cjs', import.meta.url))
+  expect(await new Promise(done => child.once('message', done))).toBe('mine')
+})
+",
+                    ),
+                ],
+            );
+            let output = milon(&it.0, &[engine]);
+            let text = stdout(&output) + &stderr(&output);
+            assert_eq!(output.status.code(), Some(0), "{engine} {pool} {text}");
+        }
+    }
+}
+
+/// Only Vitest knows which type tests a change reaches, so the native engine cannot count them.
+#[test]
+fn parts_of_a_change_keep_every_type_test() {
+    let type_test = "import { expectTypeOf, it } from 'vitest'\nimport { a } from './a'\nit('x', () => expectTypeOf(a).toBeNumber())\n";
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let project = project(
+        "changed-types",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { typecheck: { enabled: true } } }",
+            ),
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "skipLibCheck": true, "types": [] } }"#,
+            ),
+            ("a.ts", "export const a = 1\n"),
+            ("a.test.ts", &format!("import './a'\n{test}")),
+            ("a.test-d.ts", type_test),
+            ("b.test-d.ts", test),
+            ("c.test.ts", test),
+        ],
+    );
+    project.git(&["init", "--quiet", "--initial-branch=main"]);
+    project.commit();
+    project.write("a.ts", "export const a = 2\n");
+    let [vitest, native] = ENGINES.map(|engine| {
+        ["--shard=1/2", "--shard=2/2"].map(|part| project.run(&[engine, "--changed", part]).1)
+    });
+    assert_eq!(vitest, native);
+    let all = vitest.concat();
+    assert!(all.contains(&"a.test-d.ts".to_owned()), "{all:?}");
 }

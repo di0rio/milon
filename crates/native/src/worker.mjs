@@ -270,6 +270,7 @@ function importNow(id, specifier, imports, modules) {
   // First, because a package can find a second copy of the test runtime.
   if (natives.has(specifier)) return natives.get(specifier)
   const to = imports[specifier]
+  if (to) needsVitest(to)
   if (to) return namespaceOf(load(to, modules))
   if (isBuiltin(specifier)) return builtinNamespace(specifier)
   const error = new Error(`Cannot find package '${specifier}' imported from ${id}`)
@@ -342,22 +343,6 @@ function savePackages(path) {
     // fails too. Without a callback that error would kill the worker.
     rm(temporary, { force: true }, () => {})
   }
-}
-
-// Compiled decorators call these.
-globalThis.babelHelpers = {
-  decorate(decorators, target, key, descriptor) {
-    const isMember = arguments.length >= 3
-    // `decorateMetadata` gives nothing without the `reflect-metadata` package.
-    decorators = decorators.filter(Boolean)
-    let result = isMember ? (descriptor === null ? (descriptor = Object.getOwnPropertyDescriptor(target, key)) : descriptor) : target
-    if (typeof Reflect.decorate === 'function') result = Reflect.decorate(decorators, target, key, descriptor)
-    else for (const decorator of [...decorators].reverse()) result = (isMember ? decorator(target, key, result) : decorator(result)) || result
-    if (isMember && result) Object.defineProperty(target, key, result)
-    return result
-  },
-  decorateMetadata: (key, value) => Reflect.metadata?.(key, value),
-  decorateParam: (index, decorator) => (target, key) => decorator(target, key, index),
 }
 
 // ---- What the worker asks Rust ------------------------------------------------------------
@@ -448,6 +433,7 @@ async function resolveModule(id, importer) {
 
 /** A module that Node or the package loader runs. */
 async function loadExternal(id) {
+  needsVitest(id)
   let namespace
   if (packages[id] && packages[id][0] !== 'native') namespace = namespaceOf(load(id))
   else {
@@ -763,6 +749,12 @@ let stopped = false
 function unfit(what) {
   send({ type: 'unfit', what })
   throw new Error(`milon has no ${what}`)
+}
+
+/** What works only inside a worker of Vitest, such as `vitest/runtime`. Without the config and its tools. */
+function needsVitest(id) {
+  const name = /\/node_modules\/(vitest\/dist\/(?!(?:config|node|reporters|coverage)\.)[^/]+\.js|@vitest\/web-worker\/)/.exec(id)?.[1]
+  if (name) unfit(name.replace('/dist', '').replace(/\.js$|\/$/, ''))
 }
 
 /** `import.meta.env`, where three names are true or false and not text. */
