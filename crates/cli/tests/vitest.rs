@@ -32,6 +32,14 @@ fn vitest_major() -> u32 {
     version.split('.').next().unwrap().parse().unwrap()
 }
 
+/// Older ones compile with esbuild, and do not know some options of the fixtures.
+fn vite_major() -> u32 {
+    let package = std::fs::read_to_string(format!("{FIXTURES}node_modules/vite/package.json"));
+    let package: Value = serde_json::from_str(&package.unwrap()).unwrap();
+    let version = package["version"].as_str().unwrap();
+    version.split('.').next().unwrap().parse().unwrap()
+}
+
 fn stderr(output: &Output) -> String {
     String::from_utf8(output.stderr.clone()).unwrap()
 }
@@ -512,11 +520,17 @@ fn a_ci_keeps_no_values_of_variables() {
 fn native_engine_agrees_with_vitest() {
     // milon says what Vitest 5 says. With an older one, only the results are the same.
     let same_text = vitest_major() >= 5;
+    // It uses an option that came with Vite 8.
+    let unknown_option =
+        |event: &Value| vite_major() < 8 && event["file"]["path"] == "src/glob.test.ts";
     let results = |engine| {
         let output = milon("parity", &[engine, "--json"]);
         let mut results = BTreeSet::new();
         for line in stdout(&output).lines() {
             let event: Value = serde_json::from_str(line).unwrap();
+            if unknown_option(&event) {
+                continue;
+            }
             match event["type"].as_str().unwrap() {
                 "test_finished" => {
                     let test = &event["test"];
@@ -787,8 +801,11 @@ fn a_plain_group_in_a_glob_finds_the_same_files() {
 
 #[test]
 fn a_relative_jsx_import_source_starts_at_the_project_folder() {
-    let config =
-        "export default { oxc: { jsx: { runtime: 'automatic', importSource: './src/jsx' } } }";
+    let config = if vite_major() >= 8 {
+        "export default { oxc: { jsx: { runtime: 'automatic', importSource: './src/jsx' } } }"
+    } else {
+        "export default { esbuild: { jsx: 'automatic', jsxImportSource: './src/jsx' } }"
+    };
     let runtime = "export const jsxDEV = tag => `<${tag}>`\n";
     let test = "import { expect, it } from 'vitest'\nit('x', () => expect(<b />).toBe('<b>'))\n";
     let files = [
@@ -857,6 +874,10 @@ fn coverage_can_be_asked_for() {
 
 #[test]
 fn both_engines_measure_the_same_coverage() {
+    // esbuild gives an enum another place, see `docs/gaps.md`.
+    if vite_major() < 8 {
+        return;
+    }
     let [vitest, native] = ENGINES.map(|engine| {
         let folder = format!("{FIXTURES}coverage-cases/coverage/{engine}");
         let output = command("coverage-cases")
@@ -3359,6 +3380,10 @@ fn projects_have_the_same_result_in_both_engines() {
         ),
     ];
     for (name, files, passes) in cases {
+        // `resolve.tsconfigPaths` came with Vite 8.
+        if vite_major() < 8 && name.starts_with("tsconfig-paths") {
+            continue;
+        }
         for (index, engine) in ENGINES.into_iter().enumerate() {
             let it = project(&format!("alike-{name}-{index}"), files);
             if !files.iter().any(|(file, _)| *file == "vitest.config.mjs") {
@@ -3626,7 +3651,8 @@ fn files_of_the_public_folder_have_an_address() {
                         "a.test.ts",
                         "import { expect, it } from 'vitest'
 import logo from '/img/logo.png'
-it('has its address', () => expect(logo).toBe('/img/logo.png'))
+import same from './public/img/logo.png'
+it('has its address', () => expect([logo, same]).toEqual(['/img/logo.png', '/public/img/logo.png']))
 ",
                     ),
                 ],

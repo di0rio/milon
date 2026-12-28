@@ -17,7 +17,7 @@ use crate::{
     expand,
     glob::slashes,
     mocks,
-    resolve::{PackageResolver, SourceResolver, Target, Tsconfigs, is_builtin},
+    resolve::{PUBLIC, PackageResolver, SourceResolver, Target, Tsconfigs, is_builtin},
     transform::{self, Package, Request},
     vite::{Compiled, Vite},
 };
@@ -569,7 +569,7 @@ impl Graph {
                 Err(failed) => return Some(*failed),
             },
             "url" if extension != "svg" && !STYLES.contains(&extension.as_str()) => {
-                return Some(value(quote(&self.url(file))));
+                return Some(value(quote(&self.url(file, query))));
             }
             // Vitest empties stylesheets it does not compile, whatever the suffix.
             _ if STYLES.contains(&extension.as_str()) => {
@@ -583,14 +583,16 @@ impl Graph {
                 Ok(text) => text,
                 Err(failed) => return Some(*failed),
             },
-            "" | "url" => match extension.as_str() {
+            "" | "url" | PUBLIC => match extension.as_str() {
                 "svg" => match crate::read_code(path) {
                     Ok(text) if text.len() < self.project.assets_inline_limit => {
                         return Some(value(inline_svg(&text)));
                     }
-                    _ => return Some(value(quote(&self.url(file)))),
+                    _ => return Some(value(quote(&self.url(file, query)))),
                 },
-                kind if ASSETS.contains(&kind) => return Some(value(quote(&self.url(file)))),
+                kind if ASSETS.contains(&kind) => {
+                    return Some(value(quote(&self.url(file, query))));
+                }
                 "json" => match read() {
                     Ok(text) => {
                         return Some(Module {
@@ -736,12 +738,10 @@ impl Graph {
     }
 
     /// Where Vite's server would serve a file.
-    fn url(&self, file: &str) -> String {
+    fn url(&self, file: &str, query: &str) -> String {
         let public = self.project.public_dir.as_deref().map(slashes);
-        if let Some(rest) = public.and_then(|it| file.strip_prefix(&it).map(str::to_owned))
-            && rest.starts_with('/')
-        {
-            return rest;
+        if let Some(public) = public.filter(|_| query == PUBLIC) {
+            return file.strip_prefix(&public).unwrap_or(file).to_owned();
         }
         match file.strip_prefix(&slashes(&self.project.root)) {
             Some(rest) if rest.starts_with('/') => rest.to_owned(),

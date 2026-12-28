@@ -76,6 +76,9 @@ pub const NODE_BUILTINS: [&str; 56] = [
     "sqlite",
 ];
 
+/// Marks a file that the code named by its address in the public folder.
+pub const PUBLIC: &str = "milon-public";
+
 pub fn is_builtin(specifier: &str) -> bool {
     // `test` and `sqlite` exist only with the prefix.
     specifier.starts_with("node:")
@@ -250,9 +253,10 @@ impl SourceResolver {
         let Some(found) = found else {
             if let Some(public) = self.public.as_ref().filter(|_| path.starts_with('/')) {
                 let file = format!("{public}{path}");
-                // As in Vite, code there is no module.
-                if is_asset(&file) && Path::new(&file).is_file() {
-                    return Some(Target::Source(file + query));
+                // As in Vite, code there is no module, and a relative path to the same file has
+                // another address.
+                if is_asset(&file) && matches!(query, "" | "?url") && Path::new(&file).is_file() {
+                    return Some(Target::Source(format!("{file}?{PUBLIC}")));
                 }
             }
             return is_builtin(path).then_some(Target::Builtin);
