@@ -412,7 +412,8 @@ fn junit_report_has_every_result() {
         std::fs::remove_file(&path).unwrap();
         for part in [
             r#"<testsuites name="milon" tests="5" failures="2" errors="0""#,
-            r#"<testsuite name="src/pass.test.ts" tests="3" failures="0" errors="0" skipped="1""#,
+            r#"<testsuite name="src/pass.test.ts" timestamp="20"#,
+            r#"tests="3" failures="0" errors="0" skipped="1""#,
             r#"name="math &gt; adds two numbers""#,
             // It has no test, because an import failed.
             r#"<testcase classname="src/broken-import.test.ts" name="src/broken-import.test.ts""#,

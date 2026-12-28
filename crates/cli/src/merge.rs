@@ -6,7 +6,7 @@ use std::{
 };
 
 use milon_core::{engine::real_path, state::RunState};
-use milon_protocol::{Event, Outcome, Shard, UnhandledError};
+use milon_protocol::{Event, Outcome, PROTOCOL_VERSION, Shard, UnhandledError};
 use serde_json::{Value, json};
 
 use crate::{EXIT_COULD_NOT_RUN, EXIT_TESTS_FAILED, junit, report};
@@ -37,7 +37,8 @@ fn name(shard: Option<Shard>, kind: &str) -> String {
 /// The first line of a part.
 fn head(shard: Option<Shard>, measured: bool) -> String {
     let (index, count) = shard.map_or((1, 1), |it| (it.index, it.count));
-    json!({ "index": index, "count": count, "coverage": measured }).to_string()
+    json!({ "protocol": PROTOCOL_VERSION, "index": index, "count": count, "coverage": measured })
+        .to_string()
 }
 
 /// Makes room for this part. Returns the file for its coverage.
@@ -102,6 +103,16 @@ fn read(path: &Path) -> Result<Part, String> {
     let mut lines = text.lines();
     let head: Value =
         serde_json::from_str(lines.next().unwrap_or_default()).map_err(|error| wrong(&error))?;
+    // Before the first line had it, there was only this version.
+    if head
+        .get("protocol")
+        .is_some_and(|it| *it != PROTOCOL_VERSION)
+    {
+        return Err(format!(
+            "{} is from another version of milon. Use the same one for every part",
+            path.display()
+        ));
+    }
     let number = |name: &str| head[name].as_u64().and_then(|it| usize::try_from(it).ok());
     let events = lines.map(serde_json::from_str).collect::<Result<_, _>>();
     Ok(Part {

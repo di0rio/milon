@@ -1,18 +1,62 @@
 //! The JUnit report, which most CI systems can show. Same shape as Vitest's own.
 
-use std::{fmt::Write, fs, io, path::Path};
+use std::{
+    fmt::Write,
+    fs, io,
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use milon_core::state::{FilePhase, FileState, RunState};
-use milon_protocol::{Status, TestError};
+use milon_protocol::{Annotation, Status, Stream, TestError};
 
 pub fn write(path: &Path, state: &RunState) -> io::Result<()> {
     if let Some(folder) = path.parent() {
         fs::create_dir_all(folder)?;
     }
-    fs::write(path, report(state))
+    let origin = format!(
+        r#"timestamp="{}" hostname="{}""#,
+        timestamp(SystemTime::now()),
+        attribute(&hostname()),
+    );
+    fs::write(path, report(state, &origin))
 }
 
-fn report(state: &RunState) -> String {
+fn hostname() -> String {
+    #[cfg(unix)]
+    let name = nix::unistd::gethostname().ok();
+    #[cfg(not(unix))]
+    let name = std::env::var_os("COMPUTERNAME");
+    name.map_or_else(
+        || "localhost".into(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
+/// As JUnit writes it, in UTC: `2026-12-28T08:37:03.000Z`.
+fn timestamp(now: SystemTime) -> String {
+    let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let (seconds, days) = (since.as_secs() % 86_400, since.as_secs() / 86_400);
+    // Counted from a first of March, so that a leap day is the last one of its year.
+    let days = days + 719_468;
+    let (era, day) = (days / 146_097, days % 146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let day = day - (365 * year + year / 4 - year / 100);
+    let month = (5 * day + 2) / 153;
+    let day = day - (153 * month + 2) / 5 + 1;
+    let month = if month < 10 { month + 3 } else { month - 9 };
+    let year = era * 400 + year + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60,
+        since.subsec_millis(),
+    )
+}
+
+/// `origin` holds the attributes that say when and where it ran.
+fn report(state: &RunState, origin: &str) -> String {
     let mut suites = String::new();
     let (mut tests, mut failures, mut time) = (0, 0, 0.0);
     for (id, file) in &state.files {
@@ -22,7 +66,7 @@ fn report(state: &RunState) -> String {
         time += file.timings.tests;
         let _ = writeln!(
             suites,
-            r#"  <testsuite name="{}" tests="{}" failures="{}" errors="0" skipped="{}" time="{}">"#,
+            r#"  <testsuite name="{}" {origin} tests="{}" failures="{}" errors="0" skipped="{}" time="{}">"#,
             attribute(&id.path),
             suite.tests,
             suite.failures,
@@ -30,12 +74,16 @@ fn report(state: &RunState) -> String {
             seconds(file.timings.tests),
         );
         suites += &suite.cases;
-        if !file.logs.is_empty() {
-            let _ = writeln!(
-                suites,
-                "    <system-out>{}</system-out>",
-                escape(&file.logs.join("\n"))
-            );
+        for (stream, element) in [
+            (Stream::Stdout, "system-out"),
+            (Stream::Stderr, "system-err"),
+        ] {
+            let lines = file.logs.iter().filter(|(from, _)| *from == stream);
+            let lines: Vec<_> = lines.map(|(_, line)| escape(line)).collect();
+            if !lines.is_empty() {
+                let text = lines.join("\n");
+                let _ = writeln!(suites, "    <{element}>{text}</{element}>");
+            }
         }
         suites += "  </testsuite>\n";
     }
@@ -44,7 +92,7 @@ fn report(state: &RunState) -> String {
     if errors > 0 {
         let _ = writeln!(
             suites,
-            r#"  <testsuite name="unhandled errors" tests="{errors}" failures="0" errors="{errors}" skipped="0" time="0">"#
+            r#"  <testsuite name="unhandled errors" {origin} tests="{errors}" failures="0" errors="{errors}" skipped="0" time="0">"#
         );
         for unhandled in &state.errors {
             let TestError { name, message, .. } = &unhandled.error;
@@ -80,6 +128,7 @@ impl Suite {
                 Status::Skipped => "      <skipped/>\n".into(),
                 Status::Failed => problems(&test.errors),
             };
+            let body = body + &properties(&test.annotations);
             suite.add(
                 test.status,
                 case(path, &test.path.join(" > "), test.duration_ms, &body),
@@ -119,6 +168,22 @@ fn case(file: &str, name: &str, duration_ms: f64, body: &str) -> String {
     } else {
         format!("{head}>\n{body}    </testcase>\n")
     }
+}
+
+fn properties(annotations: &[Annotation]) -> String {
+    if annotations.is_empty() {
+        return String::new();
+    }
+    let mut out = "      <properties>\n".to_owned();
+    for Annotation { kind, message, .. } in annotations {
+        let _ = writeln!(
+            out,
+            r#"        <property name="{}" value="{}"/>"#,
+            attribute(kind),
+            attribute(message),
+        );
+    }
+    out + "      </properties>\n"
 }
 
 fn problems(errors: &[TestError]) -> String {
@@ -189,6 +254,19 @@ mod tests {
     }
 
     #[test]
+    fn a_time_is_written_as_a_date() {
+        for (seconds, expected) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_400, "2000-02-29T00:00:00.000Z"),
+            (1_735_689_599, "2024-12-31T23:59:59.000Z"),
+            (1_798_457_823, "2026-12-28T11:37:03.000Z"),
+        ] {
+            let at = UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            assert_eq!(timestamp(at), expected);
+        }
+    }
+
+    #[test]
     fn every_kind_of_result() {
         let error = TestError {
             name: "Error".into(),
@@ -210,6 +288,11 @@ mod tests {
                 // Tests that passed after a retry keep their errors.
                 flaky: status == Status::Passed,
                 errors,
+                annotations: vec![Annotation {
+                    kind: "issue".into(),
+                    message: "see #1".into(),
+                    at: None,
+                }],
                 ..TestReport::default()
             },
         };
@@ -223,6 +306,11 @@ mod tests {
             Event::Log {
                 stream: Stream::Stdout,
                 text: "<printed>".into(),
+                file: Some(id("a.test.ts")),
+            },
+            Event::Log {
+                stream: Stream::Stderr,
+                text: "oh no".into(),
                 file: Some(id("a.test.ts")),
             },
             test("passes", Status::Passed, vec![error.clone()]),
@@ -242,11 +330,15 @@ mod tests {
             state.apply(&event);
         }
         assert_eq!(
-            report(&state),
+            report(&state, r#"hostname="ci""#),
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <testsuites name="milon" tests="4" failures="1" errors="0" time="0.003000">
-  <testsuite name="a.test.ts" tests="3" failures="1" errors="0" skipped="1" time="0.003000">
-    <testcase classname="a.test.ts" name="group &gt; passes" time="0.001500"/>
+  <testsuite name="a.test.ts" hostname="ci" tests="3" failures="1" errors="0" skipped="1" time="0.003000">
+    <testcase classname="a.test.ts" name="group &gt; passes" time="0.001500">
+      <properties>
+        <property name="issue" value="see #1"/>
+      </properties>
+    </testcase>
     <testcase classname="a.test.ts" name="group &gt; fails" time="0.001500">
       <failure message="a &lt; b&#10;&quot;c&quot; &amp; d" type="Error">Error: a &lt; b
 &quot;c&quot; &amp; d
@@ -254,13 +346,20 @@ mod tests {
 - 1
 + 2
     at a.test.ts:3:5</failure>
+      <properties>
+        <property name="issue" value="see #1"/>
+      </properties>
     </testcase>
     <testcase classname="a.test.ts" name="group &gt; waits" time="0.001500">
       <skipped/>
+      <properties>
+        <property name="issue" value="see #1"/>
+      </properties>
     </testcase>
     <system-out>&lt;printed&gt;</system-out>
+    <system-err>oh no</system-err>
   </testsuite>
-  <testsuite name="never.test.ts" tests="1" failures="0" errors="0" skipped="1" time="0.000000">
+  <testsuite name="never.test.ts" hostname="ci" tests="1" failures="0" errors="0" skipped="1" time="0.000000">
     <testcase classname="never.test.ts" name="never.test.ts" time="0.000000">
       <skipped message="This file did not run"/>
     </testcase>

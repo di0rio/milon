@@ -1185,6 +1185,7 @@ dependencies = [
  "milon-core",
  "milon-protocol",
  "milon-tui",
+ "nix 0.31.4",
  "serde_json",
  "tokio",
 ]

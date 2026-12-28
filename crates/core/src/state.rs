@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use milon_protocol::{
-    Event, FileId, Kind, Outcome, Status, TestError, TestReport, Timings, UnhandledError,
+    Event, FileId, Kind, Outcome, Status, Stream, TestError, TestReport, Timings, UnhandledError,
 };
 
 #[derive(Debug, Default)]
@@ -20,6 +20,12 @@ pub struct RunState {
 
 /// A test that prints in a loop must not fill the memory.
 const MAX_LOG_LINES: usize = 1000;
+
+fn keep<T>(logs: &mut Vec<T>, lines: impl Iterator<Item = T>) {
+    logs.extend(lines);
+    let excess = logs.len().saturating_sub(MAX_LOG_LINES);
+    logs.drain(..excess);
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub enum Phase {
@@ -41,7 +47,8 @@ pub struct FileState {
     pub timings: Timings,
     /// Snapshots that no test uses any more.
     pub obsolete: Vec<String>,
-    pub logs: Vec<String>,
+    /// The lines that its tests printed, and where to.
+    pub logs: Vec<(Stream, String)>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -125,14 +132,15 @@ impl RunState {
                 }
             }
             Event::FileInterrupted { file } => *self.file(file) = FileState::default(),
-            Event::Log { file, text, .. } => {
-                let logs = match file {
-                    Some(file) => &mut self.file(file).logs,
-                    None => &mut self.logs,
-                };
-                logs.extend(text.lines().map(str::to_owned));
-                let excess = logs.len().saturating_sub(MAX_LOG_LINES);
-                logs.drain(..excess);
+            Event::Log { file, text, stream } => {
+                let lines = text.lines().map(str::to_owned);
+                match file {
+                    Some(file) => {
+                        let lines = lines.map(|line| (*stream, line));
+                        keep(&mut self.file(file).logs, lines);
+                    }
+                    None => keep(&mut self.logs, lines),
+                }
             }
             Event::FileRemoved { path } => self.files.retain(|file, _| file.path != *path),
             Event::Ready { .. } | Event::Warning { .. } | Event::Fatal { .. } => {}

@@ -420,7 +420,7 @@ fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
         lines.extend(
             file.logs
                 .iter()
-                .map(|log| Line::styled(log.clone(), t.muted)),
+                .map(|(_, log)| Line::styled(log.clone(), t.muted)),
         );
     }
     lines
