@@ -820,9 +820,8 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
                 update: false,
             };
             engine.send(&again).await.unwrap();
-            let (files, outcome) = next_run(&mut engine).await;
-            assert!(files.contains(&path), "{files:?}");
-            assert_eq!(outcome, Outcome::Failed);
+            // The compiler can still be in a run of its own, which this one ends.
+            until(&mut engine, &path, Outcome::Failed).await;
         }
         // A file that is gone must not come back with the next change.
         std::fs::remove_file(folder.0.join("c.test-d.ts")).unwrap();
