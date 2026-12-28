@@ -19,7 +19,7 @@ use milon_core::{
 };
 use milon_protocol::{Command, Event, Outcome, Reports, Settings, Shard};
 use milon_tui::app::App;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use git::Changed;
 
@@ -165,6 +165,9 @@ struct Options {
     /// From `--coverage.name=value`, by the names of Vitest.
     #[arg(skip)]
     coverage_options: Map<String, Value>,
+    /// From the flags in `CONFIG_FLAGS`, by the names of Vitest.
+    #[arg(skip)]
+    config_options: Map<String, Value>,
 }
 
 impl Options {
@@ -183,7 +186,7 @@ impl Options {
 
     /// What Vitest calls these options.
     fn for_vitest(&self) -> Map<String, Value> {
-        let mut options = Map::new();
+        let mut options = self.config_options.clone();
         let mut set = |name: &str, value: Value| {
             let unset = value.is_null() || value.as_array().is_some_and(Vec::is_empty);
             if !unset {
@@ -277,7 +280,8 @@ impl Options {
 /// Reads the flags, also in the ways that Vitest takes them and clap does not.
 fn parse() -> Args {
     let all: Vec<_> = std::env::args_os().collect();
-    let (mut words, mut coverage) = take_coverage(all.clone());
+    let (words, config) = take_config(all.clone());
+    let (mut words, mut coverage) = take_coverage(words);
     let mut args = parse_words(&words);
     // `milon --root x run`
     if let (None, Some(name)) = (&args.command, args.options.filters.first())
@@ -301,6 +305,7 @@ fn parse() -> Args {
         options.coverage = true;
     }
     options.coverage_options = coverage;
+    options.config_options = config;
     args
 }
 
@@ -314,6 +319,98 @@ fn parse_words(words: &[OsString]) -> Args {
             std::process::exit(EXIT_COULD_NOT_RUN.into());
         }
         error.exit()
+    })
+}
+
+/// Flags of Vitest that scripts use and that only change the config, and whether each one needs a
+/// value.
+const CONFIG_FLAGS: [(&str, bool); 11] = [
+    ("allowOnly", false),
+    ("dir", true),
+    ("fileParallelism", false),
+    ("globals", false),
+    ("hookTimeout", true),
+    ("isolate", false),
+    ("maxConcurrency", true),
+    ("mode", true),
+    ("pool", true),
+    ("sequence.shuffle", false),
+    ("typecheck.enabled", false),
+];
+
+/// Takes the `CONFIG_FLAGS` out. As in Vitest, `--no-file-parallelism` and
+/// `--fileParallelism=false` are the same.
+fn take_config(words: Vec<OsString>) -> (Vec<OsString>, Map<String, Value>) {
+    let mut left = Vec::new();
+    let mut config = Map::new();
+    let mut words = words.into_iter();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            left.push(word);
+            left.extend(words);
+            break;
+        }
+        let Some(flag) = word.to_str().and_then(|it| it.strip_prefix("--")) else {
+            left.push(word);
+            continue;
+        };
+        let (name, value) = match flag.split_once('=') {
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => (flag, None),
+        };
+        let (name, on) = match name.strip_prefix("no-") {
+            Some(name) => (name, false),
+            None => (name, true),
+        };
+        let name = camel_case(name);
+        let is_on = on == (value.as_deref() != Some("false"));
+        match name.as_str() {
+            "color" => {
+                if !is_on {
+                    anstream::ColorChoice::Never.write_global();
+                }
+                continue;
+            }
+            // `--coverage` alone is a flag of milon too.
+            "coverage" if value.is_some() || !on => {
+                left.push(format!("--coverage.enabled={is_on}").into());
+                continue;
+            }
+            _ => {}
+        }
+        let name = if name == "typecheck" {
+            "typecheck.enabled"
+        } else {
+            &name
+        };
+        let Some((name, has_value)) = CONFIG_FLAGS.iter().find(|(it, _)| *it == name) else {
+            left.push(word);
+            continue;
+        };
+        let value = if *has_value {
+            let text = value.unwrap_or_else(|| {
+                let next = words.next().unwrap_or_default();
+                next.to_string_lossy().into_owned()
+            });
+            text.parse::<u64>().map_or(text.into(), Value::from)
+        } else {
+            is_on.into()
+        };
+        match name.split_once('.') {
+            Some((group, name)) => config.insert(group.into(), json!({ name: value })),
+            None => config.insert((*name).into(), value),
+        };
+    }
+    (left, config)
+}
+
+/// Vitest takes `--file-parallelism` and `--fileParallelism`.
+fn camel_case(name: &str) -> String {
+    let mut parts = name.split('-');
+    let first = parts.next().unwrap_or_default().to_owned();
+    parts.fold(first, |name, part| {
+        let (start, rest) = part.split_at(part.chars().next().map_or(0, char::len_utf8));
+        name + &start.to_uppercase() + rest
     })
 }
 
