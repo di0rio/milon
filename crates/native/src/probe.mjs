@@ -227,6 +227,7 @@ try {
         jsx: jsxOptions(config),
         css: (test.css?.include?.length ?? 0) > 0 || test.css === true,
         tsconfig_paths: !!config.resolve.tsconfigPaths || config.plugins.some(({ name }) => /^(vite-)?tsconfig-paths/.test(name)),
+        public_dir: config.publicDir || null,
         assets_inline_limit: typeof config.build.assetsInlineLimit === 'number' ? config.build.assetsInlineLimit : 4096,
         // Only the root config decides it.
         ignore_unhandled: !!main.config.dangerouslyIgnoreUnhandledErrors,

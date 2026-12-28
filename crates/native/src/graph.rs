@@ -91,6 +91,19 @@ struct Reads {
 }
 
 /// What Vite compiled earlier, by id.
+/// The line and column of a name in quotes.
+fn place_of(text: &str, name: &str) -> Option<(u32, u32)> {
+    let places = text.lines().zip(1..);
+    let quoted = ['"', '\'', '`'].map(|quote| format!("{quote}{name}{quote}"));
+    places
+        .filter_map(|(line, number)| {
+            let at = quoted.iter().find_map(|it| line.find(it))?;
+            let column = line[..at].encode_utf16().count() + 1;
+            Some((number, u32::try_from(column).ok()?))
+        })
+        .next()
+}
+
 #[derive(Serialize, Deserialize)]
 struct Kept {
     /// Of the config that compiled them.
@@ -612,6 +625,10 @@ impl Graph {
             alias: &|specifier| self.resolver.alias(specifier),
             tsconfig_paths: self.project.tsconfig_paths,
         };
+        // For a DOM, Vite refuses a file with an import that leads nowhere, also when it never
+        // runs. With plugins, only Vite knows all names.
+        let refuses = self.environment == "client" && self.vite.is_none();
+        let mut missing = None;
         let result = transform::source(
             path,
             &text,
@@ -619,9 +636,26 @@ impl Graph {
             tsconfig.as_ref().map(|it| &it.compiler_options),
             &files,
             &self.mock_rules(id),
-            |specifier| self.link(&mut module, path, specifier),
+            |specifier| {
+                let before = std::mem::take(&mut module.incomplete);
+                let to = self.link(&mut module, path, specifier);
+                let is_address = specifier.starts_with("data:") || specifier.contains("//");
+                if refuses && module.incomplete && !is_address {
+                    missing.get_or_insert_with(|| specifier.to_owned());
+                }
+                module.incomplete |= before;
+                to
+            },
         );
         match result {
+            Ok(_) if let Some(name) = missing => {
+                let shown = crate::glob::relative(&self.project.root, path);
+                module.error = Some(format!(
+                    "Failed to resolve import \"{name}\" from \"{shown}\". Does the file exist?"
+                ));
+                module.error_name = Some("Error".into());
+                module.error_at = place_of(&text, &name);
+            }
             Ok(source) => {
                 for path_text in source.mocks {
                     if let Some(to) = self.link(&mut module, path, &path_text) {
@@ -703,11 +737,23 @@ impl Graph {
 
     /// Where Vite's server would serve a file.
     fn url(&self, file: &str) -> String {
+        let public = self.project.public_dir.as_deref().map(slashes);
+        if let Some(rest) = public.and_then(|it| file.strip_prefix(&it).map(str::to_owned))
+            && rest.starts_with('/')
+        {
+            return rest;
+        }
         match file.strip_prefix(&slashes(&self.project.root)) {
             Some(rest) if rest.starts_with('/') => rest.to_owned(),
             _ => format!("/@fs/{}", file.trim_start_matches('/')),
         }
     }
+}
+
+/// Whether the code gets the address of the file, or a small image itself.
+pub fn is_asset(file: &str) -> bool {
+    let kind = file.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    kind == "svg" || ASSETS.contains(&kind.as_str())
 }
 
 /// Vite puts small images of this kind in the code, also while developing.

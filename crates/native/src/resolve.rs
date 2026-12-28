@@ -13,6 +13,7 @@ use rustc_hash::FxHashMap;
 use crate::{
     config::{Pattern, Project},
     glob::slashes,
+    graph::is_asset,
     transform::{self, Request},
 };
 
@@ -97,6 +98,7 @@ pub struct SourceResolver {
     inline_all: bool,
     external: Vec<Find>,
     root: String,
+    public: Option<String>,
     /// In a DOM, a package such as `punycode` replaces the module of Node.js.
     dom: bool,
     packages: PackageResolver,
@@ -198,6 +200,7 @@ impl SourceResolver {
                 .map(Find::new)
                 .collect::<Result<_, _>>()?,
             root: slashes(&project.root),
+            public: project.public_dir.as_deref().map(slashes),
             dom,
             packages: PackageResolver::default(),
             loadable: Mutex::default(),
@@ -245,6 +248,13 @@ impl SourceResolver {
             found.ok()
         });
         let Some(found) = found else {
+            if let Some(public) = self.public.as_ref().filter(|_| path.starts_with('/')) {
+                let file = format!("{public}{path}");
+                // As in Vite, code there is no module.
+                if is_asset(&file) && Path::new(&file).is_file() {
+                    return Some(Target::Source(file + query));
+                }
+            }
             return is_builtin(path).then_some(Target::Builtin);
         };
         let file = slashes(found.path());

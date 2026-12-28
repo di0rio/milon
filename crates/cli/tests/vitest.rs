@@ -3568,3 +3568,102 @@ it('runs', () => expect([raw.compiled, both.compiled, old.compiled]).toEqual([fa
         assert!(!text.contains("own engine"), "{text}");
     }
 }
+
+/// Vite refuses these files for a DOM, also when the import never runs.
+#[test]
+fn a_missing_import_fails_the_file_only_with_a_dom() {
+    let test = "import { it } from 'vitest'\nit('passes', () => {})\n";
+    let missing = format!("{test}if (globalThis.never) import('./none')\n");
+    let mocked = "import { it, vi } from 'vitest'\nvi.mock('./none', () => ({}))\nit('passes', () => import('./none'))\n";
+    for engine in ENGINES {
+        let it = project(
+            &format!("missing{engine}"),
+            &[
+                ("vitest.config.ts", "export default {}"),
+                ("node.test.ts", &missing),
+                (
+                    "dom.test.ts",
+                    &format!("// @vitest-environment jsdom\n{missing}"),
+                ),
+                (
+                    "mocked.test.ts",
+                    &format!("// @vitest-environment jsdom\n{mocked}"),
+                ),
+                (
+                    "fine.test.ts",
+                    &format!("// @vitest-environment jsdom\n{test}"),
+                ),
+            ],
+        );
+        let output = milon(&it.0, &[engine]);
+        let text = stdout(&output);
+        assert!(
+            text.contains("Files  2 failed, 2 passed"),
+            "{engine} {text}"
+        );
+        for name in ["dom", "mocked"] {
+            let error = format!(
+                "Error: Failed to resolve import \"./none\" from \"{name}.test.ts\". Does the file exist?"
+            );
+            assert!(text.contains(&error), "{engine} {text}");
+        }
+    }
+}
+
+#[test]
+fn files_of_the_public_folder_have_an_address() {
+    for engine in ENGINES {
+        for environment in ["node", "jsdom"] {
+            let it = project(
+                &format!("public{engine}-{environment}"),
+                &[
+                    (
+                        "vitest.config.ts",
+                        &format!("export default {{ test: {{ environment: '{environment}' }} }}"),
+                    ),
+                    ("public/img/logo.png", "x"),
+                    (
+                        "a.test.ts",
+                        "import { expect, it } from 'vitest'
+import logo from '/img/logo.png'
+it('has its address', () => expect(logo).toBe('/img/logo.png'))
+",
+                    ),
+                ],
+            );
+            let output = milon(&it.0, &[engine]);
+            let text = stdout(&output);
+            assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+        }
+    }
+}
+
+/// Only a worker of Vitest has what `vitest/runtime` gives.
+#[test]
+fn a_package_that_needs_the_worker_of_vitest_moves_the_run_there() {
+    let it = project(
+        "runtime",
+        &[
+            ("vitest.config.ts", "export default {}"),
+            (
+                "node_modules/helper/package.json",
+                r#"{ "name": "helper", "version": "1.0.0", "type": "module", "main": "index.js" }"#,
+            ),
+            (
+                "node_modules/helper/index.js",
+                "export * from 'vitest/runtime'\n",
+            ),
+            (
+                "a.test.ts",
+                "import { expect, it } from 'vitest'\nimport * as helper from 'helper'\nit('has it', () => expect(Object.keys(helper)).not.toEqual([]))\n",
+            ),
+        ],
+    );
+    let output = milon(&it.0, &["--engine=native"]);
+    let said = stdout(&output) + &stderr(&output);
+    // Vitest 4.1 has other names for it.
+    if vitest_major() >= 5 {
+        assert_eq!(output.status.code(), Some(0), "{said}");
+        assert!(said.contains("because of vitest/runtime"), "{said}");
+    }
+}

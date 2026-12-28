@@ -183,6 +183,8 @@ pub struct Project {
     /// CSS modules give the class name as written, without a hash.
     pub plain_class_names: bool,
     pub tsconfig_paths: bool,
+    /// Its files have an address without the name of the folder.
+    pub public_dir: Option<PathBuf>,
     /// Images smaller than this become part of the code.
     pub assets_inline_limit: usize,
     pub ignore_unhandled: bool,
