@@ -642,7 +642,8 @@ impl Graph {
                 let before = std::mem::take(&mut module.incomplete);
                 let to = self.link(&mut module, path, specifier);
                 let is_address = specifier.starts_with("data:") || specifier.contains("//");
-                if refuses && module.incomplete && !is_address {
+                if refuses && module.incomplete && !is_address && !self.is_optional(path, specifier)
+                {
                     missing.get_or_insert_with(|| specifier.to_owned());
                 }
                 module.incomplete |= before;
@@ -689,6 +690,29 @@ impl Graph {
             Err(transform::Error::Unsupported) => return None,
         }
         Some(module)
+    }
+
+    /// Vite lets a package leave out what its `package.json` calls an optional peer, except in
+    /// files right in the root.
+    fn is_optional(&self, importer: &Path, specifier: &str) -> bool {
+        let mut parts = specifier.split('/');
+        let name = match (parts.next(), parts.next()) {
+            (Some(scope), Some(name)) if scope.starts_with('@') => format!("{scope}/{name}"),
+            (name, _) => name.unwrap_or_default().to_owned(),
+        };
+        let folder = importer.parent().unwrap_or(importer);
+        if folder == self.project.root {
+            return false;
+        }
+        let package = folder.ancestors().find_map(|folder| {
+            let text = std::fs::read(folder.join("package.json")).ok()?;
+            let package: serde_json::Value = serde_json::from_slice(&text).ok()?;
+            package["name"].is_string().then_some(package)
+        });
+        package.is_some_and(|it| {
+            it["peerDependencies"][&name].is_string()
+                && it["peerDependenciesMeta"][&name]["optional"] == true
+        })
     }
 
     fn link(&self, module: &mut Module, path: &Path, specifier: &str) -> Option<String> {

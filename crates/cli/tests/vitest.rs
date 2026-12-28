@@ -3618,12 +3618,22 @@ fn a_missing_import_fails_the_file_only_with_a_dom() {
                     "fine.test.ts",
                     &format!("// @vitest-environment jsdom\n{test}"),
                 ),
+                (
+                    "package.json",
+                    r#"{ "name": "mine", "peerDependencies": { "extra": "*" }, "peerDependenciesMeta": { "extra": { "optional": true } } }"#,
+                ),
+                (
+                    "src/optional.test.ts",
+                    &format!(
+                        "// @vitest-environment jsdom\n{test}if (globalThis.never) import('extra')\n"
+                    ),
+                ),
             ],
         );
         let output = milon(&it.0, &[engine]);
         let text = stdout(&output);
         assert!(
-            text.contains("Files  2 failed, 2 passed"),
+            text.contains("Files  2 failed, 3 passed"),
             "{engine} {text}"
         );
         for name in ["dom", "mocked"] {
@@ -3736,4 +3746,38 @@ it('has them', async () => {
             assert_eq!(output.status.code(), Some(0), "{engine} {pool} {text}");
         }
     }
+}
+
+/// Only Vitest knows which type tests a change reaches, so the native engine cannot count them.
+#[test]
+fn parts_of_a_change_keep_every_type_test() {
+    let type_test = "import { expectTypeOf, it } from 'vitest'\nimport { a } from './a'\nit('x', () => expectTypeOf(a).toBeNumber())\n";
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let project = project(
+        "changed-types",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { typecheck: { enabled: true } } }",
+            ),
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "strict": true, "module": "esnext", "moduleResolution": "bundler", "skipLibCheck": true, "types": [] } }"#,
+            ),
+            ("a.ts", "export const a = 1\n"),
+            ("a.test.ts", &format!("import './a'\n{test}")),
+            ("a.test-d.ts", type_test),
+            ("b.test-d.ts", test),
+            ("c.test.ts", test),
+        ],
+    );
+    project.git(&["init", "--quiet", "--initial-branch=main"]);
+    project.commit();
+    project.write("a.ts", "export const a = 2\n");
+    let [vitest, native] = ENGINES.map(|engine| {
+        ["--shard=1/2", "--shard=2/2"].map(|part| project.run(&[engine, "--changed", part]).1)
+    });
+    assert_eq!(vitest, native);
+    let all = vitest.concat();
+    assert!(all.contains(&"a.test-d.ts".to_owned()), "{all:?}");
 }

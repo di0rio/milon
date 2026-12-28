@@ -650,6 +650,10 @@ impl Session {
                 }
             }
         }
+        // Only Vitest knows which type tests a change reaches, and the parts count only those.
+        if self.selection.changed.is_some() && self.settings.shard.is_some() && !types.is_empty() {
+            return Err("type tests with both --changed and --shard".into());
+        }
         // They count for the parts too, as in Vitest.
         let is_type: BTreeSet<_> = types.iter().map(|it| it.file.clone()).collect();
         if let Some(shard) = self.settings.shard {

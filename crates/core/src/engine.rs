@@ -772,6 +772,10 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
             "import { expect, it } from 'vitest'\nimport { one } from './one'\nit('x', () => expect(one()).toBe(1))\n",
         );
         write("b.test-d.ts", &types("number"));
+        write(
+            "c.test-d.ts",
+            "import { it } from 'vitest'\nit('x', () => {})\n",
+        );
         let settings = Settings {
             watch: true,
             ..Settings::default()
@@ -804,18 +808,41 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
             }
         }
         // The interface asks for a single file by its name.
-        let again = Command::Run {
-            files: vec![FileId {
-                path: test.clone(),
-                project: None,
-            }],
-            filters: vec![],
-            changed: None,
-            name_pattern: None,
-            update: false,
-        };
-        engine.send(&again).await.unwrap();
-        assert_eq!(next_run(&mut engine).await, (vec![test], Outcome::Failed));
+        for path in [test, type_test.clone()] {
+            let again = Command::Run {
+                files: vec![FileId {
+                    path: path.clone(),
+                    project: None,
+                }],
+                filters: vec![],
+                changed: None,
+                name_pattern: None,
+                update: false,
+            };
+            engine.send(&again).await.unwrap();
+            let (files, outcome) = next_run(&mut engine).await;
+            assert!(files.contains(&path), "{files:?}");
+            assert_eq!(outcome, Outcome::Failed);
+        }
+        // A file that is gone must not come back with the next change.
+        std::fs::remove_file(folder.0.join("c.test-d.ts")).unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        write("b.test-d.ts", &types("string"));
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(30), engine.next_event());
+            match event.await.expect("a run ends").expect("the engine lives") {
+                Event::RunStarted { files, .. } => {
+                    assert!(files.iter().all(|it| it.path != "c.test-d.ts"), "{files:?}");
+                }
+                Event::FileFinished { file, status, .. } => {
+                    assert_ne!(file.path, "c.test-d.ts");
+                    if file.path == type_test && status == milon_protocol::Status::Passed {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
         engine.request_shutdown().await;
         while engine.next_event().await.is_some() {}
     }

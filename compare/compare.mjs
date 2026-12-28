@@ -135,6 +135,7 @@ for (const [index, project] of projects.entries()) {
     if (reason) throw reason
     if (times) {
       rows.push([project.name, ...(await measure(project, folder))])
+      console.log(rows.at(-1).join('  '))
     } else {
       const { name, passed, skipped, failed: broken, different, warnings } = await compare(project, folder)
       rows.push([name, passed, skipped, broken, different.length])

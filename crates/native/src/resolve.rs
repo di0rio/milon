@@ -255,7 +255,9 @@ impl SourceResolver {
                 let file = format!("{public}{path}");
                 // As in Vite, code there is no module, and a relative path to the same file has
                 // another address.
-                if is_asset(&file) && matches!(query, "" | "?url") && Path::new(&file).is_file() {
+                if (query == "?url" || (query.is_empty() && is_asset(&file)))
+                    && Path::new(&file).is_file()
+                {
                     return Some(Target::Source(format!("{file}?{PUBLIC}")));
                 }
             }

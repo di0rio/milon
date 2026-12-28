@@ -125,14 +125,31 @@ function printLog(log, onConsoleLog) {
 
 /** The type tests so far, while watching. */
 const typeTests = new Map()
+/** The ones of this run without a result. */
+const waiting = new Set()
+const typeKey = (project, id) => `${project.name}:${id}`
+/** The compiler goes on to report type tests that were deleted. */
+const isGone = ({ project, moduleId }) => typeTests.has(typeKey(project, moduleId)) && !existsSync(moduleId)
 
 /** The compiler checks all type tests of a project at once, also when one of them changed. */
 function withTypes(specifications) {
   const types = specifications.filter(({ pool }) => pool === 'typescript')
   if (!watch || types.length === 0) return specifications
-  for (const spec of types) typeTests.set(`${spec.project.name}:${spec.moduleId}`, spec)
+  for (const spec of types) typeTests.set(typeKey(spec.project, spec.moduleId), spec)
   const checked = new Set(types.map(({ project }) => project))
-  return [...specifications.filter(({ pool }) => pool !== 'typescript'), ...[...typeTests.values()].filter(({ project }) => checked.has(project))]
+  return [...specifications.filter(({ pool }) => pool !== 'typescript'), ...[...typeTests.values()].filter(spec => checked.has(spec.project) && !isGone(spec))]
+}
+
+/** Nothing changed, so the compiler has nothing to say, and Vitest reports no file. */
+function repeatTypes() {
+  for (const key of [...waiting]) {
+    const { project, moduleId } = typeTests.get(key)
+    const file = project.typechecker?.getTestFiles().find(({ filepath }) => filepath === moduleId)
+    const module = file && vitest.state.getReportedEntity(file)
+    if (!module) continue
+    for (const test of module.children.allTests()) reporter.onTestCaseResult(test)
+    reporter.onTestModuleEnd(module)
+  }
 }
 
 const reporter = {
@@ -143,6 +160,8 @@ const reporter = {
     broken.clear()
     reported.clear()
     quiet.clear()
+    waiting.clear()
+    if (watch) for (const { pool, project, moduleId } of specifications) if (pool === 'typescript') waiting.add(typeKey(project, moduleId))
     running = true
     cancelling = false
     // A failure of the last run stays here, and nobody starts Vitest again while watching.
@@ -161,10 +180,12 @@ const reporter = {
   onTestModuleQueued(module) {
     // The compiler watches the files too, and Vitest does not announce the runs that it starts.
     if (!running) reporter.onTestRunStart([...typeTests.values()].filter(({ project }) => project.name === module.project.name))
+    if (isGone(module)) return
     unfinished.add(module.id)
     emit({ type: 'file_started', file: fileId(module.project, module.moduleId) })
   },
   onTestCaseResult(test) {
+    if (isGone(test.module)) return
     reported.add(test.id)
     if (test.result().state === 'failed') printQuiet(test.id)
     const { state, errors } = test.result()
@@ -186,6 +207,8 @@ const reporter = {
     })
   },
   onTestModuleEnd(module) {
+    waiting.delete(typeKey(module.project, module.moduleId))
+    if (isGone(module)) return
     unfinished.delete(module.id)
     const cutShort = module.state() === 'queued' || module.state() === 'pending'
     // Vitest marks the tests it did not reach as skipped, like the ones skipped on purpose.
@@ -223,8 +246,7 @@ const reporter = {
     if (silent === true) return
     if (silent === 'passed-only') {
       // Vitest gives no result yet, so they wait for it.
-      const waiting = quiet.get(log.taskId) ?? []
-      quiet.set(log.taskId, [...waiting, log])
+      quiet.set(log.taskId, [...(quiet.get(log.taskId) ?? []), log])
       return
     }
     printLog(log, onConsoleLog)
@@ -243,6 +265,7 @@ const reporter = {
       if (unfinished.has(module.id)) reporter.onTestModuleEnd(module)
       else if (vitest.isCancelling && module.state() === 'queued') emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
     }
+    if (!cancelling) repeatTypes()
     // Enough failures end a run like the user does.
     if (reason === 'interrupted' && !cancelling) reason = 'failed'
     // Vitest reports `passed` here and turns unhandled errors into a failure later, in its CLI.

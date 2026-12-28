@@ -5,7 +5,8 @@ const { existsSync } = require('node:fs')
 const { join } = require('node:path')
 
 // Windows on ARM also runs programs for x64.
-const target = process.platform === 'win32' ? 'win32-x64' : `${process.platform}-${process.arch}`
+const system = `${process.platform}-${process.arch}`
+const target = system === 'win32-arm64' ? 'win32-x64' : system
 const path = join(__dirname, '..', 'binaries', target, process.platform === 'win32' ? 'milon.exe' : 'milon')
 if (!existsSync(path)) {
   console.error(`error: milon does not support ${target} yet`)
