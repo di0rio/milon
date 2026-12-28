@@ -1,6 +1,6 @@
 # Where milon and Vitest still differ
 
-milon's engine runs no code of Vitest. This list says what it does not do yet, or does in another way. It was made by comparing both engines on Windows with Vitest 5.1.2 and 4.1.0.
+milon's engine runs no code of Vitest. This list says what it does not do yet, or does in another way. It was made by comparing both engines with Vitest 5.1.2 and 4.1.0.
 
 When you fix or find a difference, change this file and add a case to `fixtures/parity`.
 
@@ -22,13 +22,12 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 | `deps.interopDefault: false`, `injectCjsGlobals: false`, `experimental.viteModuleRunner: false` | |
 | `watchTriggerPatterns` while it watches | |
 | A `globalSetup` that changes the config, uses `onTestsRerun`, or a part of the project that milon does not have | |
-| A test that uses domain snapshots, `new EvaluatedModules()` or `bench` of its context | Seen while the test runs, so the run starts again |
+| A test that uses domain snapshots, `new EvaluatedModules()` or `bench` of its context, or a package that needs a worker of Vitest, such as `@vitest/web-worker` | Seen while the test runs, so the run starts again |
 | Vitest older than 4.1 | |
 
 ## Missing
 
 - `toBeFasterThan` and `toBeSlowerThan`, which only make sense in benchmarks.
-- Packages that load the real Vitest by themselves, such as `@vitest/web-worker`.
 - Without the package `vitest`: `vitest/config` inside a test file, and in a config with Node.js older than 22.15. Coverage needs `@vitest/coverage-v8`, because its Istanbul libraries make the report.
 - Reporters of Vitest. milon writes JUnit and its own text.
 
@@ -43,6 +42,8 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 - Under an AI agent, Vitest 5 prints a shorter coverage table. milon prints the usual one.
 - `import * as it` of a package lists its names in another order and without `module.exports`, and a JSON file also gives names such as `b-c`.
 - The stack of an error inside a package shows a place in milon's script of all packages.
+- With Vite 7 or older, the coverage of an enum starts at another place than in Vitest.
+- Vitest 5.2, now in beta, has a `seed` of its own and tests with `context.random`. milon does not know them yet. The CI runs with the beta to notice such changes early.
 
 ## Same result, other words
 
@@ -54,16 +55,27 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 
 - `fixtures/parity` has 307 results in both engines, and `cargo test` compares them. The CI does it with both versions of Vitest. With 4.1 it compares results and not texts.
 - The same project in a folder without the package `vitest` gives the same results, except for the test file that imports `vitest/config`.
-- Five open source projects, on 25 December 2026. Every test had the same status in both engines.
+- `node compare/compare.mjs` runs the tests of eleven open source projects in both engines, each at a fixed commit. The workflow "Compare real projects" does it on Linux, macOS and Windows. On Linux, on 28 December 2026, every test had the same status in both engines:
 
-| Project | Vitest | Passed | Skipped | Failed in both |
+| Project | What it adds | Passed | Skipped | Failed in both |
 |---|---|---|---|---|
-| ufo | 4.1.5 | 489 | 0 | 0 |
-| zustand | 5.1.2 | 298 | 0 | 0 |
-| h3 | 5.1.2 | 3,551 | 81 | 0 |
-| pinia | 5.1.2 | 294 | 5 | 2 |
-| hono | 5.0.1 | 6,873 | 105 | 13 |
+| ufo | Type tests | 491 | 0 | 0 |
+| zustand | React, jsdom | 298 | 0 | 0 |
+| jotai | React, jsdom | 434 | 0 | 0 |
+| h3 | Type tests | 3,600 | 81 | 0 |
+| pinia | Vue | 297 | 5 | 0 |
+| hono | Several projects | 6,923 | 105 | 8 |
+| Vue Test Utils | `.vue` files, with `--pool=forks` | 585 | 0 | 3 |
+| Svelte Testing Library | `.svelte` files | 79 | 2 | 0 |
+| Vue core | Several projects | 4,389 | 6 | 0 |
+| NestJS config | Decorators | 206 | 0 | 0 |
+| NestJS | A plugin that can change every file | 8,465 | 0 | 4 |
 
-Type tests were turned off in h3 and pinia, because with them the whole project runs in Vitest. The tests that fail do so on Windows: they make links without the permission for it, or compare paths with `/`.
+Not compared: browsers.
 
-Not compared: Linux and macOS for these five projects, and browsers.
+## Decided against
+
+- **More options in the native engine**, for now. Of about 678,000 public files called `vitest.config`, 1.5 % name the browser mode, 0.9 % Istanbul, 0.7 % `isolate: false`, 0.3 % `vmThreads` or `vmForks` and 0.2 % benchmarks (search of GitHub, 28 December 2026). They run in Vitest with the right result.
+- **Splitting one file between workers.** Tests of a file share variables and hooks, and nobody can tell from outside whether they do. milon names the slow file and its slowest tests instead.
+- **Another memory allocator** for the Linux build. In ufo, zustand and hono, the build with musl was as fast as one with glibc.
+- **More speed in the first run.** Without a cache, zustand needs 0.14 s for the config, 0.12 s to compile and 0.18 s more than usual until V8 read the packages. No part is large, and the run was still shorter than the one of Vitest in every project.
