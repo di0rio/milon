@@ -19,7 +19,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 | Coverage with Istanbul or another provider | |
 | `coverage.autoAttachSubprocess`, and `coverage.changed` with a `vcsProvider` of its own | |
 | `onUnhandledError`, and an `onConsoleLog` that reads the test | |
-| `server.deps.external`, `deps.interopDefault: false`, `injectCjsGlobals: false`, `experimental.viteModuleRunner: false` | |
+| `deps.interopDefault: false`, `injectCjsGlobals: false`, `experimental.viteModuleRunner: false` | |
 | `watchTriggerPatterns` while it watches | |
 | A `globalSetup` that changes the config, uses `onTestsRerun`, or a part of the project that milon does not have | |
 | A test that uses domain snapshots, `new EvaluatedModules()` or `bench` of its context | Seen while the test runs, so the run starts again |

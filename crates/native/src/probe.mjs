@@ -78,12 +78,12 @@ function blockers(test) {
   if (test.typecheck?.enabled && test.typecheck.only) return 'typecheck.only'
   if (test.benchmark?.enabled) return 'benchmarks'
   if (typeof test.onUnhandledError === 'function') return 'onUnhandledError'
-  if (test.isolate === false) return 'isolate: false'
+  // Before `isolate`, which these pools turn off by themselves.
   if (!['forks', 'threads', undefined].includes(test.pool)) return `the pool "${test.pool}"`
+  if (test.isolate === false) return 'isolate: false'
   if (typeof test.resolveSnapshotPath === 'function') return 'resolveSnapshotPath'
   if (test.runner) return 'a runner of its own'
   if (test.snapshotEnvironment) return 'snapshotEnvironment'
-  if (test.server?.deps?.external?.length > 0) return 'server.deps.external'
   if (test.deps?.interopDefault === false) return 'deps.interopDefault: false'
   if (test.injectCjsGlobals === false) return 'injectCjsGlobals: false'
   if (test.experimental?.viteModuleRunner === false) return 'viteModuleRunner: false'
@@ -217,6 +217,7 @@ try {
         threads: test.pool === 'threads',
         inline: [test.server?.deps?.inline ?? []].flat(2).filter(value => value !== true).map(pattern),
         inline_all: test.server?.deps?.inline === true,
+        external: [test.server?.deps?.external ?? []].flat(2).map(pattern),
         alias: config.resolve.alias.map(({ find, replacement }) => ({ find: pattern(find), replacement: String(replacement) })),
         vite: compiled,
         nested_mocks: opened.major < 5,

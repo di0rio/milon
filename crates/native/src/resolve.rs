@@ -95,6 +95,7 @@ pub struct SourceResolver {
     dedupe: Vec<String>,
     inline: Vec<Find>,
     inline_all: bool,
+    external: Vec<Find>,
     root: String,
     /// In a DOM, a package such as `punycode` replaces the module of Node.js.
     dom: bool,
@@ -115,6 +116,14 @@ impl Find {
             (Pattern::Text { text }, _) => Self::Text(text.clone()),
             (Pattern::Regex { source, .. }, None) => return Err(source.clone()),
         })
+    }
+
+    /// Whether a name of a package, or an expression, stands for this file.
+    fn is_in(&self, file: &str) -> bool {
+        match self {
+            Self::Text(name) => file.contains(&format!("/node_modules/{name}")),
+            Self::Regex(regex) => regex.is_match(file),
+        }
     }
 
     fn replace(&self, specifier: &str, to: &str) -> Option<String> {
@@ -183,6 +192,11 @@ impl SourceResolver {
                 .map(Find::new)
                 .collect::<Result<_, _>>()?,
             inline_all: project.inline_all,
+            external: project
+                .external
+                .iter()
+                .map(Find::new)
+                .collect::<Result<_, _>>()?,
             root: slashes(&project.root),
             dom,
             packages: PackageResolver::default(),
@@ -266,13 +280,11 @@ impl SourceResolver {
     }
 
     fn is_package(&self, file: &str) -> bool {
-        file.contains("/node_modules/")
-            && !self.inline_all
-            && !self.inline.iter().any(|find| match find {
-                Find::Text(name) => file.contains(&format!("/node_modules/{name}")),
-                Find::Regex(regex) => regex.is_match(file),
-            })
-            && self.is_loadable(file)
+        if self.inline_all || self.inline.iter().any(|it| it.is_in(file)) {
+            return false;
+        }
+        self.external.iter().any(|it| it.is_in(file))
+            || (file.contains("/node_modules/") && self.is_loadable(file))
     }
 
     /// Vitest compiles what Node.js would not load, like code of the project.

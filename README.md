@@ -195,7 +195,7 @@ Medians of 2 to 5 alternating runs with a warm cache, on a computer with 16 thre
 
 ### What still runs in Vitest
 
-milon switches to Vitest's own engine and says why when a project uses browser mode, type tests, benchmarks, `isolate: false`, a pool other than `forks` and `threads`, a custom environment, a custom `runner` or `sequence.sequencer`, `server.deps.external`, `watchTriggerPatterns` while it watches, projects with different `ssr.resolve.conditions`, coverage with a provider other than V8, or a Vitest older than 4.1. `--engine vitest` forces it.
+milon switches to Vitest's own engine and says why when a project uses browser mode, benchmarks, `isolate: false`, a pool other than `forks` and `threads`, a custom environment, a custom `runner` or `sequence.sequencer`, `watchTriggerPatterns` while it watches, projects with different `ssr.resolve.conditions`, coverage with a provider other than V8, or a Vitest older than 4.1. `--engine vitest` forces it.
 
 This is the only part that needs the package `vitest`. Without it, milon still runs the other projects, by the rules of Vitest 5. A config that imports `vitest/config` then needs Node.js 22.15 or newer. The [list of differences](docs/gaps.md) says what else is missing.
 

@@ -166,6 +166,8 @@ pub struct Project {
     pub threads: bool,
     pub inline: Vec<Pattern>,
     pub inline_all: bool,
+    /// Files that Node.js loads, although they would be compiled otherwise.
+    pub external: Vec<Pattern>,
     pub alias: Vec<Alias>,
     /// An expression for the files that the plugins of the project compile. Rust does the rest.
     pub vite: Option<String>,

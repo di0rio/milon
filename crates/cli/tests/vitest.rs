@@ -3519,3 +3519,52 @@ it('also later', async () => expect((await import('@lib' + '/error')).Missing).t
         assert_eq!(output.status.code(), Some(0), "{engine} {text}");
     }
 }
+
+#[test]
+fn packages_named_as_external_are_loaded_by_node() {
+    for engine in ENGINES {
+        let it = project(
+            &format!("external{engine}"),
+            &[
+                (
+                    "vitest.config.ts",
+                    "export default { test: { server: { deps: { external: ['raw', /old\\.js$/], inline: ['both'] } } } }",
+                ),
+                // Without `type`, Vitest would compile an ES module. Node.js finds out by itself.
+                (
+                    "node_modules/raw/package.json",
+                    r#"{ "name": "raw", "version": "1.0.0", "main": "index.js" }"#,
+                ),
+                (
+                    "node_modules/raw/index.js",
+                    "export const compiled = import.meta.env !== undefined\n",
+                ),
+                (
+                    "node_modules/both/package.json",
+                    r#"{ "name": "both", "version": "1.0.0", "type": "module", "main": "index.js" }"#,
+                ),
+                (
+                    "node_modules/both/index.js",
+                    "export const compiled = import.meta.env !== undefined\n",
+                ),
+                (
+                    "old.js",
+                    "export const compiled = import.meta.env !== undefined\n",
+                ),
+                (
+                    "a.test.ts",
+                    "import { expect, it } from 'vitest'
+import * as raw from 'raw'
+import * as both from 'both'
+import * as old from './old.js'
+it('runs', () => expect([raw.compiled, both.compiled, old.compiled]).toEqual([false, true, false]))
+",
+                ),
+            ],
+        );
+        let output = milon(&it.0, &[engine]);
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+        assert!(!text.contains("own engine"), "{text}");
+    }
+}
