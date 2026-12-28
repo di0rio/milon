@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use clap::{Parser, error::ErrorKind};
+use clap::{CommandFactory, Parser, error::ErrorKind};
 use milon_core::{
     engine::{self, Engine, Kind, terminated},
     state::{Phase, RunState},
@@ -304,6 +304,9 @@ fn parse() -> Args {
         coverage.remove("enabled");
         options.coverage = true;
     }
+    if coverage.get("enabled") == Some(&false.into()) {
+        options.coverage = false;
+    }
     options.coverage_options = coverage;
     options.config_options = config;
     args
@@ -322,20 +325,29 @@ fn parse_words(words: &[OsString]) -> Args {
     })
 }
 
-/// Flags of Vitest that scripts use and that only change the config, and whether each one needs a
-/// value.
-const CONFIG_FLAGS: [(&str, bool); 11] = [
-    ("allowOnly", false),
-    ("dir", true),
-    ("fileParallelism", false),
-    ("globals", false),
-    ("hookTimeout", true),
-    ("isolate", false),
-    ("maxConcurrency", true),
-    ("mode", true),
-    ("pool", true),
-    ("sequence.shuffle", false),
-    ("typecheck.enabled", false),
+#[derive(Clone, Copy, PartialEq)]
+enum Takes {
+    /// On or off. `--globals false` is the same as `--no-globals`.
+    Switch,
+    Text,
+    Number,
+}
+
+/// Flags of Vitest that scripts use and that only change the config.
+const CONFIG_FLAGS: [(&str, Takes); 13] = [
+    ("allowOnly", Takes::Switch),
+    ("color", Takes::Switch),
+    ("coverage", Takes::Switch),
+    ("dir", Takes::Text),
+    ("fileParallelism", Takes::Switch),
+    ("globals", Takes::Switch),
+    ("hookTimeout", Takes::Number),
+    ("isolate", Takes::Switch),
+    ("maxConcurrency", Takes::Number),
+    ("mode", Takes::Text),
+    ("pool", Takes::Text),
+    ("sequence.shuffle", Takes::Switch),
+    ("typecheck", Takes::Switch),
 ];
 
 /// Takes the `CONFIG_FLAGS` out. As in Vitest, `--no-file-parallelism` and
@@ -343,63 +355,71 @@ const CONFIG_FLAGS: [(&str, bool); 11] = [
 fn take_config(words: Vec<OsString>) -> (Vec<OsString>, Map<String, Value>) {
     let mut left = Vec::new();
     let mut config = Map::new();
-    let mut words = words.into_iter();
+    let mut words = words.into_iter().peekable();
     while let Some(word) = words.next() {
         if word == "--" {
             left.push(word);
             left.extend(words);
             break;
         }
-        let Some(flag) = word.to_str().and_then(|it| it.strip_prefix("--")) else {
-            left.push(word);
-            continue;
-        };
-        let (name, value) = match flag.split_once('=') {
+        let flag = word.to_str().and_then(|it| it.strip_prefix("--"));
+        let (written, value) = match flag.map(|it| it.split_once('=').unwrap_or((it, ""))) {
+            Some((name, "")) => (name, None),
             Some((name, value)) => (name, Some(value.to_owned())),
-            None => (flag, None),
+            None => ("", None),
         };
-        let (name, on) = match name.strip_prefix("no-") {
+        let (name, on) = match written.strip_prefix("no-") {
             Some(name) => (name, false),
-            None => (name, true),
+            None => (written, true),
         };
         let name = camel_case(name);
-        let is_on = on == (value.as_deref() != Some("false"));
-        match name.as_str() {
-            "color" => {
-                if !is_on {
-                    anstream::ColorChoice::Never.write_global();
-                }
-                continue;
-            }
-            // `--coverage` alone is a flag of milon too.
-            "coverage" if value.is_some() || !on => {
-                left.push(format!("--coverage.enabled={is_on}").into());
-                continue;
-            }
-            _ => {}
-        }
-        let name = if name == "typecheck" {
-            "typecheck.enabled"
-        } else {
-            &name
-        };
-        let Some((name, has_value)) = CONFIG_FLAGS.iter().find(|(it, _)| *it == name) else {
+        let Some(&(name, takes)) = CONFIG_FLAGS.iter().find(|(it, _)| *it == name) else {
             left.push(word);
             continue;
         };
-        let value = if *has_value {
-            let text = value.unwrap_or_else(|| {
-                let next = words.next().unwrap_or_default();
-                next.to_string_lossy().into_owned()
-            });
-            text.parse::<u64>().map_or(text.into(), Value::from)
-        } else {
-            is_on.into()
+        let value = value.or_else(|| {
+            let next = words.next_if(|next| match takes {
+                Takes::Switch => next == "true" || next == "false",
+                Takes::Text | Takes::Number => !next.to_string_lossy().starts_with('-'),
+            })?;
+            Some(next.to_string_lossy().into_owned())
+        });
+        let is_on = on == (value.as_deref() != Some("false"));
+        let value = match (takes, value) {
+            (Takes::Switch, _) => is_on.into(),
+            (Takes::Text, Some(text)) => text.into(),
+            (Takes::Number, Some(text)) if text.parse::<u64>().is_ok() => {
+                text.parse::<u64>().unwrap_or_default().into()
+            }
+            _ => {
+                let what = if takes == Takes::Number {
+                    "a number"
+                } else {
+                    "a value"
+                };
+                Args::command()
+                    .error(
+                        ErrorKind::InvalidValue,
+                        format!("--{written} needs {what}, such as --{written}=..."),
+                    )
+                    .exit()
+            }
         };
-        match name.split_once('.') {
-            Some((group, name)) => config.insert(group.into(), json!({ name: value })),
-            None => config.insert((*name).into(), value),
-        };
+        match name {
+            "color" if !is_on => anstream::ColorChoice::Never.write_global(),
+            "color" => {}
+            // `take_coverage` reads it, together with the others of its kind.
+            "coverage" => left.push(format!("--coverage.enabled={is_on}").into()),
+            "sequence.shuffle" => {
+                config.insert("sequence".into(), json!({ "shuffle": value }));
+            }
+            "typecheck" => {
+                config.insert("typecheck".into(), json!({ "enabled": value }));
+            }
+            _ => {
+                config.insert(name.into(), value);
+            }
+        }
     }
     (left, config)
 }
@@ -573,7 +593,12 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
 
 async fn open(options: Options) -> Result<u8, String> {
     let app = App::new(options.filters.clone(), options.test_name.clone());
-    let interrupted = milon_tui::run(|| start(&options, true), &options.root, app).await?;
+    let no_color = matches!(
+        anstream::ColorChoice::global(),
+        anstream::ColorChoice::Never
+    );
+    let interrupted =
+        milon_tui::run(|| start(&options, true), &options.root, app, no_color).await?;
     Ok(if interrupted { EXIT_INTERRUPTED } else { 0 })
 }
 

@@ -1884,8 +1884,9 @@ fn flags_that_change_the_config_reach_both_engines() {
                 "export default ({ mode }) => ({ test: { include: [mode === 'own' ? '**/*.test.ts' : 'none'], hookTimeout: 1, coverage: { enabled: true, thresholds: { lines: 101 } } } })\n",
             ),
             ("outside.test.ts", "throw new Error('not in the folder')\n"),
+            // A folder with a number as its name.
             (
-                "in/a.test.ts",
+                "2024/a.test.ts",
                 "import { isMainThread } from 'node:worker_threads'
 beforeAll(() => new Promise(done => setTimeout(done, 50)))
 it.only('x', () => expect(isMainThread).toBe(false))
@@ -1893,7 +1894,7 @@ it.only('x', () => expect(isMainThread).toBe(false))
             ),
         ],
     );
-    let flags = "--mode own --dir=in --globals --pool threads --hook-timeout=5000 --allowOnly --no-coverage --no-file-parallelism --no-color --maxConcurrency 2 --sequence.shuffle=false";
+    let flags = "--mode own --dir 2024 --globals true --pool threads --hook-timeout=5000 --allowOnly --coverage --no-coverage --fileParallelism false --no-color --maxConcurrency 2 --sequence.shuffle=false";
     let flags: Vec<_> = flags.split(' ').collect();
     for engine in ENGINES {
         let output = milon(&it.0, &[&[engine][..], &flags].concat());
@@ -1904,6 +1905,16 @@ it.only('x', () => expect(isMainThread).toBe(false))
     }
     let output = milon(&it.0, &["--mode=own", "--no-isolate"]);
     assert!(stderr(&output).contains("isolate: false"));
+    for wrong in [
+        &["--dir", "--globals"][..],
+        &["--hookTimeout=x"],
+        &["--mode"],
+    ] {
+        let output = milon(&it.0, wrong);
+        let said = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{said}");
+        assert!(said.contains(" needs a "), "{said}");
+    }
 }
 
 /// Vitest's own engine runs them, and milon says why.
