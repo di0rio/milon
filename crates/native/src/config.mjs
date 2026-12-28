@@ -18,6 +18,7 @@ export const slashes = path => path.replaceAll('\\', '/').replace(/^[a-z]:\//, d
 const from = (root, path) => slashes(resolve(root, path))
 
 const { env } = process
+// The same names are in `probe.rs`.
 const CLOUDS = ['TF_BUILD', 'TEAMCITY_VERSION', 'JENKINS_URL', 'CODEBUILD_BUILD_ARN']
 // As in Vitest, any text counts, also `false`.
 export const inCi = Boolean(env.CI) || CLOUDS.some(name => env[name])

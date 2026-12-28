@@ -511,6 +511,9 @@ fn a_ci_keeps_no_values_of_variables() {
     // Also takes away the one that was there.
     assert!(!kept(&[("CI", "1"), token]));
     assert!(!kept(&[("CI", "1")]));
+    // Not every CI sets `CI`.
+    assert!(kept(&[token]));
+    assert!(!kept(&[("TF_BUILD", "True"), token]));
     std::fs::remove_dir_all(&cache).unwrap();
 }
 

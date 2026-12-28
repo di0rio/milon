@@ -94,9 +94,16 @@ pub fn create_folder(folder: &Path) -> io::Result<()> {
             .recursive(true)
             .mode(0o700)
             .create(folder)?;
-        // Older versions left it open. A failure here must not stop the run.
-        if let Some(milon) = milon {
-            let _ = fs::set_permissions(milon, fs::Permissions::from_mode(0o700));
+        // Older versions left it open. Only its owner can close it, and code that another user
+        // can change must not run. Any other failure, such as a read-only disk, is no danger.
+        if let Some(milon) = milon
+            && let Err(error) = fs::set_permissions(milon, fs::Permissions::from_mode(0o700))
+            && error.raw_os_error() == Some(nix::errno::Errno::EPERM as i32)
+        {
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{} belongs to another user", milon.display()),
+            ));
         }
         Ok(())
     }
@@ -152,6 +159,20 @@ impl Reads {
             Self::Variables(names)
         }
     }
+}
+
+/// Whether a CI runs milon. Not all of them set `CI`. The same names are in `config.mjs`.
+fn in_ci(variable: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    const CLOUDS: [&str; 4] = [
+        "TF_BUILD",
+        "TEAMCITY_VERSION",
+        "JENKINS_URL",
+        "CODEBUILD_BUILD_ARN",
+    ];
+    variable("CI").is_some()
+        || CLOUDS
+            .iter()
+            .any(|name| variable(name).is_some_and(|value| !value.is_empty()))
 }
 
 /// Variables that many packages read, whatever the config says.
@@ -317,12 +338,15 @@ fn prefixes(config: &Config) -> Vec<String> {
 
 /// `options` win over the config, as JSON.
 pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Failure> {
+    let unusable = |error: io::Error| {
+        Failure::Unsupported(format!("a cache folder that cannot be used ({error})"))
+    };
     // Also when the config comes from the cache, to close what an older milon left open.
-    let _ = create_folder(cache);
+    create_folder(cache).map_err(unusable)?;
     let path = cache.join("config.json");
     // A config can hold secrets, from variables that a package reads for it too, and a CI can
     // keep the cache where others can read it.
-    let public = std::env::var_os("CI").is_some();
+    let public = in_ci(|name| std::env::var_os(name));
     if public {
         // Before anything can fail, because an older milon can have left one.
         let _ = fs::remove_file(&path);
@@ -344,9 +368,7 @@ pub async fn read(root: &Path, cache: &Path, options: &str) -> Result<Config, Fa
         });
     }
 
-    let script = worker::helper(cache, "probe.mjs").map_err(|error| {
-        Failure::Unsupported(format!("a cache folder that cannot be written ({error})"))
-    })?;
+    let script = worker::helper(cache, "probe.mjs").map_err(unusable)?;
     let mut node = Command::new("node")
         .arg(script)
         .arg(options)
@@ -554,5 +576,31 @@ mod tests {
         create_folder(&folder).unwrap();
         assert_eq!(mode(&milon), 0o700);
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cache_of_another_user_is_refused() {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::env::temp_dir().join(format!("milon-owner-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        // Root could close the folder of the system, so this must not run as root.
+        if fs::metadata(&base).unwrap().uid() != 0 {
+            let milon = base.join("milon");
+            std::os::unix::fs::symlink("/usr", &milon).unwrap();
+            let error = create_folder(&milon).unwrap_err().to_string();
+            assert!(error.ends_with("belongs to another user"), "{error}");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_ci_without_the_usual_variable_is_known() {
+        let with = |set: &'static str, value: &'static str| {
+            in_ci(move |name| (name == set).then(|| value.into()))
+        };
+        assert!(with("CI", "false") && with("TF_BUILD", "True") && with("JENKINS_URL", "x"));
+        assert!(!with("TF_BUILD", "") && !with("HOME", "x"));
     }
 }

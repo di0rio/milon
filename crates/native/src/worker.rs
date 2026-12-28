@@ -254,6 +254,8 @@ pub fn scripts(cache: &Path, files: &[(&str, &str)]) -> io::Result<PathBuf> {
         hasher.write(code.as_bytes());
     }
     let folder = cache.join(format!("worker-{:016x}", hasher.finish()));
+    // Also when every file is there, because it refuses a folder of another user.
+    probe::create_folder(&folder)?;
     for (name, code) in files {
         let path = folder.join(name);
         // Node.js runs these files, so their names alone are not enough.
