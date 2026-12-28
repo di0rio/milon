@@ -257,10 +257,9 @@ const reporter = {
         error: toError(error),
       })),
     })
-    const { enabled, reportOnFailure } = vitest.config.coverage
-    if (!enabled || (vitest.state.getCountOfFailedTests() > 0 && !reportOnFailure)) finish()
+    // `run` says it after the coverage report, which comes later and can fail the run.
+    if (!vitest.config.coverage.enabled) finish()
   },
-  onFinishedReportCoverage: () => finish(),
 }
 
 function fatal(message) {
@@ -402,6 +401,7 @@ async function run(command) {
   }
   complete = files.length === 0
   await vitest.runTestSpecifications(specifications, files.length + filters.length === 0)
+  if (vitest.config.coverage.enabled) finish()
 }
 
 async function shutdown() {
