@@ -1866,9 +1866,96 @@ fn flags_of_vitest_scripts_work() {
         assert_eq!(code, Some(1), "{engine} {text}");
         assert!(text.contains("threshold"), "{engine} {text}");
     }
+    let (code, text) = output(&["merge", "--globals"]);
+    assert_eq!(code, Some(2), "{text}");
     let (code, text) = output(&["run", "--logHeapUsage"]);
     assert_eq!(code, Some(2), "{text}");
     assert!(text.contains("in the config of the project"), "{text}");
+}
+
+/// Without each flag, the test or the config makes the run fail.
+#[test]
+fn flags_that_change_the_config_reach_both_engines() {
+    let it = project(
+        "config-flags",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default ({ mode }) => ({ test: { include: [mode === 'own' ? '**/*.test.ts' : 'none'], hookTimeout: 1, coverage: { enabled: true, thresholds: { lines: 101 } } } })\n",
+            ),
+            ("outside.test.ts", "throw new Error('not in the folder')\n"),
+            // A folder with a number as its name.
+            (
+                "2024/a.test.ts",
+                "import { isMainThread } from 'node:worker_threads'
+beforeAll(() => new Promise(done => setTimeout(done, 50)))
+it.only('x', () => expect(isMainThread).toBe(false))
+",
+            ),
+        ],
+    );
+    let flags = "--mode own --dir 2024 --globals true --pool threads --hook-timeout=5000 --allowOnly --coverage --no-coverage --fileParallelism false --no-color --maxConcurrency 2 --sequence.shuffle=false";
+    let flags: Vec<_> = flags.split(' ').collect();
+    for engine in ENGINES {
+        let output = milon(&it.0, &[&[engine][..], &flags].concat());
+        let text = stdout(&output) + &stderr(&output);
+        assert_eq!(output.status.code(), Some(0), "{engine} {text}");
+        assert!(text.contains("Tests  1 passed"), "{engine} {text}");
+        assert!(!text.contains("Vitest's own engine"), "{engine} {text}");
+    }
+    let output = milon(&it.0, &["--mode=own", "--no-isolate"]);
+    assert!(stderr(&output).contains("isolate: false"));
+    for wrong in [
+        &["--dir", "--globals"][..],
+        &["--hookTimeout=x"],
+        &["--mode"],
+    ] {
+        let output = milon(&it.0, wrong);
+        let said = stderr(&output);
+        assert_eq!(output.status.code(), Some(2), "{said}");
+        assert!(said.contains(" needs a "), "{said}");
+    }
+}
+
+/// Vitest's own engine runs them, and milon says why.
+#[test]
+fn a_test_that_needs_more_than_milon_has_runs_in_vitest() {
+    let domain = "import { expect, it, Snapshots } from 'vitest'
+expect.extend({ toBeLike: Snapshots.toMatchDomainSnapshot })
+it('x', () => { expect(() => expect(1).toBeLike('aria')).toThrow('adapter') })
+";
+    let modules = "import { EvaluatedModules, it } from 'vitest'\nit('x', () => { new EvaluatedModules() })\n";
+    for (name, reason, test) in [
+        ("domain", "domain snapshots", domain),
+        ("modules", "EvaluatedModules", modules),
+    ] {
+        // Vitest 4.1 has no snapshots of this kind.
+        if name == "domain" && vitest_major() < 5 {
+            continue;
+        }
+        let it = project(&format!("unfit-{name}"), &[("a.test.js", test)]);
+        let output = milon(&it.0, &["--engine=native"]);
+        let (text, said) = (stdout(&output), stderr(&output));
+        assert_eq!(output.status.code(), Some(0), "{name} {text} {said}");
+        assert!(said.contains(&format!("because of {reason}.")), "{said}");
+    }
+}
+
+#[test]
+fn a_test_records_an_artifact_of_its_own() {
+    let test = "import { expect, it, recordArtifact } from 'vitest'
+it('x', async ({ task }) => {
+  const artifact = await recordArtifact(task, { type: 'own:kind', message: 'a' })
+  expect(artifact.type).toBe('own:kind')
+  expect(task.artifacts).toHaveLength(1)
+})
+";
+    let it = project("artifact", &[("a.test.js", test)]);
+    for engine in ENGINES {
+        let output = milon(&it.0, &[engine]);
+        assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+        assert_eq!(stderr(&output), "", "{engine}");
+    }
 }
 
 /// The next run would read the config again, which takes most of its time.

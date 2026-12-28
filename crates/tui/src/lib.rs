@@ -50,6 +50,7 @@ pub async fn run(
     start: impl Fn() -> Result<Engine, String>,
     root: &Path,
     app: App,
+    no_color: bool,
 ) -> Result<bool, String> {
     let engine = start()?;
     // Before raw mode and before the input thread, which would swallow the answer.
@@ -58,7 +59,12 @@ pub async fn run(
         // Most editor terminals are dark, and lime on an unknown ground still shows.
         Ok(ThemeMode::Dark) | Err(_) => Background::Dark,
     };
-    let theme = Theme::new(background, Colors::detect(|name| std::env::var(name).ok()));
+    let colors = if no_color {
+        Colors::None
+    } else {
+        Colors::detect(|name| std::env::var(name).ok())
+    };
+    let theme = Theme::new(background, colors);
 
     let height = live_height().map_err(broken)?;
     let terminal = ratatui::try_init_with_options(inline(height)).map_err(broken)?;

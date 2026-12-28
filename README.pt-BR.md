@@ -111,7 +111,7 @@ milon related src/cart.ts   # roda uma vez, só os testes que carregam o arquivo
 
 O `milon --help` mostra o resto: `--config`, `--exclude`, `--tags-filter`, `--max-workers`, `--test-timeout`, `--retry`, `--silent`, `--environment` e `--pass-with-no-tests`. Elas valem mais que a config.
 
-Um script que chama o `vitest` também funciona com o `milon`, porque ele aceita `--run`, `--watch=false`, `--testNamePattern`, `--reporter`, `--outputFile` e `--coverage.*`.
+Um script que chama o `vitest` também funciona com o `milon`, porque ele aceita `--run`, `--watch=false`, `--testNamePattern`, `--reporter`, `--outputFile` e `--coverage.*`. Ele também aceita flags que só mudam a config: `--globals`, `--pool`, `--dir`, `--mode`, `--hookTimeout`, `--maxConcurrency`, `--allowOnly`, `--sequence.shuffle`, `--typecheck`, `--no-isolate`, `--no-file-parallelism`, `--no-coverage` e `--no-color`.
 
 Se o milon está só no projeto, coloque `npx`, `pnpm` ou `bunx` na frente: `npx milon-cli button`, `pnpm milon button`, `bunx milon-cli button`. O `npx` e o `bunx` procuram um pacote com o nome que você digita, então neles é `milon-cli`.
 

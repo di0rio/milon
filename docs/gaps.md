@@ -22,14 +22,13 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 | `server.deps.external`, `deps.interopDefault: false`, `injectCjsGlobals: false`, `experimental.viteModuleRunner: false` | |
 | `watchTriggerPatterns` while it watches | |
 | A `globalSetup` that changes the config, uses `onTestsRerun`, or a part of the project that milon does not have | |
+| A test that uses domain snapshots, `new EvaluatedModules()` or `bench` of its context | Seen while the test runs, so the run starts again |
 | Vitest older than 4.1 | |
 
 ## Missing
 
 - `toBeFasterThan` and `toBeSlowerThan`, which only make sense in benchmarks.
-- Domain snapshots.
 - Packages that load the real Vitest by themselves, such as `@vitest/web-worker`.
-- `import { EvaluatedModules } from 'vitest'`.
 - Without the package `vitest`: `vitest/config` inside a test file, and in a config with Node.js older than 22.15. Coverage needs `@vitest/coverage-v8`, because its Istanbul libraries make the report.
 - Reporters of Vitest. milon writes JUnit and its own text.
 

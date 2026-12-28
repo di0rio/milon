@@ -42,7 +42,7 @@ Dependencies go one way: `cli` > `tui` > `core` > `native` > `protocol`.
 | `crates/tui/src/theme.rs` | Every colour, mark and distance |
 | `crates/cli/src/main.rs` | Flags, exit codes, and the run without the interface |
 | `crates/cli/src/report.rs`, `junit.rs`, `git.rs`, `merge.rs` | Plain text, `--junit`, `--changed`, `milon merge` |
-| `npm/` | The package: `pack.mjs` builds it, `targets.json` lists the systems |
+| `npm/` | The package: `pack.mjs` builds it, with the licences of the Rust packages. `targets.json` lists the systems |
 | `fixtures/` | Small Vitest projects for the tests |
 | `docs/gaps.md` | Where milon and Vitest still differ. Keep it true |
 | `design/`, `DESIGN.md` | Rules of the interface, the logo, and the log of decisions |

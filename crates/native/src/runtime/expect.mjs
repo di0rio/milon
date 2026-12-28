@@ -26,6 +26,8 @@ export const hooks = {
   diff: undefined,
   /** Moves fake timers on while `expect.poll` waits. */
   tick: interval => {},
+  /** Gives the run to Vitest's own engine, for what milon does not have. */
+  unfit: what => {},
   /** The version of Vitest that the project uses. Some rules changed in 5. */
   major: 5,
 }

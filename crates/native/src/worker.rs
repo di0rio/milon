@@ -139,7 +139,7 @@ pub enum Reply {
         dirty: bool,
     },
     Saved,
-    /// This version of Vitest does not have something that the worker needs.
+    /// A test uses something that only Vitest has.
     Unfit {
         what: String,
     },

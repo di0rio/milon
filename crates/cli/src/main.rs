@@ -12,14 +12,14 @@ use std::{
     time::Duration,
 };
 
-use clap::{Parser, error::ErrorKind};
+use clap::{CommandFactory, Parser, error::ErrorKind};
 use milon_core::{
     engine::{self, Engine, Kind, terminated},
     state::{Phase, RunState},
 };
 use milon_protocol::{Command, Event, Outcome, Reports, Settings, Shard};
 use milon_tui::app::App;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use git::Changed;
 
@@ -165,6 +165,9 @@ struct Options {
     /// From `--coverage.name=value`, by the names of Vitest.
     #[arg(skip)]
     coverage_options: Map<String, Value>,
+    /// From the flags in `CONFIG_FLAGS`, by the names of Vitest.
+    #[arg(skip)]
+    config_options: Map<String, Value>,
 }
 
 impl Options {
@@ -183,7 +186,7 @@ impl Options {
 
     /// What Vitest calls these options.
     fn for_vitest(&self) -> Map<String, Value> {
-        let mut options = Map::new();
+        let mut options = self.config_options.clone();
         let mut set = |name: &str, value: Value| {
             let unset = value.is_null() || value.as_array().is_some_and(Vec::is_empty);
             if !unset {
@@ -277,7 +280,8 @@ impl Options {
 /// Reads the flags, also in the ways that Vitest takes them and clap does not.
 fn parse() -> Args {
     let all: Vec<_> = std::env::args_os().collect();
-    let (mut words, mut coverage) = take_coverage(all.clone());
+    let (words, config) = take_config(all.clone());
+    let (mut words, mut coverage) = take_coverage(words);
     let mut args = parse_words(&words);
     // `milon --root x run`
     if let (None, Some(name)) = (&args.command, args.options.filters.first())
@@ -300,7 +304,11 @@ fn parse() -> Args {
         coverage.remove("enabled");
         options.coverage = true;
     }
+    if coverage.get("enabled") == Some(&false.into()) {
+        options.coverage = false;
+    }
     options.coverage_options = coverage;
+    options.config_options = config;
     args
 }
 
@@ -314,6 +322,115 @@ fn parse_words(words: &[OsString]) -> Args {
             std::process::exit(EXIT_COULD_NOT_RUN.into());
         }
         error.exit()
+    })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Takes {
+    /// On or off. `--globals false` is the same as `--no-globals`.
+    Switch,
+    Text,
+    Number,
+}
+
+/// Flags of Vitest that scripts use and that only change the config.
+const CONFIG_FLAGS: [(&str, Takes); 13] = [
+    ("allowOnly", Takes::Switch),
+    ("color", Takes::Switch),
+    ("coverage", Takes::Switch),
+    ("dir", Takes::Text),
+    ("fileParallelism", Takes::Switch),
+    ("globals", Takes::Switch),
+    ("hookTimeout", Takes::Number),
+    ("isolate", Takes::Switch),
+    ("maxConcurrency", Takes::Number),
+    ("mode", Takes::Text),
+    ("pool", Takes::Text),
+    ("sequence.shuffle", Takes::Switch),
+    ("typecheck", Takes::Switch),
+];
+
+/// Takes the `CONFIG_FLAGS` out. As in Vitest, `--no-file-parallelism` and
+/// `--fileParallelism=false` are the same.
+fn take_config(words: Vec<OsString>) -> (Vec<OsString>, Map<String, Value>) {
+    let mut left = Vec::new();
+    let mut config = Map::new();
+    let mut words = words.into_iter().peekable();
+    while let Some(word) = words.next() {
+        if word == "--" {
+            left.push(word);
+            left.extend(words);
+            break;
+        }
+        let flag = word.to_str().and_then(|it| it.strip_prefix("--"));
+        let (written, value) = match flag.map(|it| it.split_once('=').unwrap_or((it, ""))) {
+            Some((name, "")) => (name, None),
+            Some((name, value)) => (name, Some(value.to_owned())),
+            None => ("", None),
+        };
+        let (name, on) = match written.strip_prefix("no-") {
+            Some(name) => (name, false),
+            None => (written, true),
+        };
+        let name = camel_case(name);
+        let Some(&(name, takes)) = CONFIG_FLAGS.iter().find(|(it, _)| *it == name) else {
+            left.push(word);
+            continue;
+        };
+        let value = value.or_else(|| {
+            let next = words.next_if(|next| match takes {
+                Takes::Switch => next == "true" || next == "false",
+                Takes::Text | Takes::Number => !next.to_string_lossy().starts_with('-'),
+            })?;
+            Some(next.to_string_lossy().into_owned())
+        });
+        let is_on = on == (value.as_deref() != Some("false"));
+        let value = match (takes, value) {
+            (Takes::Switch, _) => is_on.into(),
+            (Takes::Text, Some(text)) => text.into(),
+            (Takes::Number, Some(text)) if text.parse::<u64>().is_ok() => {
+                text.parse::<u64>().unwrap_or_default().into()
+            }
+            _ => {
+                let what = if takes == Takes::Number {
+                    "a number"
+                } else {
+                    "a value"
+                };
+                Args::command()
+                    .error(
+                        ErrorKind::InvalidValue,
+                        format!("--{written} needs {what}, such as --{written}=..."),
+                    )
+                    .exit()
+            }
+        };
+        match name {
+            "color" if !is_on => anstream::ColorChoice::Never.write_global(),
+            "color" => {}
+            // `take_coverage` reads it, together with the others of its kind.
+            "coverage" => left.push(format!("--coverage.enabled={is_on}").into()),
+            "sequence.shuffle" => {
+                config.insert("sequence".into(), json!({ "shuffle": value }));
+            }
+            "typecheck" => {
+                config.insert("typecheck".into(), json!({ "enabled": value }));
+            }
+            _ => {
+                config.insert(name.into(), value);
+            }
+        }
+    }
+    (left, config)
+}
+
+/// Vitest takes `--file-parallelism` and `--fileParallelism`.
+fn camel_case(name: &str) -> String {
+    let mut parts = name.split('-');
+    let first = parts.next().unwrap_or_default().to_owned();
+    parts.fold(first, |name, part| {
+        let (start, rest) = part.split_at(part.chars().next().map_or(0, char::len_utf8));
+        name + &start.to_uppercase() + rest
     })
 }
 
@@ -476,7 +593,12 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
 
 async fn open(options: Options) -> Result<u8, String> {
     let app = App::new(options.filters.clone(), options.test_name.clone());
-    let interrupted = milon_tui::run(|| start(&options, true), &options.root, app).await?;
+    let no_color = matches!(
+        anstream::ColorChoice::global(),
+        anstream::ColorChoice::Never
+    );
+    let interrupted =
+        milon_tui::run(|| start(&options, true), &options.root, app, no_color).await?;
     Ok(if interrupted { EXIT_INTERRUPTED } else { 0 })
 }
 
