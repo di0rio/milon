@@ -1468,12 +1468,7 @@ impl Session {
                 let file = worker.job.as_ref().map(|job| job.file.clone());
                 self.emit(Event::Log { stream, text, file });
             }
-            Reply::Unfit { what } => {
-                return Err(format!(
-                    "Vitest {}, which has no {what}",
-                    self.config.version
-                ));
-            }
+            Reply::Unfit { what } => return Err(what),
             Reply::Broken { message } => return self.lost(index, &message),
             Reply::Exited => {
                 return self.lost(

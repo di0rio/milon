@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs'
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, resolve } from 'node:path'
 import { equals, iterableEquality, subsetEquality } from './equals.mjs'
+import { hooks } from './expect.mjs'
 import { format, plugins } from './pretty.mjs'
 
 const HEADER = '// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html'
@@ -533,9 +534,7 @@ function contextOf(state, received) {
   return { test: flags['vitest-test'], isNot: flags.negate, promise: flags.promise, error: flags.error, received, name: flags._name }
 }
 
-const unsupported = (name) => () => {
-  throw new Error(`${name} is not supported by milon`)
-}
+const unfit = () => hooks.unfit('domain snapshots')
 
 export const Snapshots = {
   toMatchSnapshot(received, ...args) {
@@ -550,6 +549,6 @@ export const Snapshots = {
     const context = contextOf(this, received)
     return compareFile(context, context.name ?? 'toMatchFileSnapshot', args)
   },
-  toMatchDomainSnapshot: unsupported('toMatchDomainSnapshot'),
-  toMatchDomainInlineSnapshot: unsupported('toMatchDomainInlineSnapshot'),
+  toMatchDomainSnapshot: unfit,
+  toMatchDomainInlineSnapshot: unfit,
 }

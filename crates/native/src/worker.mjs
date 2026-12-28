@@ -864,6 +864,7 @@ async function init(message) {
   setLocator(stack => framesOf(stack).find(({ file }) => !/[\\/]node_modules[\\/]/.test(file)))
   Object.assign(chai.config, baseConfig.chaiConfig)
   hooks.currentTest = runner.getCurrentTest
+  hooks.unfit = unfit
   if (isPage(message.environment)) {
     // `require` of a stylesheet or an image, which only a bundler understands.
     for (const type of ['css', 'scss', 'sass', 'less']) Module._extensions[`.${type}`] = module => (module.exports = '')
