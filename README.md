@@ -133,7 +133,7 @@ A test that never ends does not lock milon. `/stop` replaces the engine after 3 
 
 In CI and in pipes, milon runs once and prints plain text. `milon run` does the same anywhere, and `--json` prints one event per line. [Reports for other tools](docs/reports.md) describes that format, and how the JUnit report differs from the one of Vitest.
 
-In GitHub Actions, failures also show up next to the code of the pull request.
+In GitHub Actions, failures also show up next to the code of the pull request, and the page of the job gets a summary. As in Vitest, the summary goes away when `reporters` leaves out `github-actions`, or sets `jobSummary.enabled: false` for it.
 
 For the test page of your CI, `milon run --junit report.xml` writes a JUnit report. Without the flag, it goes where your config says: the `outputFile` of the `junit` reporter, or `test.outputFile`. The other options of that reporter are not read.
 

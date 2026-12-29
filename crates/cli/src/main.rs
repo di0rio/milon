@@ -256,13 +256,19 @@ impl Options {
             "hanging-process",
             "github-actions",
         ];
-        let mut reports = config;
+        let mut reports = config.clone();
         if !self.reporter.is_empty() {
             let mut names = self.reporter.clone();
             names.retain(|name| !PRINTERS.contains(&name.as_str()));
             reports = Reports {
                 junit: None,
                 ignored: names,
+                // The options in the config still count.
+                github_summary: self
+                    .reporter
+                    .iter()
+                    .any(|name| name == "github-actions")
+                    .then_some(config.github_summary != Some(false)),
             };
         }
         if let Some(file) = &self.output_file
@@ -630,6 +636,7 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     };
 
     let mut junit = args.junit.clone();
+    let mut github_summary = false;
     let mut state = RunState::default();
     let mut events = Vec::new();
     let mut cancelling = false;
@@ -657,7 +664,12 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
 
         state.apply(&event);
         if args.save.is_some() {
-            events.push(event.clone());
+            let mut kept = event.clone();
+            // `milon merge` does not get the flags of the parts.
+            if let Event::Ready { reports, .. } = &mut kept {
+                *reports = args.reports(reports.clone());
+            }
+            events.push(kept);
         }
         if args.json {
             report::json(&event);
@@ -671,6 +683,8 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
                 for name in &reports.ignored {
                     report::ignored(name);
                 }
+                // `milon merge` writes one for all parts.
+                github_summary = reports.github_summary == Some(true) && args.save.is_none();
                 junit = junit.or(reports.junit.map(PathBuf::from));
                 let command = Command::Run {
                     files: vec![],
@@ -691,9 +705,12 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
         {
             if !args.json && !state.files.is_empty() {
                 report::summary(&state, duration_ms);
-                if std::env::var_os("GITHUB_ACTIONS").is_some_and(|on| on == "true") {
+                if report::in_github() {
                     let root = engine::real_path(&args.root).unwrap_or(args.root.clone());
                     report::github(&state, &root);
+                    if github_summary {
+                        report::github_summary(&state);
+                    }
                 }
             }
             break outcome;

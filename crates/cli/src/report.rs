@@ -1,6 +1,6 @@
 //! Plain text output, for CI and pipes. `anstream` removes colour when it is not wanted.
 
-use std::path::Path;
+use std::{fs::OpenOptions, io::Write, path::Path};
 
 use anstream::{eprintln, println};
 use anstyle::{AnsiColor, Style};
@@ -115,6 +115,66 @@ pub fn summary(state: &RunState, duration_ms: f64) {
     }
 }
 
+pub fn in_github() -> bool {
+    std::env::var_os("GITHUB_ACTIONS").is_some_and(|on| on == "true")
+}
+
+/// Adds the result to the page of the job on GitHub, where other steps can write too.
+pub fn github_summary(state: &RunState) {
+    let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY").filter(|path| !path.is_empty()) else {
+        return;
+    };
+    let written = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| file.write_all(markdown(state).as_bytes()));
+    if let Err(error) = written {
+        eprintln!("{WARN}warning:{WARN:#} could not write the summary of the GitHub job: {error}");
+    }
+}
+
+fn markdown(state: &RunState) -> String {
+    let line = |counts: Counts, not_run| {
+        parts(counts, not_run)
+            .map(|(count, label, _)| match label {
+                "failed" => format!("❌ **{count} failed**"),
+                "passed" => format!("✅ **{count} passed**"),
+                _ => format!("{count} {label}"),
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    };
+    let mut text = format!(
+        "## milon test report\n\n- **Files**: {}\n",
+        line(state.file_counts(), state.unfinished().count())
+    );
+    let tests = line(state.test_counts(), 0);
+    if !tests.is_empty() {
+        text += &format!("- **Tests**: {tests}\n");
+    }
+    if !state.errors.is_empty() {
+        text += &format!("- **Errors**: ❌ **{}**\n", state.errors.len());
+    }
+    let mut flaky = state
+        .files
+        .iter()
+        .flat_map(|(id, file)| file.tests.iter().map(move |test| (id, test)))
+        .filter(|(_, test)| test.flaky)
+        .peekable();
+    if flaky.peek().is_some() {
+        text += "\n### Flaky tests\n\nThese passed only after a retry.\n\n";
+    }
+    for (id, test) in flaky {
+        // A name must not end the code that it is in.
+        let name = format!("{} > {}", file_name(id), test.path.join(" > "))
+            .replace('`', "'")
+            .replace(['\r', '\n'], " ");
+        text += &format!("- `{name}`\n");
+    }
+    text + "\n"
+}
+
 /// Shows failures and annotations next to the code of a pull request on GitHub.
 pub fn github(state: &RunState, root: &Path) {
     for (id, file) in &state.files {
@@ -207,8 +267,9 @@ fn failure(title: &str, error: &TestError) {
     }
 }
 
-fn counts(counts: Counts, not_run: usize) -> String {
-    let parts: Vec<String> = [
+/// What there is to count, and how to show it.
+fn parts(counts: Counts, not_run: usize) -> impl Iterator<Item = (usize, &'static str, Style)> {
+    [
         (counts.failed, "failed", FAIL),
         (counts.passed, "passed", PASS),
         (counts.expected_failures, "expected failure", PASS),
@@ -219,8 +280,12 @@ fn counts(counts: Counts, not_run: usize) -> String {
     ]
     .into_iter()
     .filter(|(count, ..)| *count > 0)
-    .map(|(count, label, style)| format!("{style}{count} {label}{style:#}"))
-    .collect();
+}
+
+fn counts(counts: Counts, not_run: usize) -> String {
+    let parts: Vec<String> = parts(counts, not_run)
+        .map(|(count, label, style)| format!("{style}{count} {label}{style:#}"))
+        .collect();
     if parts.is_empty() {
         "none".to_owned()
     } else {

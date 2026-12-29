@@ -83,6 +83,10 @@ pub struct Reports {
     pub junit: Option<String>,
     /// Reporters that only Vitest can run.
     pub ignored: Vec<String>,
+    /// Whether to write the summary of a job in GitHub Actions. `None` when the config has
+    /// reporters, but not the one that does it.
+    #[serde(default)]
+    pub github_summary: Option<bool>,
 }
 
 /// What an engine knows from its start, whichever one runs the tests.

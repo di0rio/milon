@@ -233,11 +233,18 @@ fn coverage(folder: &Path, parts: &[Part]) -> Result<Vec<PathBuf>, String> {
 pub async fn merge(args: Merge) -> Result<u8, String> {
     let parts = read_all(&args.folder)?;
     let files = coverage(&args.folder, &parts)?;
+    let github_summary = parts
+        .iter()
+        .flat_map(|part| &part.events)
+        .any(|event| matches!(event, Event::Ready { reports, .. } if reports.github_summary == Some(true)));
     let (state, outcome, duration) = replay(parts)?;
     if state.files.is_empty() {
         report::note("Nothing ran: no part had a test file to run.");
     } else {
         report::summary(&state, duration);
+        if github_summary && report::in_github() {
+            report::github_summary(&state);
+        }
     }
     if let Some(path) = &args.junit {
         junit::write(path, &state)
