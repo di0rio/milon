@@ -73,6 +73,7 @@ The native engine, `crates/native/src`:
 | `logs.mjs` | Asks the `onConsoleLog` of the config about each log |
 | `coverage.mjs`, `reports.mjs` | The coverage report, and the reporters of the config |
 | `watch.rs` | Notices saved files |
+| `seen.rs` | What each file loaded when it last passed, for `--since-last-run` |
 
 ## How a run goes
 

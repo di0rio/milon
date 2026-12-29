@@ -139,6 +139,8 @@ For the test page of your CI, `milon run --junit report.xml` writes a JUnit repo
 
 `milon run --changed` runs only the tests that load a file you did not commit yet, and `--changed=origin/main` also counts the commits of your branch. Everything runs when the config, a lockfile, a `package.json`, a `tsconfig`, an `.env` file or a file in `forceRerunTriggers` changed. With `--coverage`, the report has only the changed files, as in Vitest. In CI, the checkout needs the history: `fetch-depth: 0` in `actions/checkout`.
 
+`milon run --since-last-run` needs no git. It leaves out the files that passed and whose code did not change since then, so the second run of a project that is all green does nothing. It compares the code itself, with the config, the packages and the snapshots, and not dates. A test that reads other files by itself, or variables that the config does not name, has to be run without the flag. In a CI, and with a config that milon cannot follow, every test runs and milon says so. It measures no coverage.
+
 To split a run between machines, give each one a part: `milon run --shard 1/3`, `2/3` and `3/3`. Together they run every file once. The files are divided like in Vitest, by name and not by how long they take. `--shard-times` below changes that.
 
 To get one result at the end, keep each part with `--save` and put them together:

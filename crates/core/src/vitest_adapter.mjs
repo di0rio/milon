@@ -20,7 +20,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, coverage, bail, shard, shard_times: shardTimes, options, coverage_file: coverageFile, only_types: onlyTypes } = JSON.parse(process.argv[1])
+const { watch, coverage, bail, shard, shard_times: shardTimes, since_last_run: sinceLastRun, options, coverage_file: coverageFile, only_types: onlyTypes } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -431,6 +431,7 @@ let lastRun
 const locations = new Map()
 
 async function run(command) {
+  if (sinceLastRun) emit({ type: 'warning', message: 'The tests that Vitest runs do not look at --since-last-run, so all of them run.' })
   const { files, filters, changed, name_pattern, update } = command
   // A small rerun must not decide what a config change runs later.
   lastRun = { ...command, files: [] }

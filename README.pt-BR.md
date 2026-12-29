@@ -139,6 +139,8 @@ Para a página de testes do seu CI, o `milon run --junit report.xml` grava um re
 
 O `milon run --changed` roda só os testes que carregam um arquivo sem commit, e o `--changed=origin/main` conta também os commits da sua branch. Roda tudo quando muda a config, um lockfile, um `package.json`, um `tsconfig`, um `.env` ou um arquivo do `forceRerunTriggers`. Com `--coverage`, o relatório tem só os arquivos que mudaram, como no Vitest. No CI, o checkout precisa do histórico: `fetch-depth: 0` no `actions/checkout`.
 
+O `milon run --since-last-run` não precisa de git. Ele deixa de fora os arquivos que passaram e cujo código não mudou desde então, então a segunda rodada de um projeto todo verde não faz nada. Ele compara o próprio código, com a config, os pacotes e os snapshots, e não datas. Um teste que lê outros arquivos por conta própria, ou variáveis que a config não cita, tem que rodar sem a opção. Num CI, e com uma config que o milon não consegue acompanhar, todos os testes rodam e o milon avisa. Ele não mede coverage.
+
 Para dividir uma execução entre máquinas, dê uma parte a cada uma: `milon run --shard 1/3`, `2/3` e `3/3`. Juntas, elas rodam cada arquivo uma vez. A divisão é igual à do Vitest, pelo nome dos arquivos e não pelo tempo que levam. O `--shard-times`, abaixo, muda isso.
 
 Para ter um resultado só no final, guarde cada parte com `--save` e junte todas:

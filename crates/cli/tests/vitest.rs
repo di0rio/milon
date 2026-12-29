@@ -2952,6 +2952,125 @@ fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
         .unwrap()
 }
 
+#[test]
+fn since_last_run_leaves_out_what_would_pass_again() {
+    let test = |code: &str| format!("import {{ expect, it }} from 'vitest'\n{code}\n");
+    let it = project(
+        "since",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { globalSetup: './setup.mjs' } }",
+            ),
+            (
+                "setup.mjs",
+                "import './more.mjs'\nexport default () => {}\n",
+            ),
+            ("more.mjs", "export const a = 1\n"),
+            ("lib.ts", "export const one = 1\n"),
+            ("late.ts", "export const two = 2\n"),
+            (
+                "loads.test.ts",
+                &test("import { one } from './lib'\nit('x', () => expect(one).toBeGreaterThan(0))"),
+            ),
+            (
+                "late.test.ts",
+                &test(
+                    "const name = './late'\nit('x', async () => expect((await import(name)).two).toBeGreaterThan(0))",
+                ),
+            ),
+            (
+                "snapshot.test.ts",
+                &test("it('x', () => expect(1).toMatchSnapshot())"),
+            ),
+            ("fails.test.ts", &test("it('x', () => expect(1).toBe(2))")),
+            (
+                "thrown.test.ts",
+                &test("it('x', () => { setTimeout(() => { throw new Error('late') }) })"),
+            ),
+        ],
+    );
+    let cache = std::env::temp_dir().join(format!("milon-since-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let run = |args: &[&str], ci: bool| {
+        let mut command = command(&it.0);
+        command.args(["run", "--json"]).args(args);
+        command.env("XDG_CACHE_HOME", &cache).env_remove("CI");
+        if ci {
+            command.env("CI", "true");
+        }
+        let output = command.output().unwrap();
+        let events = stdout(&output);
+        let files: BTreeSet<_> = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["type"] == "file_finished")
+            .map(|event| {
+                let path = event["file"]["path"].as_str().unwrap();
+                path.trim_end_matches(".test.ts").to_owned()
+            })
+            .collect();
+        let files: Vec<_> = files.into_iter().collect();
+        (files.join(" "), output.status.code(), events)
+    };
+    let since = || run(&["--since-last-run"], false);
+    let all = "fails late loads snapshot thrown";
+
+    assert_eq!(since().0, all);
+    // A test that failed runs again, and so does one with an error outside of it.
+    assert_eq!(since().0, "fails thrown");
+    it.write("fails.test.ts", &test("it('x', () => {})"));
+    it.write("thrown.test.ts", &test("it('x', () => {})"));
+    assert_eq!(since().0, "fails thrown");
+    let (files, code, _) = since();
+    assert_eq!((&*files, code), ("", Some(0)));
+
+    it.write("lib.ts", "export const one = 1\n");
+    assert_eq!(since().0, "", "saved without a change");
+    // The date is older than the last run.
+    it.write("lib.ts", "export const one = 3\n");
+    let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    let file = std::fs::File::options().write(true).open(it.path("lib.ts"));
+    file.unwrap().set_modified(old).unwrap();
+    assert_eq!(since().0, "loads");
+    it.write("late.ts", "export const two = 4\n");
+    assert_eq!(since().0, "late", "imported by a name made at run time");
+    let snapshot = "__snapshots__/snapshot.test.ts.snap";
+    let text = std::fs::read_to_string(it.path(snapshot)).unwrap();
+    it.write(snapshot, &text.replace("`1`", "`2`"));
+    let (files, code, _) = since();
+    assert_eq!((&*files, code), ("snapshot", Some(1)));
+    it.write(snapshot, &text);
+    assert_eq!(since().0, "snapshot");
+
+    // Some tests of the file did not run, so nobody knows whether they pass.
+    it.write("lib.ts", "export const one = 5\n");
+    run(&["--since-last-run", "-t", "nothing"], false);
+    assert_eq!(since().0, "loads");
+
+    it.write("lib.ts", "export const one = 1\n");
+    assert_eq!(since().0, "loads");
+    std::fs::create_dir_all(it.path("__mocks__")).unwrap();
+    it.write("__mocks__/lib.ts", "export const one = 7\n");
+    // All of these are next to it, and each of them could mock it.
+    assert_eq!(since().0, all);
+
+    it.write("more.mjs", "export const a = 2\n");
+    assert_eq!(since().0, all, "globalSetup");
+    let config = "export default { test: { globalSetup: './setup.mjs', retry: 1 } }";
+    it.write("vitest.config.mjs", config);
+    assert_eq!(since().0, all, "the config");
+    assert_eq!(since().0, "");
+
+    let (files, _, events) = run(&["--since-last-run"], true);
+    assert_eq!(files, all);
+    assert!(events.contains("runs every test here"), "{events}");
+    let (files, _, events) = run(&["--since-last-run", "--engine=vitest"], false);
+    assert_eq!(files, all);
+    assert!(events.contains("so all of them run"), "{events}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 /// The two slow files go to different parts, also when Vitest runs one of them.
 #[test]
 fn parts_can_take_equally_long() {

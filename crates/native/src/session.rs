@@ -26,6 +26,7 @@ use crate::{
     pack,
     probe::{self, Failure},
     resolve::{PackageResolver, Target},
+    seen::{self, Mocks, Seen},
     setup::{HOST, Host, Setup},
     transform::{self, Request},
     vite::Vite,
@@ -195,6 +196,10 @@ pub struct Session {
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
     shard_times: Times,
+    /// Present with `--since-last-run`, when milon can tell what changed.
+    seen: Option<Seen>,
+    /// The files of this run that passed.
+    passed: BTreeSet<FileId>,
     watcher: Option<Watcher>,
     /// Present when it is measured.
     coverage: Option<Coverage>,
@@ -286,6 +291,14 @@ fn tags_of(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// As the reports show it.
+fn name_of(file: &FileId) -> String {
+    match &file.project {
+        Some(project) => format!("[{project}] {}", file.path),
+        None => file.path.clone(),
+    }
+}
+
 /// How many milliseconds each file takes, by its name in the reports.
 type Times = BTreeMap<String, u64>;
 
@@ -308,11 +321,14 @@ fn take_shard(plan: &mut Vec<Planned>, Shard { index, count }: Shard, times: &Ti
             .iter()
             .enumerate()
             .map(|(at, it)| {
-                let name = match &it.file.project {
-                    Some(project) => format!("[{project}] {}", it.file.path),
-                    None => it.file.path.clone(),
-                };
-                (times.get(&name).copied().unwrap_or(usual).max(1), at)
+                (
+                    times
+                        .get(&name_of(&it.file))
+                        .copied()
+                        .unwrap_or(usual)
+                        .max(1),
+                    at,
+                )
             })
             .collect();
         order.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
@@ -439,6 +455,8 @@ impl Session {
             unused: FxHashSet::default(),
             durations,
             shard_times,
+            seen: None,
+            passed: BTreeSet::new(),
             unaffected: false,
             broken: false,
             compiled: false,
@@ -662,6 +680,10 @@ impl Session {
             self.unaffected = true;
             self.keep_affected(&mut plan, &changed)?;
         }
+        if files.is_empty() && !plan.is_empty() && self.settings.since_last_run {
+            self.unaffected = true;
+            self.leave_seen(&mut plan)?;
+        }
         if files.is_empty() {
             self.leave_types(&mut plan)?;
         }
@@ -747,6 +769,101 @@ impl Session {
         let triggers = Matcher::new(Path::new(""), &self.config.rerun_triggers, &[], &[])
             .map_err(|glob| format!("the file pattern {glob}"))?;
         Ok(files.find(|file| triggers.is_test(file.trim_start_matches('/'))))
+    }
+
+    /// Leaves out the tests that would only do the same as when they last passed.
+    fn leave_seen(&mut self, plan: &mut Vec<Planned>) -> Result<(), String> {
+        let Some(config) = self.everything_else() else {
+            self.emit(Event::Warning {
+                message: "--since-last-run runs every test here: in a CI, and with a config that \
+                          reads files or variables in its own way, milon keeps nothing between runs."
+                    .into(),
+            });
+            return Ok(());
+        };
+        let mut seen = Seen::read(&self.cache, config);
+        if self.selection.filters.is_empty() {
+            seen.only(&plan.iter().map(|it| name_of(&it.file)).collect());
+        }
+        for it in plan.iter() {
+            if let Some(dynamic) = seen.dynamic(&name_of(&it.file)) {
+                self.dynamic.insert(it.file.clone(), dynamic.clone());
+            }
+        }
+        self.load_graphs(plan)?;
+        let mut mocks = Mocks::default();
+        let same = plan.iter().map(|it| {
+            let print = self.print(it, &mut mocks);
+            print.is_some_and(|print| seen.is_same(&name_of(&it.file), &print))
+        });
+        let mut same: VecDeque<bool> = same.collect();
+        plan.retain(|_| same.pop_front() != Some(true));
+        self.seen = Some(seen);
+        Ok(())
+    }
+
+    /// What decides about every test: the config, the packages, and the code of `globalSetup`.
+    fn everything_else(&mut self) -> Option<String> {
+        let config = self.config.fingerprint.clone()?;
+        let setup = &self.config.global_setup;
+        let project = Arc::new(self.config.projects.first()?.clone());
+        // Of its own, because this code is not for the workers.
+        let mut graph = Graph::new(project, false, None).ok()?;
+        let entries: Vec<_> = setup.iter().map(|path| slashes(path)).collect();
+        graph.load(entries.clone(), &mut self.vite).ok()?;
+        let mut mocks = Mocks::default();
+        // The ones of packages are in the root.
+        let more = format!("{config} {:?}", mocks.near(&self.root));
+        Some(seen::print(&graph, entries, &more, &mut mocks))
+    }
+
+    /// Changes when the tests of this file could end in another way.
+    fn print(&self, planned: &Planned, mocks: &mut Mocks) -> Option<String> {
+        let kind = (planned.kind.0, has_dom(&planned.kind.1));
+        let Planned {
+            kind: (_, environment),
+            options,
+            tags,
+            ..
+        } = planned;
+        let snapshots = seen::snapshots(Path::new(&planned.path));
+        let more = format!("{environment} {options:?} {tags:?} {snapshots}");
+        let entries = self.entries(planned);
+        let graph = self.graphs.get(&kind)?;
+        Some(seen::print(graph, entries, &more, mocks))
+    }
+
+    fn keep_seen(&mut self, errors: &[UnhandledError]) {
+        let Some(mut seen) = self.seen.take() else {
+            return;
+        };
+        for file in &self.failed {
+            seen.failed(&name_of(file));
+        }
+        // Some of their tests did not run.
+        let partly = self.selection.pattern.is_some()
+            || self
+                .selection
+                .filters
+                .iter()
+                .any(|it| with_line(it).is_some());
+        // Nobody knows which file it came from.
+        let unclear = errors.iter().any(|it| it.path.is_none());
+        let mut mocks = Mocks::default();
+        for file in std::mem::take(&mut self.passed) {
+            let name = name_of(&file);
+            if unclear || errors.iter().any(|it| it.path.as_ref() == Some(&file.path)) {
+                seen.failed(&name);
+            } else if !partly
+                // Again, because now it is known what it imported at run time.
+                && let Some(print) = self.known.get(&file).and_then(|it| self.print(it, &mut mocks))
+            {
+                let dynamic = self.dynamic.get(&file).cloned().unwrap_or_default();
+                seen.passed(name, print, dynamic);
+            }
+        }
+        seen.write();
+        self.seen = Some(seen);
     }
 
     /// Leaves out the tests that load none of the changed files.
@@ -1291,6 +1408,7 @@ impl Session {
     }
 
     fn finish(&mut self, run: Run) {
+        self.keep_seen(&run.errors);
         // Nothing waits for a report any more, and it would show up during the teardown.
         if let Some(coverage) = &mut self.coverage {
             coverage.reporter = None;
@@ -1680,6 +1798,7 @@ impl Session {
                 }
             } else {
                 self.failed.remove(file);
+                self.passed.insert(file.clone());
             }
         }
     }
@@ -2023,13 +2142,7 @@ console.log(JSON.stringify(all))"
         let some: Times = (0..)
             .zip(&files)
             .filter(|(at, _)| at % 3 != 0)
-            .map(|(at, file)| {
-                let name = match &file.project {
-                    Some(project) => format!("[{project}] {}", file.path),
-                    None => file.path.clone(),
-                };
-                (name, at * at % 11 * 40)
-            })
+            .map(|(at, file)| (name_of(file), at * at % 11 * 40))
             .collect();
         for times in [Times::new(), some] {
             let listed: Vec<_> = times.iter().collect();
