@@ -496,7 +496,7 @@ function answerConfig(vite) {
     ...Object.entries(parts).map(([name, value]) => `export const ${name} = ${JSON.stringify(value)}`),
   ]
   const url = `data:text/javascript,${encodeURIComponent(code.join('\n'))}`
-  // Node.js 22.15 or newer. Before it, such a config needs Vitest.
+  // Windows also starts with a Node.js older than 22.15. Then such a config needs Vitest.
   Module.registerHooks?.({ resolve: (name, context, next) => (name === 'vitest/config' ? { url, shortCircuit: true } : next(name, context)) })
   // Vite looks for the package before Node.js asks here, and warns that it is missing.
   const { warn } = console

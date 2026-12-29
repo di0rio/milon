@@ -69,6 +69,8 @@ pub enum Order<'a> {
         ids: &'a [String],
     },
     Cancel,
+    /// Leave the debugger and end.
+    Close,
     SavePackages,
     /// For the processes that read the config again, `coverage.mjs` and `logs.mjs`.
     Prepare {

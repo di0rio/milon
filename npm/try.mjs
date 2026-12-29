@@ -48,7 +48,7 @@ if (!windows) {
   // The terminal sends it to the whole group, so also to npx and to the script of the package.
   await interrupt('Ctrl-C', 'npx', ['milon'], child => -child.pid)
   // Docker and other programs send it only to the process that they started.
-  if (process.execve) await interrupt('SIGINT for one process', process.execPath, ['node_modules/milon-cli/bin/milon.js'], child => child.pid)
+  await interrupt('SIGINT for one process', process.execPath, ['node_modules/milon-cli/bin/milon.js'], child => child.pid)
 }
 rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
 

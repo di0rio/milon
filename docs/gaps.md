@@ -31,11 +31,12 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 ## Missing
 
 - `toBeFasterThan` and `toBeSlowerThan`, which only make sense in benchmarks.
-- Without the package `vitest`: `vitest/config` inside a test file, and in a config with Node.js older than 22.15. Coverage needs `@vitest/coverage-v8`, because its Istanbul libraries make the report.
+- Without the package `vitest`: `vitest/config` inside a test file. Coverage needs `@vitest/coverage-v8`, because its Istanbul libraries make the report.
 - Reporters of Vitest. milon writes JUnit, its own text, and a summary of its own in GitHub Actions. That one does not count the retries of a flaky test, and does not read the other options of `jobSummary`: `title`, `outputPath` and `fileLinks`.
 
 ## Different, and seldom noticed
 
+- With `--inspect-brk`, milon keeps the debugger for all files, and Vitest closes it after each one. When a file needs another process, such as one with another environment, the connection is lost, and the debugger has to attach again.
 - A test with a limit of a few milliseconds can fail more often than in Vitest when all files run, because the processors are busy. `--max-workers` with a lower number helps.
 - Type tests run at the same time as the others, and Vitest runs them last. So `--bail` does not leave them out, and a coverage report is also written when only a type test failed. The exit code is the same.
 - A cleanup that fails in a fixture of the worker fails the run. Vitest can lose that error.
