@@ -906,4 +906,176 @@ second line
   + 1
 ────────────────────────────────────────────────────────────
 esc back   tab rerun                                   ↑↓ 0%";
+
+    use proptest::prelude::*;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    /// Names with letters of two columns, of none, and with characters that move the cursor.
+    fn name() -> impl Strategy<Value = String> {
+        let part = prop::sample::select(vec![
+            "a",
+            "/",
+            "src",
+            ".test.ts",
+            " ",
+            "日本",
+            "e\u{301}",
+            "👩‍👩‍👧",
+            "\t",
+            "\n",
+            "\u{1b}[31m",
+            "\r",
+            "\u{200b}",
+            "loooooooooooong",
+        ]);
+        prop::collection::vec(part, 0..6).prop_map(|it| it.concat())
+    }
+
+    #[derive(Debug, Clone)]
+    enum Step {
+        Event(Event),
+        Key(KeyCode),
+        Stuck,
+    }
+
+    fn step() -> impl Strategy<Value = Step> {
+        let status = || prop::sample::select(vec![Status::Passed, Status::Failed, Status::Skipped]);
+        // Few files, so that events meet.
+        let file = || {
+            (0..3usize, any::<bool>()).prop_map(|(at, project)| FileId {
+                path: ["a.test.ts", "src/日本/b.test.ts", "c"][at].into(),
+                project: project.then(|| "p".into()),
+            })
+        };
+        let error = || {
+            (name(), prop::option::of(name())).prop_map(|(message, diff)| TestError {
+                name: "Error".into(),
+                message,
+                diff,
+                stack: vec![],
+            })
+        };
+        let event = prop_oneof![
+            (
+                prop::collection::vec(file(), 0..3),
+                any::<bool>(),
+                any::<bool>()
+            )
+                .prop_map(|(files, complete, joins)| Event::RunStarted {
+                    files,
+                    complete,
+                    joins
+                }),
+            file().prop_map(|file| Event::FileStarted { file }),
+            (file(), name(), status(), error(), any::<bool>()).prop_map(
+                |(file, name, status, error, flaky)| Event::TestFinished {
+                    file,
+                    test: TestReport {
+                        id: name.clone(),
+                        path: vec![name],
+                        status,
+                        flaky,
+                        errors: vec![error],
+                        ..TestReport::default()
+                    },
+                }
+            ),
+            (file(), status(), prop::collection::vec(error(), 0..2)).prop_map(
+                |(file, status, errors)| Event::FileFinished {
+                    file,
+                    status,
+                    errors,
+                    timings: Timings::default(),
+                    obsolete: vec![],
+                }
+            ),
+            (name(), prop::option::of(file())).prop_map(|(text, file)| Event::Log {
+                stream: milon_protocol::Stream::Stdout,
+                text,
+                file,
+            }),
+            file().prop_map(|file| Event::FileInterrupted { file }),
+            file().prop_map(|file| Event::FileRemoved { path: file.path }),
+            (prop::option::of(name()), error()).prop_map(|(path, error)| Event::RunFinished {
+                outcome: Outcome::Failed,
+                duration_ms: 5.0,
+                errors: vec![UnhandledError { path, error }],
+            }),
+        ];
+        let key = prop::sample::select(vec![
+            KeyCode::Up,
+            KeyCode::Down,
+            KeyCode::PageUp,
+            KeyCode::PageDown,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::Enter,
+            KeyCode::Esc,
+            KeyCode::Tab,
+            KeyCode::Backspace,
+            KeyCode::Char('/'),
+            KeyCode::Char('s'),
+            KeyCode::Char('o'),
+            KeyCode::Char('a'),
+            KeyCode::Char('日'),
+            KeyCode::Char(' '),
+        ]);
+        prop_oneof![
+            4 => event.prop_map(Step::Event),
+            4 => key.prop_map(Step::Key),
+            1 => Just(Step::Stuck),
+        ]
+    }
+
+    proptest! {
+        /// A panic here would leave the terminal of the user broken.
+        #[test]
+        fn nothing_that_happens_breaks_the_drawing(
+            steps in prop::collection::vec(step(), 0..25),
+            width in 1u16..90,
+            height in 1u16..20,
+        ) {
+            let theme = Theme::new(Background::Dark, Colors::None);
+            let running_for = HashMap::new();
+            let context = Context {
+                theme: &theme,
+                root: Path::new("."),
+                elapsed: Duration::ZERO,
+                running_for: &running_for,
+            };
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            let mut app = App::default();
+            for step in steps {
+                match step {
+                    Step::Event(event) => drop(app.on_event(event)),
+                    Step::Key(code) => drop(app.on_key(KeyEvent::new(code, KeyModifiers::NONE))),
+                    Step::Stuck => app.on_forced_stop(),
+                }
+                terminal.draw(|frame| {
+                    if app.screen == crate::app::Screen::List {
+                        list(frame, &app, &context);
+                    } else {
+                        app.scroll = reading(frame, &app, &context);
+                    }
+                }).unwrap();
+                let shown: String = terminal.backend().buffer().content().iter().map(|cell| cell.symbol()).collect();
+                prop_assert!(!shown.contains('\u{1b}') && !shown.contains('\r'), "{shown:?}");
+                let rows = app.rows();
+                prop_assert!(rows.is_empty() || app.selected_index(&rows) < rows.len());
+            }
+        }
+
+        #[test]
+        fn a_wrapped_line_loses_nothing_and_fits(text in name(), width in 2usize..20) {
+            let lines = wrap(&Line::from(text.clone()), width);
+            for line in &lines {
+                prop_assert!(line.width() <= width, "{line:?}");
+            }
+            let kept = |text: &str| text.chars().filter(|it| !it.is_control() && !it.is_whitespace() && *it != '\u{200b}').collect::<String>();
+            let all: String = lines.iter().map(Line::to_string).collect();
+            prop_assert_eq!(kept(&all), kept(&text));
+        }
+    }
 }

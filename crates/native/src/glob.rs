@@ -395,7 +395,10 @@ impl Matcher {
 
 /// The opposite of `relative`: no `..` stays in the path.
 pub fn join(mut base: &Path, mut path: &str) -> PathBuf {
-    while let Some(rest) = path.strip_prefix("..") {
+    // Only the whole name goes up. A folder can be called `..a`.
+    while let Some(rest) = path.strip_prefix("..")
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
         base = base.parent().unwrap_or(base);
         path = rest.trim_start_matches('/');
     }
@@ -778,5 +781,36 @@ process.stdin.on('data', data => (text += data)).on('end', () => {
     #[test]
     fn relative_paths_can_leave_the_base() {
         assert_eq!(relative(Path::new("/a/b"), Path::new("/a/c/d")), "../c/d");
+    }
+
+    fn folders() -> impl proptest::strategy::Strategy<Value = PathBuf> {
+        use proptest::prelude::*;
+        let name = prop::sample::select(vec!["a", "b", "..a", "a b", ".b", "é", "[id]"]);
+        let start = if cfg!(windows) { "C:/" } else { "/" };
+        prop::collection::vec(name, 0..5)
+            .prop_map(move |parts| PathBuf::from(start.to_owned() + &parts.join("/")))
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn join_is_the_way_back_from_relative(base in folders(), path in folders()) {
+            let back = join(&base, &relative(&base, &path));
+            proptest::prop_assert_eq!(back.components().collect::<PathBuf>(), path.components().collect::<PathBuf>());
+        }
+
+        #[test]
+        fn a_glob_seen_from_a_folder_stays_the_same_the_second_time(
+            dir in folders(),
+            parts in proptest::collection::vec(proptest::sample::select(vec!["a", "*", "**", "..", ".", "", "{a,b}"]), 1..6),
+        ) {
+            let once = from_dir(&dir, &parts.join("/"));
+            proptest::prop_assert_eq!(from_dir(&dir, &once), once);
+        }
+
+        #[test]
+        fn no_text_is_a_glob_that_panics(glob in proptest::collection::vec(proptest::prelude::any::<char>(), 0..10)) {
+            let glob = String::from_iter(glob);
+            let _ = Matcher::new(Path::new("/a"), &[glob.clone()], &[glob], &[]);
+        }
     }
 }

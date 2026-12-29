@@ -1867,3 +1867,106 @@ impl Session {
         self.start(plan, false, false)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn planned(path: &str, project: Option<&str>) -> Planned {
+        Planned {
+            file: FileId {
+                path: path.into(),
+                project: project.map(str::to_owned),
+            },
+            path: path.into(),
+            kind: (0, "node".into()),
+            options: None,
+            tags: vec![],
+        }
+    }
+
+    fn shard(plan: &[Planned], index: usize, count: usize) -> Vec<FileId> {
+        let mut part = plan.to_vec();
+        take_shard(&mut part, Shard { index, count });
+        part.into_iter().map(|it| it.file).collect()
+    }
+
+    /// `docs/invariants.md` proves it for any numbers. This checks that the code says the same.
+    #[test]
+    fn shards_hold_every_file_once_and_differ_by_one_file() {
+        let plan: Vec<_> = (0..40)
+            .map(|it| planned(&format!("{it}.ts"), None))
+            .collect();
+        for files in 0..=plan.len() {
+            for count in 1..45 {
+                let parts: Vec<_> = (1..=count)
+                    .map(|index| shard(&plan[..files], index, count))
+                    .collect();
+                let sizes = parts.iter().map(Vec::len);
+                let (least, most) = (sizes.clone().min().unwrap(), sizes.max().unwrap());
+                assert!(most - least <= 1, "{files} files in {count} parts");
+                let mut all: Vec<_> = parts.into_iter().flatten().collect();
+                assert_eq!(all.len(), files);
+                all.sort();
+                all.dedup();
+                assert_eq!(all.len(), files);
+            }
+        }
+    }
+
+    /// When one part runs in Vitest and another does not, no file may be lost between them.
+    #[test]
+    fn vitest_takes_the_same_shards() {
+        let names = ["a.ts", "src/b.ts", "\u{ff41}.ts", "\u{1f600}.ts", "é.ts"];
+        let projects = [
+            None,
+            Some("a"),
+            Some("a b"),
+            Some("\u{ff41}"),
+            Some("\u{1f600}"),
+        ];
+        let plan: Vec<_> = names
+            .iter()
+            .flat_map(|name| projects.map(|project| planned(name, project)))
+            .collect();
+        let adapter = include_str!("../../core/src/vitest_adapter.mjs");
+        let (_, code) = adapter.split_once("function takeShard").unwrap();
+        let (code, _) = code.split_once("\n}\n").unwrap();
+        let script = format!(
+            "const {{ createHash }} = require('node:crypto')
+const toPath = path => path
+let shard
+function takeShard{code}
+}}
+const files = JSON.parse(process.argv[1]).map(({{ path, project }}) => ({{ moduleId: path, project: {{ name: project ?? '' }} }}))
+const all = []
+for (let count = 1; count < 8; count++) for (let index = 1; index <= count; index++) {{
+  shard = {{ index, count }}
+  all.push(takeShard(files).map(({{ moduleId, project }}) => (project.name ? {{ path: moduleId, project: project.name }} : {{ path: moduleId }})))
+}}
+console.log(JSON.stringify(all))"
+        );
+        let files: Vec<_> = plan.iter().map(|it| &it.file).collect();
+        let output = std::process::Command::new("node")
+            .args(["-e", &script, &serde_json::to_string(&files).unwrap()])
+            .output()
+            .unwrap();
+        let theirs: Vec<Vec<FileId>> = serde_json::from_slice(&output.stdout).unwrap();
+        let ours: Vec<_> = (1..8)
+            .flat_map(|count| (1..=count).map(move |index| (index, count)))
+            .map(|(index, count)| shard(&plan, index, count))
+            .collect();
+        assert_eq!(ours, theirs);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_mixed_order_holds_every_file_once(files in 0..200usize, seed in 0u32..u32::MAX) {
+            let mut plan: Vec<_> = (0..files).map(|it| planned(&format!("{it:03}"), None)).collect();
+            shuffle(&mut plan, f64::from(seed));
+            let mut names: Vec<_> = plan.into_iter().map(|it| it.path).collect();
+            names.sort();
+            proptest::prop_assert_eq!(names, (0..files).map(|it| format!("{it:03}")).collect::<Vec<_>>());
+        }
+    }
+}

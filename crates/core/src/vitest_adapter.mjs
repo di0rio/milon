@@ -376,7 +376,8 @@ function takeShard(specifications) {
   const key = spec => [createHash('sha1').update(`/${toPath(spec.moduleId)}`).digest('hex'), spec.project.name || '']
   const sorted = specifications
     .map(spec => ({ spec, key: key(spec).join(' ') }))
-    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    // By bytes, as Rust does it. The order of JavaScript differs for some letters.
+    .sort((a, b) => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key)))
     .map(({ spec }) => spec)
   const size = Math.floor(sorted.length / shard.count)
   const larger = sorted.length % shard.count
