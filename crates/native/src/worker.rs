@@ -195,6 +195,7 @@ pub struct Worker {
 
 /// What runs the test files, and the parts that it imports.
 pub const RUNNER: &[(&str, &str)] = &[
+    ("start.mjs", include_str!("start.mjs")),
     ("worker.mjs", include_str!("worker.mjs")),
     ("runtime/automock.mjs", include_str!("runtime/automock.mjs")),
     ("runtime/chai.mjs", include_str!("runtime/chai.mjs")),
