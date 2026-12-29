@@ -32,7 +32,8 @@ milon never paints a background, so it fits any editor theme. `muted`, `passed` 
 - 2 columns between columns, 1 empty line between groups.
 - Content is at most 100 columns wide. Under 60 columns, rows drop the duration.
 - The live area is at most 12 rows and shrinks with the panel, so earlier output stays in sight.
-- No boxes. One line above the input is the only border.
+- From 100 x 30 on, the view fills the terminal: 1 empty cell around it, the list on the left (44 to 80 columns) and the selected result on the right (up to 100).
+- No boxes. One line above the input is the only border, and in the large view one more between the list and the result.
 
 ## Interaction
 
@@ -42,7 +43,8 @@ milon never paints a background, so it fits any editor theme. `muted`, `passed` 
 | Focus | The input always has it. Arrows move the selection at the same time |
 | Running | The mark changes. The row keeps its width |
 | Disabled | `muted`, with the reason next to it |
-| Full screen | Only to read a failure. Esc goes back to the same row |
+| Reading | Enter opens the whole result. Esc goes back to the same row |
+| Large view | The result follows the selection. A line under the header shows how many files failed and passed |
 
 There is no hover or pressed state: the mouse is not needed.
 

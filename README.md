@@ -23,6 +23,10 @@ Rust engine · 1.2x to 4.6x faster than `vitest run` in the projects we measured
 
 milon shows your tests in the terminal panel of Cursor, VS Code or Zed. It takes a few lines at the bottom, puts what broke at the top of the list, and opens the diff when you press Enter.
 
+In a terminal of 100 x 30 or more, it fills the window and shows the selected result next to the list. What was there comes back when you leave.
+
+<img src=".github/assets/milon-full-screen.webp" alt="milon in a large terminal: the list on the left, and the failure of the selected file on the right with its source line and diff" width="100%">
+
 Its engine is written in Rust and has its own `vi`, `expect`, mocks, snapshots and coverage report, made to give the same results as Vitest 4.1 and 5. Your tests and config stay as they are. It needs Node.js 22.12 or newer and the Vite of your project.
 
 Personal, open-source project (MIT, see [LICENSE](LICENSE)). milon is not affiliated with the Vitest team.

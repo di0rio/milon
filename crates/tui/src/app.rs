@@ -20,6 +20,8 @@ pub struct App {
     command: usize,
     /// What a replaced engine must run, so that it knows which files to watch.
     after_restart: Option<Vec<FileId>>,
+    /// The last warning, for the view that covers the terminal history.
+    pub note: Option<String>,
     /// First visible line of a full screen view. The view clamps it to its content.
     pub scroll: usize,
 }
@@ -346,7 +348,7 @@ impl App {
             .unwrap_or(0)
     }
 
-    fn selected_key(&self) -> Option<Key> {
+    pub fn selected_key(&self) -> Option<Key> {
         let mut rows = self.rows();
         let index = self.selected_index(&rows);
         (index < rows.len()).then(|| rows.swap_remove(index))

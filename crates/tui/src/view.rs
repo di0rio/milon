@@ -9,13 +9,13 @@ use milon_core::{
 use milon_protocol::{FileId, Location, Status, TestError, TestReport, UnhandledError};
 use ratatui::{
     Frame,
-    layout::Position,
+    layout::{Margin, Position},
     style::Style,
     text::{Line, Span},
 };
 
 use crate::{
-    app::{App, Key, Screen, summary, test_name},
+    app::{Action, App, Key, Screen, summary, test_name},
     theme::{Theme, mark, space},
 };
 
@@ -56,6 +56,148 @@ pub fn list(frame: &mut Frame, app: &App, context: &Context) {
     let room = usize::from(area.height).saturating_sub(CHROME).max(1);
 
     let mut lines = vec![header(app, context), Line::default()];
+    let (results, position) = results(app, context, width, room);
+    lines.extend(results);
+
+    lines.push(Line::styled("─".repeat(width), t.line));
+    let input_row = lines.len() as u16;
+    lines.push(input(app, t, width));
+    lines.push(footer(app, t, position, width));
+
+    for (y, line) in (area.y..area.bottom()).zip(&lines) {
+        frame.buffer_mut().set_line(area.x, y, line, area.width);
+    }
+    place_cursor(frame, app, area.x, area.y + input_row, width);
+}
+
+/// Whether `wide` has the room it needs.
+pub fn is_wide(columns: u16, rows: u16) -> bool {
+    columns >= space::WIDE.0 && rows >= space::WIDE.1
+}
+
+/// The list for a large terminal, with the selected result next to it.
+pub fn wide(frame: &mut Frame, app: &App, context: &Context) {
+    const DIVIDER: u16 = 3;
+    let t = context.theme;
+    let mut area = frame.area().inner(Margin::new(1, 1));
+    let (least, most) = space::LIST_WIDTH;
+    area.width = area.width.min(most + DIVIDER + space::MAX_WIDTH);
+    // The result gets its lines first, then the list its durations, then both grow.
+    let left = area.width.saturating_sub(DIVIDER + space::COMPACT_WIDTH);
+    let left = left
+        .clamp(least, space::COMPACT_WIDTH)
+        .max(area.width.saturating_sub(DIVIDER + space::MAX_WIDTH))
+        .min(most);
+    let right = area.width.saturating_sub(left + DIVIDER);
+    let width = usize::from(area.width);
+
+    let project = context.root.canonicalize().ok();
+    let project = project.as_deref().and_then(Path::file_name);
+    let project = project.map_or("".into(), |name| name.to_string_lossy());
+    let mut top = vec![
+        spread(
+            header(app, context),
+            Span::styled(fit(&project, width / 3), t.muted),
+            width,
+        ),
+        progress(app, t, width),
+    ];
+    if let Some(note) = &app.note {
+        top.push(Line::styled(fit(note, width), t.muted));
+    }
+    top.push(Line::default());
+
+    // Below the results: rule, input, hint.
+    let start = area.y + top.len() as u16;
+    let end = area.bottom().saturating_sub(3).max(start);
+    let room = usize::from(end - start);
+    let (results, position) = results(app, context, usize::from(left), room.max(1));
+    let preview = preview(app, context, usize::from(right), room);
+    let bottom = [
+        Line::styled("─".repeat(width), t.line),
+        input(app, t, width),
+        footer(app, t, position, width),
+    ];
+
+    let bounds = area;
+    let mut put = |x: u16, y: u16, line: &Line, width: u16| {
+        if bounds.contains(Position::new(x, y)) {
+            frame.buffer_mut().set_line(x, y, line, width);
+        }
+    };
+    for (y, line) in (area.y..).zip(&top) {
+        put(area.x, y, line, area.width);
+    }
+    for (y, line) in (start..end).zip(&results) {
+        put(area.x, y, line, left);
+    }
+    for (y, line) in (start..end).zip(&preview) {
+        put(area.x + left + DIVIDER, y, line, right);
+    }
+    for y in start..end {
+        put(area.x + left + 1, y, &Line::styled("│", t.line), 1);
+    }
+    for (y, line) in (end..).zip(&bottom) {
+        put(area.x, y, line, area.width);
+    }
+    place_cursor(frame, app, area.x, end + 1, width);
+}
+
+/// What Enter would show for the selected row, as far as it fits.
+fn preview<'a>(app: &App, context: &Context, width: usize, room: usize) -> Vec<Line<'a>> {
+    let t = context.theme;
+    let content = match app.commands() {
+        Some(commands) => match commands.get(app.selected_command()).map(|it| it.2) {
+            Some(Action::Slowest) => slowest(app, t, width),
+            Some(Action::Output) => output(app, t),
+            _ => vec![],
+        },
+        None => app
+            .selected_key()
+            .map_or(vec![], |key| detail(app, context, &key)),
+    };
+    let mut lines: Vec<_> = content.iter().flat_map(|line| wrap(line, width)).collect();
+    if lines.len() > room {
+        lines.truncate(room.saturating_sub(2));
+        let text = fit("There is more. Press Enter to read it all.", width);
+        lines.extend([Line::default(), Line::styled(text, t.muted)]);
+    }
+    lines
+}
+
+/// How many files are done, and how they ended. The header says the same in words.
+fn progress<'a>(app: &App, t: &Theme, width: usize) -> Line<'a> {
+    let ended = |status| {
+        let files = app.run.files.iter();
+        files
+            .filter(|(id, file)| app.phase(id, file) == FilePhase::Finished(status))
+            .count()
+    };
+    let total = app.run.files.len().max(1);
+    let (mut files, mut used) = (0, 0);
+    let mut spans = vec![];
+    for (status, style) in [
+        (Status::Failed, t.failed),
+        (Status::Passed, t.passed),
+        (Status::Skipped, t.muted),
+    ] {
+        let count = ended(status);
+        files += count;
+        // One failure in a thousand files still shows.
+        let end = (files * width / total)
+            .max(used + usize::from(count > 0))
+            .min(width);
+        spans.push(Span::styled("━".repeat(end - used), style));
+        used = end;
+    }
+    spans.push(Span::styled("─".repeat(width - used), t.line));
+    Line::from(spans)
+}
+
+/// The rows of the list, or the commands, and which one of how many is selected.
+fn results<'a>(app: &App, context: &Context, width: usize, room: usize) -> (Vec<Line<'a>>, String) {
+    let t = context.theme;
+    let mut lines = vec![];
     let mut position = String::new();
     if let Some(commands) = app.commands() {
         let selected = app.selected_command();
@@ -83,25 +225,22 @@ pub fn list(frame: &mut Frame, app: &App, context: &Context) {
             position = format!("{} of {}", selected + 1, rows.len());
         }
     }
+    (lines, position)
+}
 
-    lines.push(Line::styled("─".repeat(width), t.line));
-    let input_row = lines.len() as u16;
-    lines.push(input(app, t, width));
-    lines.push(spread(
+fn footer<'a>(app: &App, t: &Theme, position: String, width: usize) -> Line<'a> {
+    spread(
         Span::styled(format!("  {}", hint(app, width)), t.muted),
         Span::styled(position, t.muted),
         width,
-    ));
+    )
+}
 
-    for (y, line) in (area.y..area.bottom()).zip(&lines) {
-        frame.buffer_mut().set_line(area.x, y, line, area.width);
-    }
+/// `row` is the one of the input.
+fn place_cursor(frame: &mut Frame, app: &App, x: u16, row: u16, width: usize) {
     let typed = Span::raw(visible_query(app, width)).width() as u16;
-    if area.y + input_row < area.bottom() {
-        frame.set_cursor_position(Position::new(
-            area.x + 2 * space::GUTTER + typed,
-            area.y + input_row,
-        ));
+    if row < frame.area().bottom() {
+        frame.set_cursor_position(Position::new(x + 2 * space::GUTTER + typed, row));
     }
 }
 
@@ -787,6 +926,15 @@ mod tests {
 
     /// What a terminal of 60 x 12 shows.
     fn drawn(app: &App, elapsed: Duration, draw: impl Fn(&mut Frame, &App, &Context)) -> String {
+        drawn_in((60, 12), app, elapsed, draw)
+    }
+
+    fn drawn_in(
+        (columns, rows): (u16, u16),
+        app: &App,
+        elapsed: Duration,
+        draw: impl Fn(&mut Frame, &App, &Context),
+    ) -> String {
         let theme = Theme::new(Background::Dark, Colors::None);
         let running_for = HashMap::new();
         let context = Context {
@@ -795,12 +943,12 @@ mod tests {
             elapsed,
             running_for: &running_for,
         };
-        let backend = ratatui::backend::TestBackend::new(60, 12);
+        let backend = ratatui::backend::TestBackend::new(columns, rows);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|frame| draw(frame, app, &context)).unwrap();
         let buffer = terminal.backend().buffer();
-        let rows = (0..12).map(|y| {
-            let row: String = (0..60).map(|x| buffer[(x, y)].symbol()).collect();
+        let rows = (0..rows).map(|y| {
+            let row: String = (0..columns).map(|x| buffer[(x, y)].symbol()).collect();
             row.trim_end().to_owned()
         });
         rows.collect::<Vec<_>>().join("\n")
@@ -880,6 +1028,39 @@ mod tests {
         assert_eq!(shown, DETAIL, "\n{shown}");
     }
 
+    #[test]
+    fn a_large_terminal_shows_the_result_next_to_the_list() {
+        let mut app = half_done();
+        app.note = Some("The type tests run with Vitest's own engine.".into());
+        let shown = drawn_in((126, 18), &app, Duration::ZERO, wide);
+        assert_eq!(shown, WIDE, "\n{shown}");
+    }
+
+    #[test]
+    fn a_long_result_says_that_there_is_more() {
+        let app = half_done();
+        let shown = drawn_in((100, 12), &app, Duration::ZERO, wide);
+        assert!(shown.contains("There is more. Press Enter"), "{shown}");
+    }
+
+    const WIDE: &str = "
+ ◐ 2 of 4 files  1 failed  1 passed  0ms                                                                                  tui
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━──────────────────────────────────────────────────────────────
+ The type tests run with Vitest's own engine.
+
+ ▌ ✗ src/b.test.ts                            1 test     12ms │ src/b.test.ts
+     ✗ cart > adds up  expected 1 to be 2                     │ tests 12ms
+   ◐ src/c.test.ts                                            │
+   · src/d.test.ts                                            │ ✗ cart > adds
+   ✓ src/a.test.ts                            1 test     12ms │ up  12ms
+                                                              │ AssertionError: expected 1  to be 2
+                                                              │ second line
+                                                              │
+                                                              │ There is more. Press Enter to read it all.
+ ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+   › type to filter, / for commands
+   enter open   tab rerun   ↑↓ move   ctrl-c quit
+";
     const LIST: &str = "\
 ◐ 2 of 4 files  1 failed  1 passed  0ms
 
@@ -1033,8 +1214,8 @@ esc back   tab rerun                                   ↑↓ 0%";
         #[test]
         fn nothing_that_happens_breaks_the_drawing(
             steps in prop::collection::vec(step(), 0..25),
-            width in 1u16..90,
-            height in 1u16..20,
+            width in 1u16..200,
+            height in 1u16..45,
         ) {
             let theme = Theme::new(Background::Dark, Colors::None);
             let running_for = HashMap::new();
@@ -1053,6 +1234,7 @@ esc back   tab rerun                                   ↑↓ 0%";
                     Step::Key(code) => drop(app.on_key(KeyEvent::new(code, KeyModifiers::NONE))),
                     Step::Stuck => app.on_forced_stop(),
                 }
+                terminal.draw(|frame| wide(frame, &app, &context)).unwrap();
                 terminal.draw(|frame| {
                     if app.screen == crate::app::Screen::List {
                         list(frame, &app, &context);

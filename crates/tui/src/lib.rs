@@ -80,6 +80,7 @@ pub async fn run(
         run_started: Instant::now(),
         file_started: HashMap::new(),
         stop_by: None,
+        closing: false,
     };
     let result = session.run(engine, start).await;
     session.close();
@@ -123,7 +124,7 @@ fn inline(height: u16) -> TerminalOptions {
 struct Session<'a> {
     terminal: DefaultTerminal,
     height: u16,
-    /// Present while a full screen view is open.
+    /// Present while a view covers the whole terminal.
     reader: Option<DefaultTerminal>,
     /// Lines for the terminal history. They wait while a full screen view covers it.
     history: Vec<Line<'static>>,
@@ -134,6 +135,8 @@ struct Session<'a> {
     file_started: HashMap<FileId, Instant>,
     /// When to replace the engine, if the current run is still not over.
     stop_by: Option<Instant>,
+    /// What is drawn now stays in the terminal.
+    closing: bool,
 }
 
 impl Session<'_> {
@@ -199,9 +202,11 @@ impl Session<'_> {
                     // its last output, which explains why.
                     let _ = engine.send(&command).await;
                 }
-                Some(Effect::Warn(message)) => self
-                    .history
-                    .push(Line::styled(format!("- {message}"), self.theme.muted)),
+                Some(Effect::Warn(message)) => {
+                    let line = Line::styled(format!("- {message}"), self.theme.muted);
+                    self.history.push(line);
+                    self.app.note = Some(message);
+                }
                 Some(Effect::Fail(message)) => return Err(message),
                 Some(quit @ (Effect::Quit | Effect::Interrupt)) => {
                     interrupted |= quit == Effect::Interrupt;
@@ -222,7 +227,10 @@ impl Session<'_> {
         match &event {
             Event::RunFinished { .. } => self.stop_by = None,
             Event::RunStarted { .. } => {
-                self.remember_outcome();
+                // A long session would leave hundreds of them at the end.
+                if !self.is_wide() {
+                    self.remember_outcome();
+                }
                 self.run_started = Instant::now();
                 self.file_started.clear();
             }
@@ -240,7 +248,8 @@ impl Session<'_> {
         if !has_room() {
             return Ok(());
         }
-        if self.app.screen == Screen::List {
+        let wide = self.app.screen == Screen::List && self.is_wide();
+        if self.app.screen == Screen::List && !wide {
             self.close_reader()?;
             // Ratatui cannot change the height of an inline viewport, so a new one takes
             // its place. Editor panels often start small and grow.
@@ -274,6 +283,9 @@ impl Session<'_> {
         };
         let app = &mut self.app;
         match &mut self.reader {
+            Some(reader) if wide => {
+                reader.draw(|frame| view::wide(frame, app, &context))?;
+            }
             Some(reader) => {
                 let mut last = 0;
                 reader.draw(|frame| last = view::reading(frame, app, &context))?;
@@ -285,6 +297,11 @@ impl Session<'_> {
             }
         }
         Ok(())
+    }
+
+    fn is_wide(&self) -> bool {
+        let size = ratatui::crossterm::terminal::size();
+        !self.closing && size.is_ok_and(|(columns, rows)| view::is_wide(columns, rows))
     }
 
     fn close_reader(&mut self) -> io::Result<()> {
@@ -322,6 +339,7 @@ impl Session<'_> {
 
     /// Leaves the history and removes the live area. Nothing useful can be done on errors.
     fn close(mut self) {
+        self.closing = true;
         self.remember_outcome();
         self.app.screen = Screen::List;
         // Before the cursor is placed, and even when `draw` cannot.
