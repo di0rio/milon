@@ -298,4 +298,137 @@ mod tests {
     fn marked_garbage_is_an_error() {
         assert!(decode_event("\u{1e}{nope").unwrap().is_err());
     }
+
+    use proptest::prelude::*;
+
+    fn text() -> impl Strategy<Value = String> {
+        prop::collection::vec(any::<char>(), 0..12).prop_map(String::from_iter)
+    }
+
+    fn location() -> impl Strategy<Value = Location> {
+        (text(), any::<u32>(), any::<u32>()).prop_map(|(path, line, column)| Location {
+            path,
+            line,
+            column,
+        })
+    }
+
+    fn error() -> impl Strategy<Value = TestError> {
+        let stack = prop::collection::vec(location(), 0..3);
+        (text(), text(), prop::option::of(text()), stack).prop_map(
+            |(name, message, diff, stack)| TestError {
+                name,
+                message,
+                diff,
+                stack,
+            },
+        )
+    }
+
+    fn event() -> impl Strategy<Value = Event> {
+        let file = || {
+            (text(), prop::option::of(text())).prop_map(|(path, project)| FileId { path, project })
+        };
+        let status = || prop::sample::select(vec![Status::Passed, Status::Failed, Status::Skipped]);
+        let time = || (0u32..100_000_000).prop_map(|it| f64::from(it) / 1000.0);
+        let test = (
+            (
+                text(),
+                prop::collection::vec(text(), 0..3),
+                status(),
+                time(),
+                any::<bool>(),
+            ),
+            prop::collection::vec(error(), 0..2),
+            prop::sample::select(vec![Kind::Usual, Kind::Todo, Kind::ExpectedFailure]),
+            prop::option::of(text()),
+            prop::collection::vec((text(), text(), prop::option::of(location())), 0..2),
+        )
+            .prop_map(
+                |((id, path, status, duration_ms, flaky), errors, kind, note, notes)| {
+                    let annotations = notes.into_iter();
+                    let annotations =
+                        annotations.map(|(kind, message, at)| Annotation { kind, message, at });
+                    TestReport {
+                        id,
+                        path,
+                        status,
+                        duration_ms,
+                        flaky,
+                        errors,
+                        kind,
+                        note,
+                        annotations: annotations.collect(),
+                    }
+                },
+            );
+        let unhandled = (prop::option::of(text()), error())
+            .prop_map(|(path, error)| UnhandledError { path, error });
+        prop_oneof![
+            (
+                prop::collection::vec(file(), 0..4),
+                any::<bool>(),
+                any::<bool>()
+            )
+                .prop_map(|(files, complete, joins)| Event::RunStarted {
+                    files,
+                    complete,
+                    joins
+                }),
+            file().prop_map(|file| Event::FileStarted { file }),
+            (file(), test).prop_map(|(file, test)| Event::TestFinished { file, test }),
+            (
+                file(),
+                status(),
+                prop::collection::vec(error(), 0..2),
+                time(),
+                prop::collection::vec(text(), 0..2)
+            )
+                .prop_map(|(file, status, errors, tests, obsolete)| {
+                    Event::FileFinished {
+                        file,
+                        status,
+                        errors,
+                        timings: Timings {
+                            tests,
+                            ..Timings::default()
+                        },
+                        obsolete,
+                    }
+                }),
+            (text(), prop::option::of(file()), any::<bool>()).prop_map(|(text, file, out)| {
+                Event::Log {
+                    stream: if out { Stream::Stdout } else { Stream::Stderr },
+                    text,
+                    file,
+                }
+            }),
+            (
+                prop::sample::select(vec![Outcome::Passed, Outcome::Failed, Outcome::Interrupted]),
+                time(),
+                prop::collection::vec(unhandled, 0..2),
+            )
+                .prop_map(|(outcome, duration_ms, errors)| Event::RunFinished {
+                    outcome,
+                    duration_ms,
+                    errors,
+                }),
+        ]
+    }
+
+    proptest! {
+        /// `milon merge` reads what `--save` wrote, one event for each line.
+        #[test]
+        fn an_event_is_one_line_and_comes_back_the_same(event in event()) {
+            let line = format!("{EVENT_MARKER}{}", serde_json::to_string(&event).unwrap());
+            prop_assert_eq!(line.lines().count(), 1);
+            prop_assert_eq!(decode_event(&line).unwrap().unwrap(), event);
+        }
+
+        #[test]
+        fn a_line_never_stops_the_reader(line in text()) {
+            let _ = decode_event(&line);
+            let _ = decode_event(&format!("{EVENT_MARKER}{line}"));
+        }
+    }
 }

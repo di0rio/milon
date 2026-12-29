@@ -218,8 +218,8 @@ fn seconds(milliseconds: f64) -> String {
 }
 
 fn attribute(text: &str) -> String {
-    // A reader turns plain line breaks into spaces here.
-    escape(text).replace('\n', "&#10;")
+    // A reader turns plain line breaks and tabs into spaces here.
+    escape(text).replace('\n', "&#10;").replace('\t', "&#9;")
 }
 
 fn escape(text: &str) -> String {
@@ -367,5 +367,64 @@ mod tests {
 </testsuites>
 "#
         );
+    }
+
+    /// Every day until the year 2400, against a calendar that only counts.
+    #[test]
+    fn every_day_has_its_date() {
+        let (mut year, mut month, mut day) = (1970, 1, 1);
+        for days in 0..157_054 {
+            let at = UNIX_EPOCH + std::time::Duration::from_secs(days * 86_400 + 86_399);
+            let expected = format!("{year:04}-{month:02}-{day:02}T23:59:59.000Z");
+            assert_eq!(timestamp(at), expected);
+            let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+            let length = match month {
+                2 => 28 + i32::from(leap),
+                4 | 6 | 9 | 11 => 30,
+                _ => 31,
+            };
+            day += 1;
+            if day > length {
+                (month, day) = (month + 1, 1);
+            }
+            if month > 12 {
+                (year, month) = (year + 1, 1);
+            }
+        }
+        assert_eq!((year, month, day), (2400, 1, 1));
+    }
+
+    proptest::proptest! {
+        /// One wrong character, and a CI cannot read the whole file.
+        #[test]
+        fn any_text_gives_a_report_that_can_be_read(
+            texts in proptest::collection::vec(proptest::collection::vec(proptest::prelude::any::<char>(), 0..12), 8)
+        ) {
+            let texts: Vec<_> = texts.into_iter().map(String::from_iter).collect();
+            let [path, name, kind, message, diff, note, log, group]: [String; 8] = texts.try_into().unwrap();
+            let error = TestError { name: kind.clone(), message: message.clone(), diff: Some(diff), stack: vec![] };
+            let mut state = RunState::default();
+            state.apply(&Event::Log { stream: Stream::Stdout, text: log, file: Some(id(&path)) });
+            state.apply(&Event::TestFinished {
+                file: id(&path),
+                test: TestReport {
+                    path: vec![group, name],
+                    status: Status::Failed,
+                    errors: vec![error.clone()],
+                    annotations: vec![Annotation { kind, message: note, at: None }],
+                    ..TestReport::default()
+                },
+            });
+            state.errors.push(milon_protocol::UnhandledError { path: Some(path.clone()), error });
+            let text = report(&state, r#"hostname="ci""#);
+            let document = roxmltree::Document::parse(&text);
+            proptest::prop_assert!(document.is_ok(), "{:?} {text}", document.err());
+            let document = document.unwrap();
+            let readable = |text: &str| text.chars().filter(|it| !it.is_control() && !matches!(it, '\u{fffe}' | '\u{ffff}')).collect::<String>();
+            let suite = document.descendants().find(|it| it.has_tag_name("testsuite")).unwrap();
+            proptest::prop_assert_eq!(readable(suite.attribute("name").unwrap()), readable(&path));
+            let failure = document.descendants().find(|it| it.has_tag_name("failure")).unwrap();
+            proptest::prop_assert_eq!(readable(failure.attribute("message").unwrap()), readable(&message));
+        }
     }
 }

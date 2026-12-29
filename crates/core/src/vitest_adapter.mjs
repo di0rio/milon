@@ -75,6 +75,8 @@ const unfinished = new Set()
 /** The files that failed. Vitest can say `passed` when the compiler of the type tests runs again. */
 const broken = new Set()
 const reported = new Set()
+/** Shown when their file ended, before Vitest reported them. */
+const early = new Set()
 
 /** Logs that show up only when their test fails. */
 const quiet = new Map()
@@ -140,6 +142,24 @@ function withTypes(specifications) {
   return [...specifications.filter(({ pool }) => pool !== 'typescript'), ...[...typeTests.values()].filter(spec => checked.has(spec.project) && !isGone(spec))]
 }
 
+const inOrder = new WeakSet()
+
+/**
+ * The compiler can say that it starts and that it is done at once. Vitest then handles both at the
+ * same time, and loses results or the end of the run.
+ */
+function keepOrder(checker) {
+  if (!watch || !checker?._onWatcherRerun || inOrder.has(checker)) return
+  inOrder.add(checker)
+  const { _onWatcherRerun: start, prepareResults } = checker
+  let started
+  checker._onWatcherRerun = () => (started = start())
+  checker.prepareResults = async output => {
+    await started
+    return prepareResults.call(checker, output)
+  }
+}
+
 /** Nothing changed, so the compiler has nothing to say, and Vitest reports no file. */
 function repeatTypes() {
   for (const key of [...waiting]) {
@@ -159,6 +179,7 @@ const reporter = {
     unfinished.clear()
     broken.clear()
     reported.clear()
+    early.clear()
     quiet.clear()
     waiting.clear()
     if (watch) for (const { pool, project, moduleId } of specifications) if (pool === 'typescript') waiting.add(typeKey(project, moduleId))
@@ -178,6 +199,7 @@ const reporter = {
     complete = false
   },
   onTestModuleQueued(module) {
+    keepOrder(module.project.typechecker)
     // The compiler watches the files too, and Vitest does not announce the runs that it starts.
     if (!running) reporter.onTestRunStart([...typeTests.values()].filter(({ project }) => project.name === module.project.name))
     if (isGone(module)) return
@@ -185,7 +207,7 @@ const reporter = {
     emit({ type: 'file_started', file: fileId(module.project, module.moduleId) })
   },
   onTestCaseResult(test) {
-    if (isGone(test.module)) return
+    if (isGone(test.module) || early.delete(test.id)) return
     reported.add(test.id)
     if (test.result().state === 'failed') printQuiet(test.id)
     const { state, errors } = test.result()
@@ -217,9 +239,12 @@ const reporter = {
       emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
       return
     }
-    // A test can fail without running, such as `.only` in CI.
-    for (const test of module.children.allTests('failed')) {
-      if (!reported.has(test.id)) reporter.onTestCaseResult(test)
+    // A test can fail without running, such as `.only` in CI. And on a busy machine Vitest
+    // reports the end of a file before some of its tests, which come later.
+    for (const test of module.children.allTests()) {
+      if (reported.has(test.id) || test.result().state === 'pending') continue
+      reporter.onTestCaseResult(test)
+      early.add(test.id)
     }
     if (module.state() === 'failed') {
       broken.add(module.id)
@@ -376,7 +401,8 @@ function takeShard(specifications) {
   const key = spec => [createHash('sha1').update(`/${toPath(spec.moduleId)}`).digest('hex'), spec.project.name || '']
   const sorted = specifications
     .map(spec => ({ spec, key: key(spec).join(' ') }))
-    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    // By bytes, as Rust does it. The order of JavaScript differs for some letters.
+    .sort((a, b) => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key)))
     .map(({ spec }) => spec)
   const size = Math.floor(sorted.length / shard.count)
   const larger = sorted.length % shard.count

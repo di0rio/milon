@@ -1,6 +1,6 @@
 //! The state of a run, built only from events. No clock, no I/O.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use milon_protocol::{
     Event, FileId, Kind, Outcome, Status, Stream, TestError, TestReport, Timings, UnhandledError,
@@ -111,8 +111,14 @@ impl RunState {
                 timings,
                 obsolete,
             } => {
-                self.run_done += 1;
+                // The compiler of the type tests can report a file twice.
+                self.run_done = (self.run_done + 1).min(self.run_total);
                 let state = self.file(file);
+                // The compiler of the type tests can start again within a run. The last word counts.
+                let mut seen = HashSet::new();
+                state.tests.reverse();
+                state.tests.retain(|test| seen.insert(test.id.clone()));
+                state.tests.reverse();
                 state.phase = FilePhase::Finished(*status);
                 state.errors = errors.clone();
                 state.timings = *timings;

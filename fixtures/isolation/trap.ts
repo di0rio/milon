@@ -5,8 +5,8 @@ import dns from 'node:dns'
 import events from 'node:events'
 import Module from 'node:module'
 import zlib from 'node:zlib'
-import { Worker } from 'node:worker_threads'
 import { expect, it, vi } from 'vitest'
+import { holders } from './holders'
 
 const gen = Object.getPrototypeOf(function* () {}) as any
 const checks: Record<string, () => unknown> = {
@@ -51,14 +51,19 @@ const checks: Record<string, () => unknown> = {
   arrayProto: () => (Array.prototype as any).LEAK,
   stdoutListeners: () => process.stdout.listenerCount('resize') > 0,
   processListeners: () => process.listeners('unhandledRejection').some(l => String(l).includes('LEAK')),
+  everything: () => [...holders()].filter(([holder]) => Object.hasOwn(holder, 'MARK')).map(([, name]) => name).join(', '),
+  readOnly: () => !Object.getOwnPropertyDescriptor(Math, 'max')!.writable,
+  hidden: () => !Object.getOwnPropertyDescriptor(fs, 'readFileSync')!.enumerable,
+  prototype: () => Object.getPrototypeOf(Math) !== Object.prototype,
   mocked: async () => ((await import('node:os')) as any).LEAK,
 }
 for (const [name, check] of Object.entries(checks)) it(`clean ${name}`, async () => expect(await check()).toBeFalsy())
-it('port is free', async () => {
-  const server = http.createServer(() => {})
-  await new Promise<void>((ok, no) => server.on('error', no).listen(45871, ok))
-})
+it('says where it runs', () => { process.stdout.write(`PROCESS ${process.pid}\n`) })
 it('makes a mess', () => {
+  for (const holder of holders().keys()) if (Object.isExtensible(holder)) Object.defineProperty(holder, 'MARK', { value: true, configurable: true })
+  Object.defineProperty(Math, 'max', { writable: false })
+  Object.defineProperty(fs, 'readFileSync', { enumerable: false })
+  Object.setPrototypeOf(Math, { LEAK: true })
   const real = process.stdout.write.bind(process.stdout)
   process.stdout.write = function LEAK(...a: any) { return (real as any)(...a) } as any
   const realE = process.stderr.write.bind(process.stderr)
@@ -86,5 +91,4 @@ it('makes a mess', () => {
   vi.doMock('node:os', () => ({ LEAK: true }))
   vi.useFakeTimers()
   vi.setSystemTime(new Date(2000, 0, 1))
-  new Worker('setInterval(()=>{},1000)', { eval: true })
 })

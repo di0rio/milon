@@ -66,12 +66,14 @@ struct Side {
     gone: bool,
     /// How many runs the native engine and this one still have to finish.
     owed: [usize; 2],
+    /// Whether each of them said that a run started, and not yet that it ended.
+    running: [bool; 2],
     /// Whether some file runs in the current run, in each of them.
     has_files: [bool; 2],
     /// The run that both work on was announced.
     open: bool,
-    /// Which one ended first, and what it said.
-    ended: Option<(usize, Ended)>,
+    /// Which one ended first, whether it only failed because it had no file, and what it said.
+    ended: Option<(usize, bool, Ended)>,
 }
 
 impl Side {
@@ -85,6 +87,11 @@ impl Side {
             Event::RunStarted {
                 files, complete, ..
             } => {
+                // The compiler of the type tests starts runs by itself. An order that ends one
+                // gets a single end for both.
+                if std::mem::replace(&mut self.running[from], true) && self.owed[from] > 1 {
+                    self.owed[from] -= 1;
+                }
                 // Nobody asked for it, so a file changed.
                 if self.owed[from] == 0 {
                     self.owed[from] = 1;
@@ -103,33 +110,38 @@ impl Side {
                 })
             }
             Event::RunFinished {
-                mut outcome,
+                outcome,
                 duration_ms,
                 errors,
             } => {
+                self.running[from] = false;
                 self.owed[from] = self.owed[from].saturating_sub(1);
-                // No test file is only a failure when the other one has none either.
-                if outcome == Outcome::Failed && !self.has_files[from] && errors.is_empty() {
-                    let other_waits = self.owed[1 - from] > 0 && self.ended.is_none();
-                    if other_waits || self.has_files[1 - from] {
-                        outcome = Outcome::Passed;
-                    }
-                }
+                let empty = |outcome, had_files: bool, errors: &[_]| {
+                    outcome == Outcome::Failed && !had_files && errors.is_empty()
+                };
+                let mut found_none = empty(outcome, self.has_files[from], &errors);
                 // The compiler of the type tests can start again, and then only its last word counts.
-                let other = self.ended.take().filter(|(other, _)| *other != from);
+                let other = self.ended.take().filter(|(other, ..)| *other != from);
                 let all = match other {
                     None => (outcome, duration_ms, errors),
-                    Some((_, (other, time, mut others))) => {
+                    Some((_, other_found_none, (other, time, mut others))) => {
                         others.extend(errors);
+                        // No test file is only a failure when the other one has none either.
+                        let outcomes: &[_] = match (found_none, other_found_none) {
+                            (true, false) => &[other],
+                            (false, true) => &[outcome],
+                            _ => &[outcome, other],
+                        };
                         let worst = [Outcome::Interrupted, Outcome::Failed]
                             .into_iter()
-                            .find(|it| [outcome, other].contains(it));
+                            .find(|it| outcomes.contains(it));
+                        found_none &= other_found_none;
                         let worst = worst.unwrap_or(Outcome::Passed);
                         (worst, time.max(duration_ms), others)
                     }
                 };
                 if self.owed != [0, 0] {
-                    self.ended = Some((from, all));
+                    self.ended = Some((from, found_none, all));
                     return None;
                 }
                 self.open = false;
@@ -305,6 +317,7 @@ impl Engine {
                             files: BTreeSet::new(),
                             gone: false,
                             owed: [0, 0],
+                            running: [false; 2],
                             has_files: [false; 2],
                             open: false,
                             ended: None,
@@ -797,14 +810,13 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
             write("b.test-d.ts", &types(kind));
             until(&mut engine, &type_test, outcome).await;
         }
-        // Both engines notice this one.
+        // Both engines notice this one. A late notice of the last change can bring one more run.
         write("one.ts", "export const one = () => 'one'\n");
         let mut left = BTreeSet::from([test.clone(), type_test.clone()]);
         while !left.is_empty() {
             let (files, outcome) = next_run(&mut engine).await;
-            for file in files {
-                assert_eq!(outcome, Outcome::Failed, "{file}");
-                left.remove(&file);
+            if outcome == Outcome::Failed {
+                left.retain(|file| !files.contains(file));
             }
         }
         // The interface asks for a single file by its name.
@@ -823,27 +835,111 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
             // The compiler can still be in a run of its own, which this one ends.
             until(&mut engine, &path, Outcome::Failed).await;
         }
-        // A file that is gone must not come back with the next change.
+        // A file that is gone must not come back with the next change. What came before is fine.
+        quiet(&mut engine, &mut crate::state::RunState::default()).await;
         std::fs::remove_file(folder.0.join("c.test-d.ts")).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         write("b.test-d.ts", &types("string"));
+        let mut seen = vec![];
+        let mut passed = false;
         loop {
             let event = tokio::time::timeout(Duration::from_secs(30), engine.next_event());
             match event.await.expect("a run ends").expect("the engine lives") {
                 Event::RunStarted { files, .. } => {
-                    assert!(files.iter().all(|it| it.path != "c.test-d.ts"), "{files:?}");
+                    seen = files.into_iter().map(|file| file.path).collect();
+                    passed = false;
                 }
                 Event::FileFinished { file, status, .. } => {
-                    assert_ne!(file.path, "c.test-d.ts");
-                    if file.path == type_test && status == milon_protocol::Status::Passed {
-                        break;
-                    }
+                    passed |= file.path == type_test && status == milon_protocol::Status::Passed;
+                    seen.push(file.path);
                 }
+                Event::RunFinished { .. } if passed => break,
                 _ => {}
             }
         }
+        assert!(!seen.contains(&"c.test-d.ts".to_owned()), "{seen:?}");
         engine.request_shutdown().await;
         while engine.next_event().await.is_some() {}
+    }
+
+    /// On macOS the compiler can say that it starts and that it is done at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn type_tests_run_again_after_a_fast_compiler() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../fixtures/tmp-fast-types-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = Folder(root);
+        let write = |file: &str, text: &str| std::fs::write(folder.0.join(file), text).unwrap();
+        let checker = folder.0.join("checker.mjs");
+        write(
+            "checker.mjs",
+            "#!/usr/bin/env node
+import { existsSync, rmSync } from 'node:fs'
+console.log('Found 0 errors. Watching for file changes.')
+setInterval(() => {
+  if (!existsSync('changed')) return
+  rmSync('changed')
+  process.stdout.write('File change detected.\\nFound 0 errors. Watching for file changes.\\n')
+}, 10)
+",
+        );
+        std::fs::set_permissions(&checker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write(
+            "vitest.config.mjs",
+            "export default { test: { typecheck: { enabled: true, checker: `${import.meta.dirname}/checker.mjs` } } }",
+        );
+        write("a.test-d.ts", PASSES);
+        let settings = Settings {
+            watch: true,
+            ..Settings::default()
+        };
+        let mut engine = Engine::start(Kind::Native, &folder.0, settings).unwrap();
+        let mut state = crate::state::RunState::default();
+        let file = FileId {
+            path: "a.test-d.ts".into(),
+            project: None,
+        };
+        for files in [vec![], vec![file.clone()], vec![file.clone()]] {
+            let run = Command::Run {
+                files,
+                filters: vec![],
+                changed: None,
+                name_pattern: None,
+                update: false,
+            };
+            engine.send(&run).await.unwrap();
+            // Every order shows the file, also when the compiler had nothing to do.
+            let mut shown = false;
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(30), engine.next_event());
+                let event = event.await.expect("a run ends").expect("the engine lives");
+                state.apply(&event);
+                shown |= matches!(event, Event::FileFinished { .. });
+                if matches!(event, Event::RunFinished { .. }) {
+                    break;
+                }
+            }
+            assert!(shown);
+            write("changed", "");
+            quiet(&mut engine, &mut state).await;
+            assert_eq!(state.test_counts().passed, 1);
+            assert_eq!(state.test_counts().skipped, 0);
+            assert_eq!(state.run_done, 1);
+        }
+    }
+
+    /// Waits until nothing comes any more.
+    async fn quiet(engine: &mut Engine, state: &mut crate::state::RunState) {
+        let wait = Duration::from_millis(700);
+        while let Ok(event) = tokio::time::timeout(wait, engine.next_event()).await {
+            state.apply(&event.expect("the engine lives"));
+        }
     }
 
     /// Waits for the run in which `file` ends like this. The watcher and the compiler can both
@@ -853,5 +949,208 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
             let (files, found) = next_run(engine).await;
             !(files.contains(file) && found == outcome)
         } {}
+    }
+}
+
+#[cfg(test)]
+mod merging {
+    use super::*;
+
+    /// What one engine says about one run.
+    #[derive(Clone, Copy, Debug)]
+    struct Said {
+        files: bool,
+        outcome: Outcome,
+        error: bool,
+    }
+
+    fn all_said() -> Vec<Said> {
+        let mut all = vec![];
+        for outcome in [Outcome::Passed, Outcome::Failed, Outcome::Interrupted] {
+            for (files, error) in [(true, false), (true, true), (false, false), (false, true)] {
+                // An error outside the tests never leaves a run that passed.
+                if !(error && outcome == Outcome::Passed) {
+                    all.push(Said {
+                        files,
+                        outcome,
+                        error,
+                    });
+                }
+            }
+        }
+        all
+    }
+
+    fn events(from: usize, said: Said) -> [Event; 2] {
+        let file = FileId {
+            path: format!("{from}.test.ts"),
+            project: None,
+        };
+        let error = UnhandledError {
+            path: Some(format!("{from}")),
+            error: milon_protocol::TestError {
+                name: "Error".into(),
+                message: String::new(),
+                diff: None,
+                stack: vec![],
+            },
+        };
+        [
+            Event::RunStarted {
+                files: said.files.then_some(file).into_iter().collect(),
+                complete: true,
+                joins: false,
+            },
+            Event::RunFinished {
+                outcome: said.outcome,
+                duration_ms: 1.0 + from as f64,
+                errors: said.error.then_some(error).into_iter().collect(),
+            },
+        ]
+    }
+
+    /// Every order in which the events of two engines can arrive.
+    fn orders(left: usize, right: usize) -> Vec<Vec<usize>> {
+        if left + right == 0 {
+            return vec![vec![]];
+        }
+        let mut all = vec![];
+        for (from, rest) in [
+            (0, left.checked_sub(1).map(|it| (it, right))),
+            (1, right.checked_sub(1).map(|it| (left, it))),
+        ] {
+            for mut order in rest.into_iter().flat_map(|(a, b)| orders(a, b)) {
+                order.insert(0, from);
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    fn side() -> Side {
+        Side {
+            // Nothing here talks to it.
+            process: Box::new(Process::spawn(tokio::process::Command::new("node")).unwrap()),
+            projects: vec![],
+            files: BTreeSet::new(),
+            gone: false,
+            owed: [0, 0],
+            running: [false; 2],
+            has_files: [false; 2],
+            open: false,
+            ended: None,
+        }
+    }
+
+    const RUN: Command = Command::Run {
+        files: vec![],
+        filters: vec![],
+        changed: None,
+        name_pattern: None,
+        update: false,
+    };
+
+    /// Not a sample: every pair of results, in every order. So for one run this is a proof.
+    #[tokio::test]
+    async fn two_engines_always_look_like_one_run() {
+        let mut side = side();
+        for a in all_said() {
+            for b in all_said() {
+                for order in orders(2, 2) {
+                    side.divide(&RUN);
+                    let mut left = [events(0, a), events(1, b)].map(Vec::from);
+                    let shown: Vec<_> = order
+                        .iter()
+                        .filter_map(|&from| side.merge(from, left[from].remove(0)))
+                        .collect();
+                    let what = format!("{a:?} {b:?} {order:?} {shown:?}");
+
+                    let joins: Vec<_> = shown
+                        .iter()
+                        .filter_map(|event| match event {
+                            Event::RunStarted { joins, .. } => Some(*joins),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(joins, [false, true], "{what}");
+                    let ends = shown
+                        .iter()
+                        .filter(|it| matches!(it, Event::RunFinished { .. }));
+                    assert_eq!(ends.count(), 1, "{what}");
+                    let Some(Event::RunFinished {
+                        outcome,
+                        duration_ms,
+                        errors,
+                    }) = shown.last()
+                    else {
+                        panic!("{what}");
+                    };
+                    // Without a file, an engine only fails when the other says the same.
+                    let empty = |it: Said| !it.files && it.outcome == Outcome::Failed && !it.error;
+                    let both = match (empty(a), empty(b)) {
+                        (true, false) => vec![b.outcome],
+                        (false, true) => vec![a.outcome],
+                        _ => vec![a.outcome, b.outcome],
+                    };
+                    let expected = [Outcome::Interrupted, Outcome::Failed]
+                        .into_iter()
+                        .find(|it| both.contains(it))
+                        .unwrap_or(Outcome::Passed);
+                    assert_eq!(*outcome, expected, "{what}");
+                    assert!((*duration_ms - 2.0).abs() < 0.1, "{what}");
+                    let count = usize::from(a.error) + usize::from(b.error);
+                    assert_eq!(errors.len(), count, "{what}");
+                    assert!(side.owed == [0, 0] && !side.open && side.ended.is_none());
+                }
+            }
+        }
+    }
+
+    /// While watching, the compiler of the type tests starts runs by itself, and an order can come
+    /// at any moment. Whatever comes first, the last word is that the run ended.
+    #[tokio::test]
+    async fn a_run_always_ends_while_watching() {
+        // `o` is an order for a type test, `S` a start and `F` an end that Vitest says.
+        let vitest = [
+            "oSF", "SFoSF", "SoFSF", "SoSF", "oSSF", "SSoSF", "SoSSF", "ooSFSF", "ooSSF",
+        ];
+        let passed = Said {
+            files: true,
+            outcome: Outcome::Passed,
+            error: false,
+        };
+        let type_test = FileId {
+            path: "1.test.ts".into(),
+            project: None,
+        };
+        let order = Command::Run {
+            files: vec![type_test.clone()],
+            filters: vec![],
+            changed: None,
+            name_pattern: None,
+            update: false,
+        };
+        let mut side = side();
+        side.files.insert(type_test);
+        for vitest in vitest {
+            // The native engine can notice changes in between.
+            for native in ["", "SF", "SFSF"] {
+                for turns in orders(native.len(), vitest.len()) {
+                    let mut left = [native.chars(), vitest.chars()];
+                    let mut last = None;
+                    for &from in &turns {
+                        let [start, end] = events(from, passed);
+                        match left[from].next().unwrap() {
+                            'o' => drop(side.divide(&order)),
+                            'S' => last = side.merge(from, start),
+                            _ => last = side.merge(from, end),
+                        }
+                    }
+                    let what = format!("{vitest} {native} {turns:?}");
+                    assert!(matches!(last, Some(Event::RunFinished { .. })), "{what}");
+                    assert_eq!(side.owed, [0, 0], "{what}");
+                }
+            }
+        }
     }
 }

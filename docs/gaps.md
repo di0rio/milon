@@ -21,8 +21,10 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 | `onUnhandledError`, and an `onConsoleLog` that reads the test | |
 | `deps.interopDefault: false`, `injectCjsGlobals: false`, `experimental.viteModuleRunner: false` | |
 | `watchTriggerPatterns` while it watches | |
+| `sequence.shuffle` and `describe.shuffle` with Vitest 5.2 or newer | It mixes in another way |
 | A `globalSetup` that changes the config, uses `onTestsRerun`, or a part of the project that milon does not have | |
 | A test that uses domain snapshots, `new EvaluatedModules()` or `bench` of its context, or a package that needs a worker of Vitest, such as `@vitest/web-worker` | Seen while the test runs, so the run starts again |
+| Rare forms of globs, such as `a\|b` without a group, `**(a)` or `{1..3}` | [Found by comparing random globs](invariants.md) |
 | Vitest older than 4.1 | |
 
 ## Missing
@@ -43,7 +45,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 - `import * as it` of a package lists its names in another order and without `module.exports`, and a JSON file also gives names such as `b-c`.
 - The stack of an error inside a package shows a place in milon's script of all packages.
 - With Vite 7 or older, the coverage of an enum starts at another place than in Vitest.
-- Vitest 5.2, now in beta, has a `seed` of its own and tests with `context.random`. milon does not know them yet. The CI runs with the beta to notice such changes early.
+- Vitest 5.2, now in beta, has tests with `context.random`. milon does not know it yet. The CI runs with the beta to notice such changes early.
 
 ## Same result, other words
 

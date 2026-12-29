@@ -26,10 +26,15 @@ const ENGINES: [&str; 2] = ["--engine=vitest", "--engine=native"];
 
 /// The Vitest of the fixtures. The CI also runs these tests with an older one.
 fn vitest_major() -> u32 {
+    vitest_version().0
+}
+
+fn vitest_version() -> (u32, u32) {
     let package = std::fs::read_to_string(format!("{FIXTURES}node_modules/vitest/package.json"));
     let package: Value = serde_json::from_str(&package.unwrap()).unwrap();
-    let version = package["version"].as_str().unwrap();
-    version.split('.').next().unwrap().parse().unwrap()
+    let mut parts = package["version"].as_str().unwrap().split('.');
+    let mut next = || parts.next().unwrap().parse().unwrap();
+    (next(), next())
 }
 
 /// Older ones compile with esbuild, and do not know some options of the fixtures.
@@ -603,10 +608,58 @@ fn native_engine_agrees_with_vitest() {
 /// changed.
 #[test]
 fn files_do_not_see_what_others_changed() {
-    for fixture in ["isolation", "isolation-vitest"] {
-        let output = milon(fixture, &["--engine=native"]);
+    let output = milon("isolation", &["--engine=native", "mess"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let processes = text.lines().filter(|line| line.starts_with("PROCESS "));
+    let processes: Vec<_> = processes.collect();
+    assert_eq!(processes.len(), 3, "{text}");
+    // In a process of its own, a file would find everything clean without any help.
+    assert!(processes.iter().all(|it| *it == processes[0]), "{text}");
+
+    for (fixture, args) in [
+        ("isolation", &["--engine=native", "open"][..]),
+        ("isolation-vitest", &["--engine=native"]),
+    ] {
+        let output = milon(fixture, args);
         assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
     }
+}
+
+/// The words between `start` and `end`, without quotes.
+fn listed(path: &str, start: &str, end: &str) -> BTreeSet<String> {
+    let text = std::fs::read_to_string(format!("{FIXTURES}../crates/{path}")).unwrap();
+    let (_, rest) = text
+        .split_once(start)
+        .unwrap_or_else(|| panic!("{path}: {start}"));
+    let (list, _) = rest.split_once(end).unwrap();
+    let quoted = list.split(['\'', '"']).skip(1).step_by(2);
+    quoted.map(str::to_owned).collect()
+}
+
+/// Rust and JavaScript each need these lists. A name in only one of them gives wrong results in
+/// silence.
+#[test]
+fn lists_in_both_languages_are_the_same() {
+    let own = listed("native/src/graph.rs", "const OWN: [&str; 5] = [", "];");
+    assert_eq!(own, listed("native/src/config.mjs", "const OWN = [", "]"));
+    let natives = std::fs::read_to_string(format!("{FIXTURES}../crates/native/src/worker.mjs"));
+    let natives = natives.unwrap();
+    let (_, natives) = natives.split_once("const natives = new Map([").unwrap();
+    let (natives, _) = natives.split_once("\n])").unwrap();
+    let names = natives.lines().filter_map(|line| line.split('\'').nth(1));
+    assert_eq!(own, names.map(str::to_owned).collect());
+
+    let printers = listed("native/src/reports.mjs", "const PRINTERS = [", "]");
+    assert_eq!(
+        printers,
+        listed("cli/src/main.rs", "const PRINTERS: [&str; 11] = [", "]")
+    );
+    let clouds = listed("native/src/config.mjs", "const CLOUDS = [", "]");
+    assert_eq!(
+        clouds,
+        listed("native/src/probe.rs", "const CLOUDS: [&str; 4] = [", "]")
+    );
 }
 
 #[test]
@@ -1060,7 +1113,13 @@ fn order_of(name: &str, config: &str, tests: &[&str]) -> Vec<String> {
         let output = milon(&it.0, &[engine]);
         assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
         // Falling back would give the right order too.
-        assert_eq!(stderr(&output), "");
+        let said = stderr(&output);
+        if name == "shuffle" && vitest_version() >= (5, 2) {
+            let falls_back = said.contains("the random order of Vitest 5.2");
+            assert_eq!(falls_back, *engine == "--engine=native", "{said}");
+        } else {
+            assert_eq!(said, "");
+        }
         std::fs::read_to_string(it.path("order.txt")).unwrap()
     };
     ENGINES.iter().map(run).collect()
@@ -1621,6 +1680,38 @@ it('not faked', () => {
     assert_eq!(runs[0], runs[1]);
 }
 
+/// While its process is busy, Vitest reports the end of a file before the tests in it.
+#[test]
+fn a_busy_vitest_does_not_repeat_results() {
+    let config = "const busy = () => {
+  const end = performance.now() + 300
+  while (performance.now() < end);
+}
+const configureVitest = ({ vitest }) => {
+  const add = vitest.snapshot.add
+  vitest.snapshot.add = function (...args) {
+    busy()
+    setImmediate(busy)
+    return add.apply(this, args)
+  }
+}
+export default { plugins: [{ name: 'busy', configureVitest }] }";
+    let test = "import { expect, it } from 'vitest'
+for (let i = 0; i < 9; i++) {
+  it(`passes ${i}`, () => {})
+  it(`fails ${i}`, () => expect(1).toBe(2))
+  it.skip(`skipped ${i}`, () => {})
+}
+";
+    let it = project(
+        "busy",
+        &[("vitest.config.mjs", config), ("a.test.ts", test)],
+    );
+    let text = stdout(&milon(&it.0, &["--engine=vitest"]));
+    assert!(text.contains("a.test.ts 27 tests, 9 skipped"), "{text}");
+    assert!(text.contains("9 failed, 9 passed, 9 skipped"), "{text}");
+}
+
 /// Vitest 4 reads it, and Vitest 5 does not.
 #[test]
 fn a_new_config_in_a_folder_above_is_noticed() {
@@ -1955,12 +2046,19 @@ expect.extend({ toBeLike: Snapshots.toMatchDomainSnapshot })
 it('x', () => { expect(() => expect(1).toBeLike('aria')).toThrow('adapter') })
 ";
     let modules = "import { EvaluatedModules, it } from 'vitest'\nit('x', () => { new EvaluatedModules() })\n";
+    let mixed = "import { describe, it } from 'vitest'\ndescribe.shuffle('x', () => { it('x', () => {}) })\n";
     for (name, reason, test) in [
         ("domain", "domain snapshots", domain),
         ("modules", "EvaluatedModules", modules),
+        ("mixed", "random order of Vitest 5.2 and newer", mixed),
     ] {
         // Vitest 4.1 has no snapshots of this kind.
-        if name == "domain" && vitest_major() < 5 {
+        let since = match name {
+            "domain" => (5, 0),
+            "mixed" => (5, 2),
+            _ => (0, 0),
+        };
+        if vitest_version() < since {
             continue;
         }
         let it = project(&format!("unfit-{name}"), &[("a.test.js", test)]);
@@ -2028,6 +2126,35 @@ fn related_runs_the_tests_that_load_a_file() {
         assert_eq!(output.status.code(), Some(0), "{engine} {text}");
         assert!(text.contains("a.test.ts"), "{engine} {text}");
         assert!(!text.contains("b.test.ts"), "{engine} {text}");
+    }
+}
+
+#[test]
+fn unusual_globs_find_the_same_files() {
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let cases = [
+        // Two stars next to other text only enter folders in `exclude`.
+        ("stars", "include: ['**.test.ts']", 1),
+        ("no-stars", "exclude: ['**.test.ts']", 0),
+        ("or", "include: ['*.test.ts|src/*.test.ts']", 2),
+        // It names a folder, and once every folder was left out.
+        ("folder", "exclude: ['**/x']", 2),
+    ];
+    for (name, config, expected) in cases {
+        let config = format!("export default {{ test: {{ {config}, passWithNoTests: true }} }}\n");
+        let it = project(
+            &format!("glob-{name}"),
+            &[
+                ("vitest.config.mjs", config.as_str()),
+                ("a.test.ts", test),
+                ("src/b.test.ts", test),
+            ],
+        );
+        for engine in ENGINES {
+            let text = stdout(&milon(&it.0, &[engine]));
+            let found = text.lines().filter(|line| line.starts_with('✓')).count();
+            assert_eq!(found, expected, "{name} {engine} {text}");
+        }
     }
 }
 

@@ -321,4 +321,43 @@ mod tests {
             )
         );
     }
+
+    proptest::proptest! {
+        /// GitHub reads one command for each line, and takes `%`, `:` and `,` for its own.
+        #[test]
+        fn a_command_says_exactly_what_it_was_given(
+            title in proptest::collection::vec(proptest::prelude::any::<char>(), 0..12),
+            text in proptest::collection::vec(proptest::prelude::any::<char>(), 0..12),
+        ) {
+            let (title, text) = (String::from_iter(title), String::from_iter(text));
+            let line = workflow("error", &title, &text, None, "", Path::new("/p"));
+            proptest::prop_assert!(!line.contains(['\n', '\r']));
+            let (head, said) = line.strip_prefix("::error title=").unwrap().split_once("::").unwrap();
+            let back = |text: &str| {
+                let text = text.replace("%2C", ",").replace("%3A", ":");
+                text.replace("%0A", "\n").replace("%0D", "\r").replace("%25", "%")
+            };
+            proptest::prop_assert_eq!(back(head), title);
+            proptest::prop_assert_eq!(back(said), text);
+        }
+
+        #[test]
+        fn a_name_stays_in_its_line_of_the_summary(
+            name in proptest::collection::vec(proptest::prelude::any::<char>(), 0..12),
+        ) {
+            let mut state = RunState::default();
+            state.apply(&Event::TestFinished {
+                file: milon_protocol::FileId { path: "a".into(), project: None },
+                test: milon_protocol::TestReport {
+                    path: vec![String::from_iter(name)],
+                    status: Status::Passed,
+                    flaky: true,
+                    ..Default::default()
+                },
+            });
+            let text = markdown(&state);
+            proptest::prop_assert_eq!(text.matches('`').count(), 2, "{}", text);
+            proptest::prop_assert!(text.lines().last().unwrap().is_empty() || text.lines().last().unwrap().starts_with("- `a > "), "{}", text);
+        }
+    }
 }

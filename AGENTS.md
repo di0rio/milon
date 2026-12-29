@@ -47,6 +47,7 @@ Dependencies go one way: `cli` > `tui` > `core` > `native` > `protocol`.
 | `compare/` | Runs real projects in both engines, and measures them with `--time` |
 | `docs/reports.md` | The format of `--json`, `--save` and `--junit`. Tools depend on it |
 | `docs/gaps.md` | Where milon and Vitest still differ. Keep it true |
+| `docs/invariants.md` | What always has to be true, and how each rule is checked |
 | `design/`, `DESIGN.md` | Rules of the interface, the logo, and the log of decisions |
 
 The native engine, `crates/native/src`:
@@ -67,6 +68,7 @@ The native engine, `crates/native/src`:
 | `runtime/` | What a test file uses: `runner`, `expect`, `spy`, `timers`, `snapshot`, `modules` (runs compiled files and mocks), `environment` (jsdom and others). `chai.mjs` is a copy of chai |
 | `setup.rs`, `setup.mjs` | `globalSetup` and its teardown, in a process of their own |
 | `vite.rs`, `vite.mjs` | Compiles with the project's own Vite what Rust cannot, and `graph.rs` keeps the result |
+| `start.mjs` | Starts `worker.mjs` with what V8 compiled before |
 | `thread.mjs` | Runs `worker.mjs` in a thread, for `pool: 'threads'` |
 | `logs.mjs` | Asks the `onConsoleLog` of the config about each log |
 | `coverage.mjs`, `reports.mjs` | The coverage report, and the reporters of the config |
@@ -113,6 +115,7 @@ Read `DESIGN.md` and `design/system.md` before you change how it looks or reacts
 - `crates/cli/tests/vitest.rs` runs the real binary on `fixtures`. Most behaviour belongs here, with both `ENGINES`.
 - `node compare/compare.mjs` finds what no fixture has. Run it before a release that changes the native engine. It needs `cargo build --release` first.
 - `fixtures/parity` compares both engines in detail. Add a case there when you fix a difference.
+- A rule for all input is a test with random input (`proptest`), listed in `docs/invariants.md`. For `expect`, add values to `fixtures/parity/src/random.ts`.
 - Unit tests stay at the end of their file. Names say the behaviour: `a_package_installed_later_is_found`.
 - Many fixtures fail, hang or crash on purpose. Do not fix them.
 - Tests run at the same time, so each one needs its own temporary folder and `XDG_CACHE_HOME` when it looks at the cache.
