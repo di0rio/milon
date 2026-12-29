@@ -621,6 +621,42 @@ fn files_do_not_see_what_others_changed() {
     }
 }
 
+/// The words between `start` and `end`, without quotes.
+fn listed(path: &str, start: &str, end: &str) -> BTreeSet<String> {
+    let text = std::fs::read_to_string(format!("{FIXTURES}../crates/{path}")).unwrap();
+    let (_, rest) = text
+        .split_once(start)
+        .unwrap_or_else(|| panic!("{path}: {start}"));
+    let (list, _) = rest.split_once(end).unwrap();
+    let quoted = list.split(['\'', '"']).skip(1).step_by(2);
+    quoted.map(str::to_owned).collect()
+}
+
+/// Rust and JavaScript each need these lists. A name in only one of them gives wrong results in
+/// silence.
+#[test]
+fn lists_in_both_languages_are_the_same() {
+    let own = listed("native/src/graph.rs", "const OWN: [&str; 5] = [", "];");
+    assert_eq!(own, listed("native/src/config.mjs", "const OWN = [", "]"));
+    let natives = std::fs::read_to_string(format!("{FIXTURES}../crates/native/src/worker.mjs"));
+    let natives = natives.unwrap();
+    let (_, natives) = natives.split_once("const natives = new Map([").unwrap();
+    let (natives, _) = natives.split_once("\n])").unwrap();
+    let names = natives.lines().filter_map(|line| line.split('\'').nth(1));
+    assert_eq!(own, names.map(str::to_owned).collect());
+
+    let printers = listed("native/src/reports.mjs", "const PRINTERS = [", "]");
+    assert_eq!(
+        printers,
+        listed("cli/src/main.rs", "const PRINTERS: [&str; 11] = [", "]")
+    );
+    let clouds = listed("native/src/config.mjs", "const CLOUDS = [", "]");
+    assert_eq!(
+        clouds,
+        listed("native/src/probe.rs", "const CLOUDS: [&str; 4] = [", "]")
+    );
+}
+
 #[test]
 fn native_engine_steps_aside_when_it_lacks_something() {
     let output = milon("blocker", &["--engine=native"]);

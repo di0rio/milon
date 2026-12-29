@@ -511,7 +511,7 @@ def(['toThrow', 'toThrowError'], function (expected) {
   if (isError(expected)) {
     return this.assert(same(thrown, expected), 'expected a thrown error to be #{exp}', 'expected a thrown error not to be #{exp}', expected, thrown)
   }
-  if (typeof expected === 'object' && typeof expected.asymmetricMatch === 'function') {
+  if (typeof expected === 'object' && 'asymmetricMatch' in expected && typeof expected.asymmetricMatch === 'function') {
     return this.assert(thrown && expected.asymmetricMatch(thrown, deep()), 'expected error to match asymmetric matcher', 'expected error not to match asymmetric matcher', expected, thrown)
   }
   return this.assert(same(thrown, expected), 'expected a thrown value to equal #{exp}', 'expected a thrown value not to equal #{exp}', expected, thrown)
