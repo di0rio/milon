@@ -30,8 +30,19 @@ pub struct Seen {
 #[derive(Clone, Serialize, Deserialize)]
 struct File {
     print: String,
+    uses: Uses,
+}
+
+/// What nobody can see in the code of a test file.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Uses {
     /// What it imported by a name that only exists at run time.
-    dynamic: BTreeSet<String>,
+    pub modules: BTreeSet<String>,
+    /// Files whose content counts.
+    pub files: BTreeSet<String>,
+    /// It also used something that nobody can follow, so it always runs.
+    #[serde(skip)]
+    pub unclear: bool,
 }
 
 impl Seen {
@@ -48,16 +59,29 @@ impl Seen {
         }
     }
 
-    pub fn dynamic(&self, name: &str) -> Option<&BTreeSet<String>> {
-        self.files.get(name).map(|file| &file.dynamic)
+    /// After a run without `--since-last-run`: what failed there must not be left out later.
+    pub fn forget(cache: &Path, failed: impl Iterator<Item = String>) {
+        let path = cache.join("last-run.json");
+        let old = fs::read(&path)
+            .ok()
+            .and_then(|text| serde_json::from_slice::<Self>(&text).ok());
+        if let Some(mut seen) = old {
+            seen.path = path;
+            failed.for_each(|name| seen.failed(&name));
+            seen.write();
+        }
+    }
+
+    pub fn uses(&self, name: &str) -> Option<&Uses> {
+        self.files.get(name).map(|file| &file.uses)
     }
 
     pub fn is_same(&self, name: &str, print: &str) -> bool {
         self.files.get(name).is_some_and(|file| file.print == print)
     }
 
-    pub fn passed(&mut self, name: String, print: String, dynamic: BTreeSet<String>) {
-        self.files.insert(name, File { print, dynamic });
+    pub fn passed(&mut self, name: String, print: String, uses: Uses) {
+        self.files.insert(name, File { print, uses });
     }
 
     /// It runs next time, whatever changes until then.
@@ -122,6 +146,20 @@ pub fn print(
     }
     let bytes = hasher.finalize();
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The Node.js that runs the tests.
+pub fn node() -> Option<String> {
+    let output = std::process::Command::new("node").arg("--version").output();
+    String::from_utf8(output.ok()?.stdout).ok()
+}
+
+/// Changes with the content of these files.
+pub fn contents(files: &BTreeSet<String>) -> String {
+    let all = files
+        .iter()
+        .map(|it| (it, pack::content(Path::new(it)).ok()));
+    format!("{:?}", all.collect::<Vec<_>>())
 }
 
 /// The snapshots of a test file. Someone can change them by hand.

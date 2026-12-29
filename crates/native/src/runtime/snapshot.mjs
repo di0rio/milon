@@ -476,6 +476,7 @@ async function compareFile(context, kind, args) {
   const file = test.file.snapshots
   const target = resolve(dirname(file.testPath), path).replaceAll('\\', '/')
   const content = await read(target)
+  hooks.reads(target)
   if (resolve(target) === resolve(file.snapshotPath)) throw new Error(`File snapshot cannot use the same path as the test snapshot file: ${target}`)
   const testName = hint ? `${test.fullTestName} > ${hint}` : test.fullTestName
   const result = file.match({ testName, testId: test.id ?? testName, received: context.received, rawSnapshot: { file: target, content: content ?? undefined } })

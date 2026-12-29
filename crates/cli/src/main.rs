@@ -79,7 +79,7 @@ struct Options {
     changed: Option<Option<String>>,
 
     /// Run once, only the tests that failed or load something else than when they last passed with
-    /// this flag. It needs no git
+    /// this flag. It needs no git, and does not notice files that a test reads by itself
     #[arg(long, alias = "sinceLastRun", conflicts_with_all = ["changed", "shard", "coverage"])]
     since_last_run: bool,
 

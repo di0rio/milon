@@ -1,7 +1,7 @@
 //! One Node process that runs test files.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     hash::{BuildHasher, Hasher},
     io,
     path::{Path, PathBuf},
@@ -94,6 +94,17 @@ pub enum Order<'a> {
     },
 }
 
+/// What a test file loaded.
+#[derive(Debug, Deserialize)]
+pub struct Used {
+    /// Modules that milon compiled, by id.
+    pub modules: Vec<String>,
+    /// Others whose content counts, such as the snapshots of `toMatchFileSnapshot`.
+    pub files: BTreeSet<String>,
+    /// It also used something that nobody can follow.
+    pub unclear: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
@@ -139,6 +150,7 @@ pub enum Reply {
         memory: u64,
         /// Something the file changed could not be put back.
         dirty: bool,
+        uses: Used,
     },
     Saved,
     /// A test uses something that only Vitest has.

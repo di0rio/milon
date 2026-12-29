@@ -297,6 +297,111 @@ fn a_used_cache_says_the_same_as_a_new_one() {
     }
 }
 
+/// Bugs: a second file in the same process whose imports nobody noted, and snapshots in files.
+#[test]
+fn since_last_run_leaves_out_no_test_that_would_fail() {
+    for round in rounds(2) {
+        let mut random = Random::new(round + 60);
+        let it = Project::new(&format!("since-{round}"));
+        let config = "export default { test: { maxWorkers: 2, setupFiles: './setup.ts', globalSetup: './global.mjs' } }\n";
+        it.write("vitest.config.mjs", config);
+        it.write("setup.ts", "globalThis.limit = 5\n");
+        it.write(
+            "global.mjs",
+            "export default ({ provide }) => provide('limit', 5)\n",
+        );
+        for file in [
+            "static",
+            "nested",
+            "late",
+            "mocked",
+            "__mocks__/mocked",
+            "needed",
+        ] {
+            let end = if file == "needed" { "cjs" } else { "ts" };
+            let code = if file == "needed" {
+                "exports.n = 1"
+            } else {
+                "export const n = 1"
+            };
+            it.write(&format!("{file}.{end}"), code);
+        }
+        it.write("static.ts", "export * from './nested'\n");
+        it.write("data.json", "{ \"n\": 1 }");
+        it.write("out.txt", "1");
+        let ways = [
+            "(await import('./static')).n",
+            "(await import([process.cwd(), 'late.ts'].join('/'))).n",
+            "(vi.mock('./mocked'), (await import('./mocked')).n)",
+            "createRequire(import.meta.url)('./needed.cjs').n",
+            "(await import('./data.json')).default.n",
+            "Object.keys(import.meta.glob('./pages/*.ts')).length",
+            "Number(await expect('1').toMatchFileSnapshot('./out.txt') ?? 1)",
+        ];
+        for (at, way) in ways.iter().enumerate() {
+            // Two of each, for one process that meets the same code again.
+            for copy in 0..2 {
+                it.write(
+                    &format!("{at}-{copy}.test.ts"),
+                    &format!("import {{ createRequire }} from 'node:module'\nimport {{ expect, inject, it, vi }} from 'vitest'\nit('x', async () => {{ const n = {way}; expect(n).toBeLessThan(globalThis.limit); expect(n).toBeLessThan(inject('limit')) }})\n"),
+                );
+            }
+        }
+        let mut done = vec![];
+        let (mut left_out, mut failed) = (0, 0);
+        for _ in 0..12 {
+            let n = random.below(8);
+            let (what, text) = match random.below(12) {
+                0 => ("nested.ts", format!("export const n = {n}\n")),
+                1 => ("late.ts", format!("export const n = {n}\n")),
+                2 => ("mocked.ts", format!("export const n = {n}\n")),
+                3 => ("__mocks__/mocked.ts", format!("export const n = {n}\n")),
+                4 => ("needed.cjs", format!("exports.n = {n}\n")),
+                5 => ("data.json", format!("{{ \"n\": {n} }}")),
+                6 => ("setup.ts", format!("globalThis.limit = {}\n", n + 1)),
+                7 => (
+                    "global.mjs",
+                    format!(
+                        "export default ({{ provide }}) => provide('limit', {})\n",
+                        n + 1
+                    ),
+                ),
+                8 => ("out.txt", (n % 2).to_string()),
+                9 => ("static.ts", "export const n = 9\n".into()),
+                10 => ("static.ts", "export * from './nested'\n".into()),
+                _ => {
+                    for page in 0..8 {
+                        let path = it.0.join(format!("pages/{page}.ts"));
+                        let _ = std::fs::remove_file(path);
+                    }
+                    for page in 0..n {
+                        it.write(&format!("pages/{page}.ts"), "export default 1\n");
+                    }
+                    ("notes.txt", n.to_string())
+                }
+            };
+            it.write(what, &text);
+            done.push(format!("{what} = {text:?}"));
+            let (_, since) = results(&it.run("used", &["--json", "--since-last-run"]));
+            // Another cache, so that it says nothing to the next one.
+            let (_, all) = results(&it.run("whole", &["--json"]));
+            assert!(since.is_subset(&all), "round {round}, after {done:#?}");
+            let broken = all
+                .difference(&since)
+                .filter(|it| it.contains("\"failed\""));
+            let broken: Vec<_> = broken.collect();
+            assert!(
+                broken.is_empty(),
+                "round {round}: {broken:#?} after {done:#?}"
+            );
+            left_out += all.len() - since.len();
+            failed += all.iter().filter(|it| it.contains("\"failed\"")).count();
+        }
+        // Else this would check nothing.
+        assert!(left_out > 20 && failed > 5, "{left_out} {failed} {done:#?}");
+    }
+}
+
 /// Bugs: a Ctrl-C that got lost between two loops, and processes that stayed.
 #[cfg(unix)]
 #[test]

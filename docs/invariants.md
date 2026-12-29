@@ -7,7 +7,6 @@ How sure a check is:
 - **Proved**: true for every input.
 - **Exhausted**: every case up to a size was tried.
 - **Searched**: random input found no case against it. That is no proof.
-- **By example**: only the cases that somebody thought of.
 
 | Rule | How sure | Where |
 |---|---|---|
@@ -28,7 +27,7 @@ How sure a check is:
 | Parts put together by `milon merge` say the same as one run | Searched | `properties.rs` |
 | Any filter, `-t` and `--shard` runs the same tests in both engines | Searched | `properties.rs` |
 | A used cache says the same as a new one, whatever changed in between | Searched | `properties.rs` |
-| `--since-last-run` runs each test whose code, setup, mocks, snapshots or config changed | By example | `since_last_run_leaves_out_what_would_pass_again` in `cli/tests/vitest.rs` |
+| `--since-last-run` leaves out no test that would fail | Searched | `properties.rs`, and `since_last_run` in `cli/tests/vitest.rs` |
 | Ctrl-C at any moment ends milon and all its processes | Searched, 100 moments | `properties.rs` |
 | `OWN`, `PRINTERS` and `CLOUDS` are the same in each place | Compared | `cli/tests/vitest.rs` |
 

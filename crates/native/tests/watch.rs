@@ -387,3 +387,28 @@ async fn a_config_that_chooses_the_tests_of_a_change_needs_vitest() {
     let reason = tokio::time::timeout(Duration::from_secs(30), reason).await;
     assert_eq!(reason.unwrap(), "watchTriggerPatterns");
 }
+
+/// Both run in one process, which has the code already when the second one asks for it.
+#[tokio::test]
+async fn a_change_reaches_every_file_that_imports_it_at_run_time() {
+    let test = "import { expect, it } from 'vitest'
+it('x', async () => expect((await import([process.cwd(), 'late.ts'].join('/'))).n).toBe(1))
+";
+    let project = Project::new(
+        "late",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { maxWorkers: 1 } }\n",
+            ),
+            ("a.test.ts", test),
+            ("b.test.ts", test),
+            ("late.ts", "export const n = 1\n"),
+        ],
+    );
+    let mut engine = milon_native::start(&project.0, watching());
+    engine.commands.send(run(&[])).unwrap();
+    assert_eq!(outcome(&mut engine).await, Outcome::Passed);
+    project.write("late.ts", "export const n = 2\n");
+    assert_eq!(next(&mut engine).await.1, ["a.test.ts", "b.test.ts"]);
+}

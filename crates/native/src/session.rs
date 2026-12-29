@@ -26,12 +26,12 @@ use crate::{
     pack,
     probe::{self, Failure},
     resolve::{PackageResolver, Target},
-    seen::{self, Mocks, Seen},
+    seen::{self, Mocks, Seen, Uses},
     setup::{HOST, Host, Setup},
     transform::{self, Request},
     vite::Vite,
     watch::Watcher,
-    worker::{self, Job, Order, Reply, Worker},
+    worker::{self, Job, Order, Reply, Used, Worker},
 };
 
 pub enum Output {
@@ -190,8 +190,8 @@ pub struct Session {
     /// Every test file seen, to know what a change affects.
     known: BTreeMap<FileId, Planned>,
     failed: BTreeSet<FileId>,
-    /// What each file imported by a name that only exists at run time.
-    dynamic: BTreeMap<FileId, BTreeSet<String>>,
+    /// What each file used that its code does not show.
+    uses: BTreeMap<FileId, Uses>,
     /// Files that changed but that no test loads.
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
@@ -451,7 +451,7 @@ impl Session {
             },
             known: BTreeMap::new(),
             failed: BTreeSet::new(),
-            dynamic: BTreeMap::new(),
+            uses: BTreeMap::new(),
             unused: FxHashSet::default(),
             durations,
             shard_times,
@@ -786,8 +786,8 @@ impl Session {
             seen.only(&plan.iter().map(|it| name_of(&it.file)).collect());
         }
         for it in plan.iter() {
-            if let Some(dynamic) = seen.dynamic(&name_of(&it.file)) {
-                self.dynamic.insert(it.file.clone(), dynamic.clone());
+            if let Some(uses) = seen.uses(&name_of(&it.file)) {
+                self.uses.insert(it.file.clone(), uses.clone());
             }
         }
         self.load_graphs(plan)?;
@@ -813,7 +813,7 @@ impl Session {
         graph.load(entries.clone(), &mut self.vite).ok()?;
         let mut mocks = Mocks::default();
         // The ones of packages are in the root.
-        let more = format!("{config} {:?}", mocks.near(&self.root));
+        let more = format!("{config} {} {:?}", seen::node()?, mocks.near(&self.root));
         Some(seen::print(&graph, entries, &more, &mut mocks))
     }
 
@@ -827,7 +827,11 @@ impl Session {
             ..
         } = planned;
         let snapshots = seen::snapshots(Path::new(&planned.path));
-        let more = format!("{environment} {options:?} {tags:?} {snapshots}");
+        let files = self
+            .uses
+            .get(&planned.file)
+            .map(|it| seen::contents(&it.files));
+        let more = format!("{environment} {options:?} {tags:?} {snapshots} {files:?}");
         let entries = self.entries(planned);
         let graph = self.graphs.get(&kind)?;
         Some(seen::print(graph, entries, &more, mocks))
@@ -835,6 +839,9 @@ impl Session {
 
     fn keep_seen(&mut self, errors: &[UnhandledError]) {
         let Some(mut seen) = self.seen.take() else {
+            if !self.failed.is_empty() {
+                Seen::forget(&self.cache, self.failed.iter().map(name_of));
+            }
             return;
         };
         for file in &self.failed {
@@ -852,14 +859,17 @@ impl Session {
         let mut mocks = Mocks::default();
         for file in std::mem::take(&mut self.passed) {
             let name = name_of(&file);
-            if unclear || errors.iter().any(|it| it.path.as_ref() == Some(&file.path)) {
+            let uses = self.uses.get(&file).cloned().unwrap_or_default();
+            if unclear
+                || uses.unclear
+                || errors.iter().any(|it| it.path.as_ref() == Some(&file.path))
+            {
                 seen.failed(&name);
             } else if !partly
                 // Again, because now it is known what it imported at run time.
                 && let Some(print) = self.known.get(&file).and_then(|it| self.print(it, &mut mocks))
             {
-                let dynamic = self.dynamic.get(&file).cloned().unwrap_or_default();
-                seen.passed(name, print, dynamic);
+                seen.passed(name, print, uses);
             }
         }
         seen.write();
@@ -937,11 +947,10 @@ impl Session {
         self.setup_files(planned.kind.0)
             .chain([planned.path.clone()])
             .chain(
-                self.dynamic
+                self.uses
                     .get(&planned.file)
                     .into_iter()
-                    .flatten()
-                    .cloned(),
+                    .flat_map(|it| it.modules.iter().cloned()),
             )
     }
 
@@ -1697,8 +1706,15 @@ impl Session {
                     self.emit(Event::FileInterrupted { file });
                 }
             }
-            Reply::Done { memory, dirty } => {
-                worker.job = None;
+            Reply::Done {
+                memory,
+                dirty,
+                uses,
+            } => {
+                let kind = (worker.kind.0, has_dom(&worker.kind.1));
+                if let Some(job) = worker.job.take() {
+                    self.note_uses(&job.file, kind, uses);
+                }
                 if dirty || memory > MAX_WORKER_BYTES {
                     self.workers.swap_remove(index);
                 }
@@ -1789,6 +1805,20 @@ impl Session {
         }
     }
 
+    /// Keeps what the code of the file does not show.
+    fn note_uses(&mut self, file: &FileId, kind: (usize, bool), used: Used) {
+        let (Some(planned), Some(graph)) = (self.known.get(file), self.graphs.get(&kind)) else {
+            return;
+        };
+        let known = graph.reachable(self.entries(planned));
+        let mut new = used.modules;
+        new.retain(|id| !known.contains(id.as_str()));
+        let uses = self.uses.entry(file.clone()).or_default();
+        uses.modules.extend(new);
+        uses.files = used.files;
+        uses.unclear = used.unclear;
+    }
+
     fn note(&mut self, event: &Event) {
         if let Event::FileFinished { file, status, .. } = event {
             if *status == Status::Failed {
@@ -1822,10 +1852,8 @@ impl Session {
         let target = match graph.resolve(importer, id, &mut self.vite) {
             Some(Target::Source(id)) => {
                 if let Some(job) = &worker.job {
-                    self.dynamic
-                        .entry(job.file.clone())
-                        .or_default()
-                        .insert(id.clone());
+                    let uses = self.uses.entry(job.file.clone()).or_default();
+                    uses.modules.insert(id.clone());
                 }
                 // Too late to change engines, so the test shows what is missing.
                 if let Err(what) = graph.load([id.clone()], &mut self.vite) {
@@ -2016,7 +2044,7 @@ impl Session {
                     if self.known.remove(&file).is_some() {
                         run.remove(&file);
                         self.failed.remove(&file);
-                        self.dynamic.remove(&file);
+                        self.uses.remove(&file);
                         self.emit(Event::FileRemoved {
                             path: shown.clone(),
                         });

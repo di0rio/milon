@@ -3071,6 +3071,90 @@ fn since_last_run_leaves_out_what_would_pass_again() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
+/// Both files run in one process, which has the code of the first when the second asks for it.
+#[test]
+fn since_last_run_knows_what_every_file_used() {
+    let test = |code: &str| format!("import {{ expect, it, vi }} from 'vitest'\n{code}\n");
+    let late = test(
+        "it('x', async () => expect((await import([process.cwd(), 'late.ts'].join('/'))).v).toBeGreaterThan(0))",
+    );
+    let mock = test(
+        "import { v } from './real'\nvi.mock('./real')\nit('x', () => expect(v).toBeGreaterThan(0))",
+    );
+    let it = project(
+        "since-used",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { maxWorkers: 1 } }",
+            ),
+            ("late.ts", "export const v = 1\n"),
+            ("real.ts", "export const v = 1\n"),
+            ("needed.cjs", "module.exports = 1\n"),
+            ("late-a.test.ts", &late),
+            ("late-b.test.ts", &late),
+            ("mock-a.test.ts", &mock),
+            ("mock-b.test.ts", &mock),
+            (
+                "file.test.ts",
+                &test("it('x', () => expect('text').toMatchFileSnapshot('./out.txt'))"),
+            ),
+            (
+                "require.test.ts",
+                &test(
+                    "import { createRequire } from 'node:module'\nit('x', () => expect(createRequire(import.meta.url)('./needed.cjs')).toBeGreaterThan(0))",
+                ),
+            ),
+            (
+                "missing.test.ts",
+                &test(
+                    "const name = './comes-later'\nit('x', () => expect(import(name)).rejects.toThrow())",
+                ),
+            ),
+        ],
+    );
+    std::fs::create_dir_all(it.path("__mocks__")).unwrap();
+    it.write("__mocks__/real.ts", "export const v = 2\n");
+    let cache = std::env::temp_dir().join(format!("milon-since-used-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let run = |args: &[&str]| {
+        let mut command = command(&it.0);
+        command.args(["run", "--json"]).args(args);
+        command.env("XDG_CACHE_HOME", &cache).env_remove("CI");
+        let events = stdout(&command.output().unwrap());
+        let files: BTreeSet<_> = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["type"] == "file_finished")
+            .map(|event| {
+                let path = event["file"]["path"].as_str().unwrap();
+                path.trim_end_matches(".test.ts").to_owned()
+            })
+            .collect();
+        files.into_iter().collect::<Vec<_>>().join(" ")
+    };
+    let since = || run(&["--since-last-run"]);
+    since();
+    assert_eq!(since(), "missing", "the file can come at any time");
+    it.write("late.ts", "export const v = 3\n");
+    assert_eq!(since(), "late-a late-b missing");
+    it.write("__mocks__/real.ts", "export const v = 4\n");
+    assert_eq!(since(), "missing mock-a mock-b");
+    it.write("needed.cjs", "module.exports = 2\n");
+    assert_eq!(since(), "missing require");
+    it.write("out.txt", "other");
+    assert_eq!(since(), "file missing");
+    it.write("out.txt", "text");
+    assert_eq!(since(), "file missing");
+    assert_eq!(since(), "missing");
+    // It fails without the flag, and comes back as it was.
+    it.write("late.ts", "export const v = -1\n");
+    run(&["late-a"]);
+    it.write("late.ts", "export const v = 3\n");
+    assert_eq!(since(), "late-a missing");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 /// The two slow files go to different parts, also when Vitest runs one of them.
 #[test]
 fn parts_can_take_equally_long() {
