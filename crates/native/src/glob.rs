@@ -13,6 +13,10 @@ use regex::RegexSet;
 /// as `import.meta.glob` does.
 pub fn to_regex(glob: &str, dot: bool) -> Result<String, String> {
     let glob = glob.trim_start_matches("./");
+    // Any number of folders, twice, is still any number of folders.
+    let mut parts: Vec<&str> = glob.split('/').collect();
+    parts.dedup_by(|a, b| *a == "**" && a == b);
+    let glob = &parts.join("/");
     let chars: Vec<char> = glob.chars().collect();
     let mut out = String::new();
     // What closes each open group, innermost last, and whether a `+` can repeat it.
@@ -60,7 +64,6 @@ pub fn to_regex(glob: &str, dot: bool) -> Result<String, String> {
                     || matches!(chars.get(i + 2), Some('(' | '{' | '*'))
                     || matches!(chars.get(i + 2..i + 4), Some(['?' | '+' | '@' | '!', '(']))
                     || matches!(before, Some('(' | ')'))
-                    || chars[..i].ends_with(&['*', '*', '/'])
                 {
                     return Err(glob.to_owned());
                 }
@@ -484,6 +487,9 @@ mod tests {
             r"**.test.ts",
             r"test/*.js",
             r"**/*",
+            r"**/**/*.test.ts",
+            r"src/**/**.ts",
+            r"**/dist/**/**",
             r"src/**/*.{js,jsx,ts,tsx}",
         ] {
             assert!(to_regex(glob, true).is_ok(), "{glob}");
@@ -595,69 +601,74 @@ mod tests {
         assert!(!matcher.is_test("../other/a.ts") && !matcher.is_test("../../a.ts"));
     }
 
-    /// Two folders, because `a` cannot be a file and a folder.
-    const TREES: [&[&str]; 2] = [
-        &[
-            "a",
-            "b",
-            "ab",
-            "ba",
-            "x",
-            ".a",
-            "a.ts",
-            "b.ts",
-            ".ts",
-            ".a.ts",
-            "a.test.ts",
-            "(a)",
-            "[ab]",
-            "a+",
-            "+a",
-            "a b",
-            "$",
-            "^a",
-            "~",
-            "_",
-            "-",
-            "a-b",
-            "!a",
-            "test",
-            "a,b",
-            "{a,b}",
-            "c",
-            "abab",
-        ],
-        &[
-            "a/b",
-            "a/a",
-            "b/a",
-            "a/.a",
-            ".a/a",
-            "a/x/x",
-            "a/x/a.ts",
-            "x/a.ts",
-            "x/b/a.ts",
-            "a/x/b/a.ts",
-            "ab/(a)/b",
-            "x/[a]/a",
-            "test/a",
-            "x/a.test.ts",
-            "test/x/b.test.ts",
-            "c",
-        ],
-    ];
+    /// Windows has no files with these names.
+    #[cfg(unix)]
+    mod against_tinyglobby {
+        use super::*;
 
-    #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize)]
-    enum As {
-        Include,
-        Exclude,
-        /// `import.meta.glob`, which leaves out hidden files.
-        Import,
-    }
+        /// Two folders, because `a` cannot be a file and a folder.
+        const TREES: [&[&str]; 2] = [
+            &[
+                "a",
+                "b",
+                "ab",
+                "ba",
+                "x",
+                ".a",
+                "a.ts",
+                "b.ts",
+                ".ts",
+                ".a.ts",
+                "a.test.ts",
+                "(a)",
+                "[ab]",
+                "a+",
+                "+a",
+                "a b",
+                "$",
+                "^a",
+                "~",
+                "_",
+                "-",
+                "a-b",
+                "!a",
+                "test",
+                "a,b",
+                "{a,b}",
+                "c",
+                "abab",
+            ],
+            &[
+                "a/b",
+                "a/a",
+                "b/a",
+                "a/.a",
+                ".a/a",
+                "a/x/x",
+                "a/x/a.ts",
+                "x/a.ts",
+                "x/b/a.ts",
+                "a/x/b/a.ts",
+                "ab/(a)/b",
+                "x/[a]/a",
+                "test/a",
+                "x/a.test.ts",
+                "test/x/b.test.ts",
+                "c",
+            ],
+        ];
 
-    /// The files that tinyglobby finds, which looks for them in Vitest and in Vite.
-    fn tinyglobby(kind: As, folder: &Path, globs: &[String]) -> Vec<Vec<String>> {
-        let script = "const { globSync } = require('node:module').createRequire(process.argv[1])('tinyglobby')
+        #[derive(Clone, Copy, PartialEq, Debug, serde::Serialize)]
+        enum As {
+            Include,
+            Exclude,
+            /// `import.meta.glob`, which leaves out hidden files.
+            Import,
+        }
+
+        /// The files that tinyglobby finds, which looks for them in Vitest and in Vite.
+        fn tinyglobby(kind: As, folder: &Path, globs: &[String]) -> Vec<Vec<String>> {
+            let script = "const { globSync } = require('node:module').createRequire(process.argv[1])('tinyglobby')
 let text = ''
 process.stdin.on('data', data => (text += data)).on('end', () => {
   const [kind, cwd, globs] = JSON.parse(text)
@@ -665,117 +676,115 @@ process.stdin.on('data', data => (text += data)).on('end', () => {
   const find = glob => (kind === 'Exclude' ? globSync('**/*', { ...options, ignore: [glob] }) : globSync([glob], options))
   console.log(JSON.stringify(globs.map(glob => find(glob).sort())))
 })";
-        let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/x.js");
-        let mut node = std::process::Command::new("node")
-            .args(["-e", script, fixtures])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let input = node.stdin.take().unwrap();
-        serde_json::to_writer(input, &(kind, folder, globs)).unwrap();
-        let output = node.wait_with_output().unwrap();
-        serde_json::from_slice(&output.stdout).unwrap()
-    }
-
-    /// `None` is fine, because then Vitest runs the tests. Another answer is not.
-    fn milon(kind: As, folder: &Path, paths: &[&str], glob: &str) -> Option<Vec<String>> {
-        let one = [glob.to_owned()];
-        let mut found: Vec<_> = match kind {
-            As::Import => {
-                let regex = to_regex(&from_dir(Path::new(""), glob), false).ok()?;
-                let regex = regex::Regex::new(&regex).ok()?;
-                let paths = paths.iter().filter(|path| regex.is_match(path));
-                paths.map(|path| (*path).to_owned()).collect()
-            }
-            _ => {
-                let all = ["**/*".to_owned()];
-                let (include, exclude): (&[_], &[_]) = match kind {
-                    As::Exclude => (&all, &one),
-                    _ => (&one, &[]),
-                };
-                let matcher = Arc::new(Matcher::new(folder, include, exclude, &[]).ok()?);
-                let files = matcher.find_all().into_iter();
-                files.map(|file| relative(folder, &file)).collect()
-            }
-        };
-        found.sort();
-        Some(found)
-    }
-
-    fn compare(kind: As) {
-        use proptest::{prelude::*, strategy::ValueTree, test_runner::TestRunner};
-        let part = prop::sample::select(vec![
-            "a", "b", "x", ".", "-", "/", "/", "*", "**", "**/", "/**", "?", "(", ")", "|", "{",
-            "}", ",", "[", "]", "!", "+", "@(", "*(", "+(", "?(", "[ab]", "{a,b}", "[!a]", "[a-c]",
-            ".ts", "test", "(a|b)", "_", "$", "^", "~", " ", r"\(",
-        ]);
-        let glob = prop::collection::vec(part, 1..7)
-            .prop_map(|it| it.concat().trim_start_matches('/').to_owned());
-        let count = std::env::var("CASES").map_or(400, |it| it.parse().unwrap());
-        let mut runner = TestRunner::deterministic();
-        let mut wrong = vec![];
-        for (index, paths) in TREES.iter().enumerate() {
-            let name = format!("milon-globs-{}-{kind:?}-{index}", std::process::id());
-            let folder = std::env::temp_dir().join(name);
-            for path in *paths {
-                let file = folder.join(path);
-                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-                std::fs::write(file, "").unwrap();
-            }
-            let folder = crate::real_path(&folder).unwrap();
-            let (mut globs, mut ours) = (vec![], vec![]);
-            while globs.len() < count {
-                let glob = glob.new_tree(&mut runner).unwrap().current();
-                // A glob that goes up finds other folders of this computer. Nobody writes the
-                // others, and `from_dir` makes them shorter in another way.
-                let short = from_dir(Path::new(""), &glob);
-                if short.is_empty() || glob.contains("..") || glob.contains("//") {
-                    continue;
-                }
-                if let Some(found) = milon(kind, &folder, paths, &glob) {
-                    ours.push(found);
-                    globs.push(glob);
-                }
-            }
-            let theirs = tinyglobby(kind, &folder, &globs);
-            std::fs::remove_dir_all(&folder).unwrap();
-            for ((glob, ours), theirs) in globs.iter().zip(ours).zip(theirs) {
-                let only = |a: &[String], b: &[String]| -> Vec<_> {
-                    a.iter().filter(|it| !b.contains(it)).cloned().collect()
-                };
-                if ours != theirs {
-                    let (more, less) = (only(&ours, &theirs), only(&theirs, &ours));
-                    wrong.push(format!("{glob:?} only milon {more:?} only Vitest {less:?}"));
-                }
-            }
+            let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/x.js");
+            let mut node = std::process::Command::new("node")
+                .args(["-e", script, fixtures])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let input = node.stdin.take().unwrap();
+            serde_json::to_writer(input, &(kind, folder, globs)).unwrap();
+            let output = node.wait_with_output().unwrap();
+            serde_json::from_slice(&output.stdout).unwrap()
         }
-        wrong.sort_by_key(|it| (it.len(), it.clone()));
-        wrong.dedup();
-        assert!(
-            wrong.is_empty(),
-            "{kind:?} {} of {count}\n{}",
-            wrong.len(),
-            wrong[..wrong.len().min(60)].join("\n")
-        );
-    }
 
-    #[cfg(unix)] // Windows has no files with these names.
-    #[test]
-    fn a_glob_finds_what_vitest_finds() {
-        compare(As::Include);
-    }
+        /// `None` is fine, because then Vitest runs the tests. Another answer is not.
+        fn milon(kind: As, folder: &Path, paths: &[&str], glob: &str) -> Option<Vec<String>> {
+            let one = [glob.to_owned()];
+            let mut found: Vec<_> = match kind {
+                As::Import => {
+                    let regex = to_regex(&from_dir(Path::new(""), glob), false).ok()?;
+                    let regex = regex::Regex::new(&regex).ok()?;
+                    let paths = paths.iter().filter(|path| regex.is_match(path));
+                    paths.map(|path| (*path).to_owned()).collect()
+                }
+                _ => {
+                    let all = ["**/*".to_owned()];
+                    let (include, exclude): (&[_], &[_]) = match kind {
+                        As::Exclude => (&all, &one),
+                        _ => (&one, &[]),
+                    };
+                    let matcher = Arc::new(Matcher::new(folder, include, exclude, &[]).ok()?);
+                    let files = matcher.find_all().into_iter();
+                    files.map(|file| relative(folder, &file)).collect()
+                }
+            };
+            found.sort();
+            Some(found)
+        }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_glob_excludes_what_vitest_excludes() {
-        compare(As::Exclude);
-    }
+        fn compare(kind: As) {
+            use proptest::{prelude::*, strategy::ValueTree, test_runner::TestRunner};
+            let part = prop::sample::select(vec![
+                "a", "b", "x", ".", "-", "/", "/", "*", "**", "**/", "/**", "?", "(", ")", "|",
+                "{", "}", ",", "[", "]", "!", "+", "@(", "*(", "+(", "?(", "[ab]", "{a,b}", "[!a]",
+                "[a-c]", ".ts", "test", "(a|b)", "_", "$", "^", "~", " ", r"\(",
+            ]);
+            let glob = prop::collection::vec(part, 1..7)
+                .prop_map(|it| it.concat().trim_start_matches('/').to_owned());
+            let count = std::env::var("CASES").map_or(400, |it| it.parse().unwrap());
+            let mut runner = TestRunner::deterministic();
+            let mut wrong = vec![];
+            for (index, paths) in TREES.iter().enumerate() {
+                let name = format!("milon-globs-{}-{kind:?}-{index}", std::process::id());
+                let folder = std::env::temp_dir().join(name);
+                for path in *paths {
+                    let file = folder.join(path);
+                    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                    std::fs::write(file, "").unwrap();
+                }
+                let folder = crate::real_path(&folder).unwrap();
+                let (mut globs, mut ours) = (vec![], vec![]);
+                while globs.len() < count {
+                    let glob = glob.new_tree(&mut runner).unwrap().current();
+                    // A glob that goes up finds other folders of this computer. Nobody writes the
+                    // others, and `from_dir` makes them shorter in another way.
+                    let short = from_dir(Path::new(""), &glob);
+                    if short.is_empty() || glob.contains("..") || glob.contains("//") {
+                        continue;
+                    }
+                    if let Some(found) = milon(kind, &folder, paths, &glob) {
+                        ours.push(found);
+                        globs.push(glob);
+                    }
+                }
+                let theirs = tinyglobby(kind, &folder, &globs);
+                std::fs::remove_dir_all(&folder).unwrap();
+                for ((glob, ours), theirs) in globs.iter().zip(ours).zip(theirs) {
+                    let only = |a: &[String], b: &[String]| -> Vec<_> {
+                        a.iter().filter(|it| !b.contains(it)).cloned().collect()
+                    };
+                    if ours != theirs {
+                        let (more, less) = (only(&ours, &theirs), only(&theirs, &ours));
+                        wrong.push(format!("{glob:?} only milon {more:?} only Vitest {less:?}"));
+                    }
+                }
+            }
+            wrong.sort_by_key(|it| (it.len(), it.clone()));
+            wrong.dedup();
+            assert!(
+                wrong.is_empty(),
+                "{kind:?} {} of {count}\n{}",
+                wrong.len(),
+                wrong[..wrong.len().min(60)].join("\n")
+            );
+        }
 
-    #[cfg(unix)]
-    #[test]
-    fn a_glob_imports_what_vite_imports() {
-        compare(As::Import);
+        #[test]
+        fn a_glob_finds_what_vitest_finds() {
+            compare(As::Include);
+        }
+
+        #[test]
+        fn a_glob_excludes_what_vitest_excludes() {
+            compare(As::Exclude);
+        }
+
+        #[test]
+        fn a_glob_imports_what_vite_imports() {
+            compare(As::Import);
+        }
     }
 
     #[test]
