@@ -66,6 +66,8 @@ struct Side {
     gone: bool,
     /// How many runs the native engine and this one still have to finish.
     owed: [usize; 2],
+    /// Whether each of them said that a run started, and not yet that it ended.
+    running: [bool; 2],
     /// Whether some file runs in the current run, in each of them.
     has_files: [bool; 2],
     /// The run that both work on was announced.
@@ -85,6 +87,11 @@ impl Side {
             Event::RunStarted {
                 files, complete, ..
             } => {
+                // The compiler of the type tests starts runs by itself. An order that ends one
+                // gets a single end for both.
+                if std::mem::replace(&mut self.running[from], true) && self.owed[from] > 1 {
+                    self.owed[from] -= 1;
+                }
                 // Nobody asked for it, so a file changed.
                 if self.owed[from] == 0 {
                     self.owed[from] = 1;
@@ -107,6 +114,7 @@ impl Side {
                 duration_ms,
                 errors,
             } => {
+                self.running[from] = false;
                 self.owed[from] = self.owed[from].saturating_sub(1);
                 let empty = |outcome, had_files: bool, errors: &[_]| {
                     outcome == Outcome::Failed && !had_files && errors.is_empty()
@@ -309,6 +317,7 @@ impl Engine {
                             files: BTreeSet::new(),
                             gone: false,
                             owed: [0, 0],
+                            running: [false; 2],
                             has_files: [false; 2],
                             open: false,
                             ended: None,
@@ -943,6 +952,7 @@ mod merging {
             files: BTreeSet::new(),
             gone: false,
             owed: [0, 0],
+            running: [false; 2],
             has_files: [false; 2],
             open: false,
             ended: None,
@@ -1008,6 +1018,54 @@ mod merging {
                     let count = usize::from(a.error) + usize::from(b.error);
                     assert_eq!(errors.len(), count, "{what}");
                     assert!(side.owed == [0, 0] && !side.open && side.ended.is_none());
+                }
+            }
+        }
+    }
+
+    /// While watching, the compiler of the type tests starts runs by itself, and an order can come
+    /// at any moment. Whatever comes first, the last word is that the run ended.
+    #[tokio::test]
+    async fn a_run_always_ends_while_watching() {
+        // `o` is an order for a type test, `S` a start and `F` an end that Vitest says.
+        let vitest = [
+            "oSF", "SFoSF", "SoFSF", "SoSF", "oSSF", "SSoSF", "SoSSF", "ooSFSF", "ooSSF",
+        ];
+        let passed = Said {
+            files: true,
+            outcome: Outcome::Passed,
+            error: false,
+        };
+        let type_test = FileId {
+            path: "1.test.ts".into(),
+            project: None,
+        };
+        let order = Command::Run {
+            files: vec![type_test.clone()],
+            filters: vec![],
+            changed: None,
+            name_pattern: None,
+            update: false,
+        };
+        let mut side = side();
+        side.files.insert(type_test);
+        for vitest in vitest {
+            // The native engine can notice changes in between.
+            for native in ["", "SF", "SFSF"] {
+                for turns in orders(native.len(), vitest.len()) {
+                    let mut left = [native.chars(), vitest.chars()];
+                    let mut last = None;
+                    for &from in &turns {
+                        let [start, end] = events(from, passed);
+                        match left[from].next().unwrap() {
+                            'o' => drop(side.divide(&order)),
+                            'S' => last = side.merge(from, start),
+                            _ => last = side.merge(from, end),
+                        }
+                    }
+                    let what = format!("{vitest} {native} {turns:?}");
+                    assert!(matches!(last, Some(Event::RunFinished { .. })), "{what}");
+                    assert_eq!(side.owed, [0, 0], "{what}");
                 }
             }
         }

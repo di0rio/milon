@@ -13,6 +13,7 @@ How sure a check is:
 | Parts of `--shard` hold every file once, and differ by one file at most | Proved, see below. The code is exhausted up to 40 files in 44 parts | `session.rs` |
 | Rust and `vitest_adapter.mjs` split in the same way | Exhausted for 7 counts, with names that JavaScript and Rust sort differently | `session.rs` |
 | Two engines look like one run, whichever ends first | Exhausted for one run: every pair of results in every order | `engine.rs` |
+| While watching, a run always ends, also when the compiler of the type tests starts one by itself | Exhausted for 9 ways in which an order can meet such runs, in every order with up to 2 runs of the native engine | `engine.rs` |
 | A date in the JUnit report is right | Exhausted for each day until 2400 | `junit.rs` |
 | A glob finds, leaves out and imports the same files as `tinyglobby`, or Vitest runs the project | Searched | `glob.rs` |
 | `expect` passes, fails and explains like Vitest | Searched, 390,000 answers | `fixtures/parity/src/random.test.ts` |
@@ -42,6 +43,7 @@ Each of these gave a wrong answer in silence. They are fixed, with a test.
 - `exclude: ['**/x']` left out every folder, and `exclude: ['**.test.ts']` missed the ones in folders.
 - `include: ['a.test.ts|b.test.ts']` found nothing, and `a/**` did not find a file called `a`.
 - With type tests and no file to run, the exit code depended on which engine ended first.
+- With type tests, an order that met a run of the compiler left the interface at "running" until the next save.
 - Vitest and milon split project names with some letters differently, so a file could be in no part.
 - A folder called `..a` lost its dots.
 - A tab in a test name became a space in the JUnit report.
