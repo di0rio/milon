@@ -2603,8 +2603,12 @@ socket.onclose = ({ wasClean }) => console.log(`clean: ${wasClean}`)
         .arg(address.to_string())
         .output()
         .unwrap();
+    if stdout(&client) != "clean: true\n" {
+        // It can still wait for a debugger.
+        milon.kill().unwrap();
+        panic!("{}{}", stdout(&client), stderr(&client));
+    }
     assert_eq!(milon.wait().unwrap().code(), Some(0));
-    assert_eq!(stdout(&client), "clean: true\n", "{}", stderr(&client));
 }
 
 /// Stands in for the plugins of Vue and Svelte, whose results stay in the cache.

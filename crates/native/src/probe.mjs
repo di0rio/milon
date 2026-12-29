@@ -215,6 +215,7 @@ try {
         file_parallelism: test.fileParallelism !== false,
         group_order: test.sequence?.groupOrder ?? 0,
         threads: test.pool === 'threads',
+        debugger: !!project.forWorker.debugger,
         inline: [test.server?.deps?.inline ?? []].flat(2).filter(value => value !== true).map(pattern),
         inline_all: test.server?.deps?.inline === true,
         external: [test.server?.deps?.external ?? []].flat(2).map(pattern),

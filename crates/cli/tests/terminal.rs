@@ -53,6 +53,7 @@ struct Terminal {
     child: Box<dyn Child + Send + Sync>,
     input: Arc<Mutex<Box<dyn Write + Send>>>,
     screen: Arc<Mutex<vt100::Parser>>,
+    raw: Arc<Mutex<Vec<u8>>>,
     // Closing it would end the program.
     _master: Box<dyn MasterPty + Send>,
 }
@@ -65,6 +66,11 @@ impl Terminal {
         command.arg("--root");
         command.arg(&project.0);
         command.cwd(&project.0);
+        // On Windows it would take `PATH` from the registry, with another Node.js.
+        command.env_clear();
+        for (name, value) in std::env::vars_os() {
+            command.env(name, value);
+        }
         // There, milon only prints.
         command.env_remove("CI");
         command.env("TERM", "xterm-256color");
@@ -74,32 +80,44 @@ impl Terminal {
         let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let [rows, columns] = [SIZE.rows, SIZE.cols].map(|it| it.try_into().unwrap());
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, columns, 0)));
-        let (answers, shown) = (Arc::clone(&input), Arc::clone(&screen));
+        let raw = Arc::new(Mutex::new(vec![]));
+        let (answers, shown, heard) = (Arc::clone(&input), Arc::clone(&screen), Arc::clone(&raw));
         std::thread::spawn(move || {
             let mut bytes = [0; 4096];
+            let mut answered = 0;
             while let Ok(count @ 1..) = output.read(&mut bytes) {
-                let bytes = &bytes[..count];
                 let (row, column) = {
                     let mut screen = shown.lock().unwrap();
-                    screen.process(bytes);
+                    screen.process(&bytes[..count]);
                     screen.screen().cursor_position()
                 };
-                // What a terminal answers: where the cursor is, and what kind it is.
-                let asks = |what: &[u8]| bytes.windows(what.len()).any(|it| it == what);
-                let mut answers = answers.lock().unwrap();
-                if asks(b"\x1b[6n") {
-                    let _ = write!(answers, "\x1b[{};{}R", row + 1, column + 1);
+                let mut said = heard.lock().unwrap();
+                said.extend_from_slice(&bytes[..count]);
+                // What a terminal answers: where the cursor is, and what kind it is. A question
+                // can come in two parts.
+                while let Some(at) = said[answered..].iter().position(|it| *it == 0x1b) {
+                    let question = &said[answered + at..];
+                    let answer = if question.starts_with(b"\x1b[6n") {
+                        format!("\x1b[{};{}R", row + 1, column + 1)
+                    } else if question.starts_with(b"\x1b[c") {
+                        "\x1b[?62;c".into()
+                    } else if question.len() < 4 {
+                        break;
+                    } else {
+                        String::new()
+                    };
+                    answered += at + 1;
+                    let mut answers = answers.lock().unwrap();
+                    let _ = answers.write_all(answer.as_bytes());
+                    let _ = answers.flush();
                 }
-                if asks(b"\x1b[c") {
-                    let _ = write!(answers, "\x1b[?62;c");
-                }
-                let _ = answers.flush();
             }
         });
         Self {
             child,
             input,
             screen,
+            raw,
             _master: pair.master,
         }
     }
@@ -114,10 +132,17 @@ impl Terminal {
         self.screen.lock().unwrap().screen().contents()
     }
 
-    fn wait_for(&self, text: &str) {
+    /// What to know when something did not come.
+    fn state(&mut self) -> String {
+        let raw = self.raw.lock().unwrap().escape_ascii().to_string();
+        let ended = self.child.try_wait();
+        format!("{}\nended: {ended:?}\nraw: {raw}", self.text())
+    }
+
+    fn wait_for(&mut self, text: &str) {
         let end = Instant::now() + Duration::from_secs(30);
         while !self.text().contains(text) {
-            assert!(Instant::now() < end, "no \"{text}\" in\n{}", self.text());
+            assert!(Instant::now() < end, "no \"{text}\" in\n{}", self.state());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -128,7 +153,7 @@ impl Terminal {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status.exit_code();
             }
-            assert!(Instant::now() < end, "milon did not end\n{}", self.text());
+            assert!(Instant::now() < end, "milon did not end\n{}", self.state());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -180,7 +205,7 @@ it('never ends', () => {
         if let Some(pid) = pid.strip_suffix('.') {
             break pid.to_owned();
         }
-        assert!(Instant::now() < end, "no test\n{}", terminal.text());
+        assert!(Instant::now() < end, "no test\n{}", terminal.state());
         std::thread::sleep(Duration::from_millis(20));
     };
     terminal.press("\x03");

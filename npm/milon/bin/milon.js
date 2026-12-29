@@ -28,7 +28,7 @@ if (!windows && process.execve) {
 }
 // Without `execve`, a signal for this process alone would be lost: milon cannot get it from here,
 // because the terminal sends Ctrl-C to both, and a second one skips the teardown.
-if (!windows && !process.versions.bun) stop(`milon needs Node.js 22.15 or newer, and this is ${process.version}. Update Node.js`)
+if (!windows && !process.versions.bun) stop(`milon needs Node.js 22.15, 23.11 or newer, and this is ${process.version}. Update Node.js`)
 
 const child = spawn(path, process.argv.slice(2), { stdio: 'inherit' })
 child.on('error', error => stop(`could not start milon: ${error.message}`))

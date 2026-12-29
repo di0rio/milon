@@ -24,7 +24,7 @@
     "THIRD-PARTY-LICENSES.txt"
   ],
   "engines": {
-    "node": ">=22.15"
+    "node": "^22.15.0 || >=23.11.0"
   },
   "repository": {
     "type": "git",

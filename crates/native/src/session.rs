@@ -1368,7 +1368,7 @@ impl Session {
 
     /// A debugger should see that the run is over, and not a lost connection.
     async fn leave_debugger(&mut self) {
-        if !self.settings.options.contains_key("inspectBrk") {
+        if !self.config.projects.iter().any(|it| it.debugger) {
             return;
         }
         // One that still runs a file can stand at a breakpoint, and would never answer.

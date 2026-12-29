@@ -36,6 +36,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 
 ## Different, and seldom noticed
 
+- With `--inspect-brk`, milon keeps the debugger for all files, and Vitest closes it after each one. When a file needs another process, such as one with another environment, the connection is lost, and the debugger has to attach again.
 - A test with a limit of a few milliseconds can fail more often than in Vitest when all files run, because the processors are busy. `--max-workers` with a lower number helps.
 - Type tests run at the same time as the others, and Vitest runs them last. So `--bail` does not leave them out, and a coverage report is also written when only a type test failed. The exit code is the same.
 - A cleanup that fails in a fixture of the worker fails the run. Vitest can lose that error.
