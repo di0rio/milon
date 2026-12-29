@@ -22,6 +22,10 @@ How sure a check is:
 | A test name cannot start a command of GitHub Actions or leave its line | Searched | `report.rs` |
 | No key, event or window size breaks the interface | Searched | `view.rs` |
 | `join` undoes `relative` | Searched | `glob.rs` |
+| Parts put together by `milon merge` say the same as one run | Searched | `properties.rs` |
+| Any filter, `-t` and `--shard` runs the same tests in both engines | Searched | `properties.rs` |
+| A used cache says the same as a new one, whatever changed in between | Searched | `properties.rs` |
+| Ctrl-C at any moment ends milon and all its processes | Searched, 100 moments | `properties.rs` |
 | `OWN`, `PRINTERS` and `CLOUDS` are the same in each place | Compared | `cli/tests/vitest.rs` |
 
 ## Proof: no file is lost between shards
@@ -45,3 +49,26 @@ Each of these gave a wrong answer in silence. They are fixed, with a test.
 - Vitest and milon split project names with some letters differently, so a file could be in no part.
 - A folder called `..a` lost its dots.
 - A tab in a test name became a space in the JUnit report.
+
+## Past bugs and the rule that covers them now
+
+There are 63 fixes up to version 0.4.1. A rule for all input can only cover the ones that break a rule, and the others stay with the test of their case. The table says which rule looks for that kind of bug. Nobody brought each bug back to see the rule fail, so the tests that came with the fixes stay too.
+
+| Rule | Fixes |
+|---|---|
+| A glob or a choice finds the same files | `bb8edcf` `1c2ca4b` `f6ca9b5` `00eff0d` `9f5aa78` |
+| Nothing passes between files | `b50db47` `942e226` `94d559a` `664d38e` `5aaf9db` |
+| A used cache says the same as a new one | `ca3b388` `cf87d1a` `a04d691` `eadd409` `2b87448` |
+| Parts say the same as one run | `7227b34` `7aef86e` `e37a2ed` `9fdca4d` |
+| Two engines look like one run | `2c316a5` `18bbe3c` `3245185` |
+| Ctrl-C ends everything | `7b097bc` `7d8ba91` `d72fa38` `dfe7ec0` `24098ad` |
+| Nothing breaks the interface | `9d7429d` `7a0a074` `b61a83c` |
+| Lists are the same in each place | `7ad894a` `6c720da` `53ab2ba` |
+
+Not a rule for all input, so tested by example:
+
+- **How one feature of Vite, Vitest or a package behaves**: `3b81342` `a691030` `c9bf1c4` `53d39e2` `c0a7d28` `17fd2b2` `e7e7127` `08370b3` `240c615` `d126c23` `8e63ba8` `f679402` `29d3ec3` `126033b` `20387e8` `7f3ed88` `72af9a6` `53e961d` `ffc05b8`. `compare/` runs real projects for the ones that nobody thought of.
+- **Something of Windows**, tested by the CI there: `d76f10b` `01f99aa` `88ebe9d` `8ddd346`.
+- **The package and its files**, tested by `npm/try.mjs` or by `pack.mjs` itself: `6bac26b` `42b4bab` `b9a3581`.
+- **The cache folder**: `94faacc` `5c0d6af`.
+- **Only words**: `167f823` `60031fc`.
