@@ -74,6 +74,12 @@ impl Terminal {
         // There, milon only prints.
         command.env_remove("CI");
         command.env("TERM", "xterm-256color");
+        // A program that starts others without Ctrl-C, as some CIs do, passes that on to them.
+        #[cfg(windows)]
+        assert_ne!(
+            unsafe { windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0) },
+            0
+        );
         let child = pair.slave.spawn_command(command).unwrap();
         drop(pair.slave);
         let mut output = pair.master.try_clone_reader().unwrap();
