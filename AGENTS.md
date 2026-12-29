@@ -68,6 +68,7 @@ The native engine, `crates/native/src`:
 | `runtime/` | What a test file uses: `runner`, `expect`, `spy`, `timers`, `snapshot`, `modules` (runs compiled files and mocks), `environment` (jsdom and others). `chai.mjs` is a copy of chai |
 | `setup.rs`, `setup.mjs` | `globalSetup` and its teardown, in a process of their own |
 | `vite.rs`, `vite.mjs` | Compiles with the project's own Vite what Rust cannot, and `graph.rs` keeps the result |
+| `start.mjs` | Starts `worker.mjs` with what V8 compiled before |
 | `thread.mjs` | Runs `worker.mjs` in a thread, for `pool: 'threads'` |
 | `logs.mjs` | Asks the `onConsoleLog` of the config about each log |
 | `coverage.mjs`, `reports.mjs` | The coverage report, and the reporters of the config |
