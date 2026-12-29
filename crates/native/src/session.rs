@@ -328,7 +328,6 @@ impl Session {
             Ok(config) => config,
             // Vitest would only fail in the same way, so there is no fallback.
             Err(Failure::Invalid(message)) => {
-                let message = format!("Vitest could not start: {message}");
                 let _ = outputs.send(Output::Event(Event::Fatal { message }));
                 return Ok(None);
             }
@@ -1747,14 +1746,14 @@ impl Session {
                 Err(failure @ (Failure::Invalid(_) | Failure::Broken(_))) => {
                     if !self.broken {
                         let reason = match failure {
-                            Failure::Invalid(message) => {
-                                format!("a config that Vitest could not load ({message})")
+                            Failure::Invalid(message) => message,
+                            Failure::Broken(reason) | Failure::Unsupported(reason) => {
+                                format!("of {reason}")
                             }
-                            Failure::Broken(reason) | Failure::Unsupported(reason) => reason,
                         };
                         let reason = reason.lines().next().unwrap_or_default();
                         self.emit(Event::Warning {
-                            message: format!("milon keeps the old config, because of {reason}"),
+                            message: format!("milon keeps the old config, because {reason}"),
                         });
                     }
                     self.broken = true;

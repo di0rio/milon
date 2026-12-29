@@ -2046,6 +2046,28 @@ fn github_gets_the_place_of_a_failure() {
     );
 }
 
+#[test]
+fn a_project_without_vite_is_told_so() {
+    // Not in `fixtures`, where Node.js finds the packages of the folder above.
+    let folder = std::env::temp_dir().join(format!("milon-no-vite-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.test.ts"), "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_milon"))
+        .arg("run")
+        .current_dir(&folder)
+        .env("XDG_CACHE_HOME", folder.join("cache"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let errors = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{errors}");
+    assert!(
+        errors.starts_with("error: Vite is not installed in "),
+        "{errors}"
+    );
+    assert_eq!(errors.lines().count(), 1, "{errors}");
+}
+
 /// The plugin makes up a module, reads files of its own kind and changes the others.
 const PLUGINS: [(&str, &str); 7] = [
     (
@@ -2998,7 +3020,7 @@ fn a_config_that_does_not_load_is_reported_once() {
         let text = stdout(&output) + &errors;
         assert_eq!(output.status.code(), Some(2), "{name} {text}");
         assert!(!errors.contains("own engine"), "{name} {errors}");
-        let start = "error: Vitest could not start:";
+        let start = "error: the config cannot be used:";
         assert_eq!(errors.matches(start).count(), 1, "{name} {errors}");
         assert_eq!(text.matches(said).count(), 1, "{name} {text}");
     }

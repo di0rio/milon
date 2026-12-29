@@ -503,6 +503,8 @@ function answerConfig(vite) {
   console.warn = (...args) => String(args[0]).includes("'vitest/config'") || warn(...args)
 }
 
+export class NoVite extends Error {}
+
 /** The project's Vitest, and the Vite that it uses. Without Vitest, the rules are the ones of 5. */
 export async function installed(root) {
   const fromRoot = createRequire(resolve(root, 'x.js'))
@@ -510,7 +512,13 @@ export async function installed(root) {
   try {
     found = fromRoot.resolve('vitest/package.json')
   } catch {
-    const vite = pathToFileURL(join(dirname(fromRoot.resolve('vite/package.json')), 'dist/node/index.js')).href
+    let folder
+    try {
+      folder = dirname(fromRoot.resolve('vite/package.json'))
+    } catch {
+      throw new NoVite(`Vite is not installed in ${root}. Run milon inside a package that uses Vitest or Vite, or install it with: npm install -D vite`)
+    }
+    const vite = pathToFileURL(join(folder, 'dist/node/index.js')).href
     answerConfig(vite)
     return { folder: slashes(realpathSync(root)), version: '5.1.2', vite: await import(vite) }
   }

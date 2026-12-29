@@ -3,7 +3,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { serialize } from 'node:v8'
-import { clean, installed, list, open } from './config.mjs'
+import { clean, installed, list, NoVite, open } from './config.mjs'
 
 process.execArgv = []
 
@@ -285,6 +285,8 @@ try {
     })
   }
 } catch (error) {
-  if (refused) write({ invalid: clean(error?.message ?? error) })
+  // Vitest would fail in the same way, so nothing falls back to it.
+  if (refused) write({ invalid: `the config cannot be used: ${clean(error?.message ?? error)}` })
+  else if (error instanceof NoVite) write({ invalid: error.message })
   else write({ broken: `a config that could not be loaded here (${error.message})` })
 }
