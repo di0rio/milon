@@ -2563,6 +2563,50 @@ fn a_debugger_can_attach() {
     assert!(said.contains("This project runs with Vitest's"), "{said}");
 }
 
+#[test]
+fn a_debugger_sees_the_end_of_the_run() {
+    // Resumes at each stop, and says how the connection ended.
+    let client = "const [address] = process.argv.slice(2)
+const [{ webSocketDebuggerUrl }] = await (await fetch(`http://${address}/json/list`)).json()
+const socket = new WebSocket(webSocketDebuggerUrl)
+let id = 0
+const say = method => socket.send(JSON.stringify({ id: ++id, method }))
+socket.onopen = () => ['Debugger.enable', 'Runtime.runIfWaitingForDebugger'].forEach(say)
+socket.onmessage = ({ data }) => JSON.parse(data).method === 'Debugger.paused' && say('Debugger.resume')
+socket.onclose = ({ wasClean }) => console.log(`clean: ${wasClean}`)
+";
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let it = project(
+        "inspect-end",
+        &[
+            ("client.mjs", client),
+            ("a.test.ts", test),
+            ("b.test.ts", test),
+        ],
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let mut milon = command(&it.0)
+        .args(["--engine=native", &format!("--inspect-brk={address}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    while std::net::TcpStream::connect(address).is_err() {
+        assert!(Instant::now() < end, "the debugger never opened");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let client = Command::new("node")
+        .arg(it.path("client.mjs"))
+        .arg(address.to_string())
+        .output()
+        .unwrap();
+    assert_eq!(milon.wait().unwrap().code(), Some(0));
+    assert_eq!(stdout(&client), "clean: true\n", "{}", stderr(&client));
+}
+
 /// Stands in for the plugins of Vue and Svelte, whose results stay in the cache.
 #[test]
 fn the_cache_of_components_is_never_old() {

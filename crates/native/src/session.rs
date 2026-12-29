@@ -1336,6 +1336,7 @@ impl Session {
     /// It can take as long as it needs, as with Vitest. Returns `false` when milon is gone,
     /// which also ends the wait.
     pub async fn stop_setup(&mut self, commands: &mut mpsc::UnboundedReceiver<Command>) -> bool {
+        self.leave_debugger().await;
         self.workers.clear();
         self.setup = None;
         let Some(mut host) = self.host.take() else {
@@ -1361,6 +1362,27 @@ impl Session {
                     }
                     _ => {}
                 },
+            }
+        }
+    }
+
+    /// A debugger should see that the run is over, and not a lost connection.
+    async fn leave_debugger(&mut self) {
+        if !self.settings.options.contains_key("inspectBrk") {
+            return;
+        }
+        // One that still runs a file can stand at a breakpoint, and would never answer.
+        self.workers.retain(|it| it.ready && it.job.is_none());
+        for worker in &self.workers {
+            worker.send(&Order::Close);
+        }
+        let end = Instant::now() + CANCEL_GRACE;
+        while !self.workers.is_empty() {
+            match tokio::time::timeout_at(end.into(), self.replies.recv()).await {
+                Ok(Some((HOST, reply))) => drop(self.host_said(reply)),
+                Ok(Some((id, Reply::Exited))) => self.workers.retain(|it| it.id != id),
+                Ok(Some(_)) => {}
+                Err(_) | Ok(None) => return,
             }
         }
     }

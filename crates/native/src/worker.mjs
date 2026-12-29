@@ -577,8 +577,8 @@ const shared = new Set()
 {
   const builtin = process.getBuiltinModule
   const roots = [
-    // Reading creates them. Storage prints a warning.
-    ...Reflect.ownKeys(globalThis).filter(key => !/Storage$/.test(String(key))).map(key => globalThis[key]),
+    // Reading creates them. `localStorage` prints a warning.
+    ...Reflect.ownKeys(globalThis).filter(key => key !== 'localStorage' && key !== 'sessionStorage').map(key => globalThis[key]),
     process, process.stdin, process.stdout, process.stderr,
     ...['fs', 'fs/promises', 'path', 'os', 'child_process', 'http', 'https', 'net', 'dns', 'dns/promises', 'crypto', 'timers', 'timers/promises', 'util', 'url', 'events', 'stream', 'stream/promises', 'module', 'zlib', 'worker_threads', 'tls', 'buffer', 'perf_hooks', 'readline', 'readline/promises', 'assert', 'async_hooks', 'cluster', 'dgram', 'diagnostics_channel', 'http2', 'path/win32', 'querystring', 'stream/consumers', 'stream/web', 'string_decoder', 'tty', 'v8', 'vm'].map(builtin),
     // Behind getters, which the walk below does not call.
@@ -757,7 +757,13 @@ function restoreGlobals() {
   timers.clear()
 }
 
+// Node.js has them since version 25. The storage of a page is another one, and goes with it.
+const sessionStorageOfNode = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')?.get
+const clearStorage = globalThis.Storage?.prototype.clear
+
 function restoreProcess(environment) {
+  // `localStorage` is a file that the project asks for, so Vitest keeps it too.
+  if (sessionStorageOfNode) clearStorage.call(sessionStorageOfNode.call(globalThis))
   for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key]
   for (const key in environment) if (process.env[key] !== environment[key]) process.env[key] = environment[key]
   if (process.cwd() !== startFolder) process.chdir(startFolder)
@@ -863,6 +869,13 @@ async function openDebugger({ host, port, waits, stops }) {
     breakpoints.post('Debugger.enable')
   }
   breakpoints.post('Debugger.setBreakpointByUrl', { lineNumber: 0, url: pathToFileURL(job.path).href })
+}
+
+/** Tells the debugger that this process ends. Otherwise it only sees a lost connection. */
+async function closeDebugger() {
+  if (!baseConfig?.debugger) return
+  breakpoints?.disconnect()
+  ;(await import('node:inspector')).close()
 }
 
 // ---- Orders of Rust ------------------------------------------------------------------------
@@ -1077,6 +1090,8 @@ async function run(message) {
   // What is still open can act on the next file. Closing takes a few turns.
   for (let turn = 0; turn < 3 && grew(resources); turn++) await new Promise(done => setImmediate(done))
   if (grew(resources)) dirty = true
+  // Another process takes its place, and needs the port.
+  if (dirty) await closeDebugger()
   send({ type: 'done', memory: process.memoryUsage.rss(), dirty })
 }
 
@@ -1099,6 +1114,12 @@ const actions = {
     savePackages(setup.packages)
     send({ type: 'saved' })
   },
+  close,
+}
+
+async function close() {
+  await closeDebugger()
+  exitProcess(0)
 }
 
 function obey(line) {

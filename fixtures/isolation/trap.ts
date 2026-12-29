@@ -55,12 +55,14 @@ const checks: Record<string, () => unknown> = {
   readOnly: () => !Object.getOwnPropertyDescriptor(Math, 'max')!.writable,
   hidden: () => !Object.getOwnPropertyDescriptor(fs, 'readFileSync')!.enumerable,
   prototype: () => Object.getPrototypeOf(Math) !== Object.prototype,
+  session: () => (globalThis as any).sessionStorage?.getItem('LEAK'),
   mocked: async () => ((await import('node:os')) as any).LEAK,
 }
 for (const [name, check] of Object.entries(checks)) it(`clean ${name}`, async () => expect(await check()).toBeFalsy())
 it('says where it runs', () => { process.stdout.write(`PROCESS ${process.pid}\n`) })
 it('makes a mess', () => {
   for (const holder of holders().keys()) if (Object.isExtensible(holder)) Object.defineProperty(holder, 'MARK', { value: true, configurable: true })
+  ;(globalThis as any).sessionStorage?.setItem('LEAK', 'yes')
   Object.defineProperty(Math, 'max', { writable: false })
   Object.defineProperty(fs, 'readFileSync', { enumerable: false })
   Object.setPrototypeOf(Math, { LEAK: true })

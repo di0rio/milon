@@ -19,5 +19,7 @@ clap = { version = "4.6.10", features = ["derive"] }
 nix = { version = "0.31", features = ["hostname"] }
 
 [dev-dependencies]
+portable-pty = "0.9.0"
 proptest = { version = "1.12.0", default-features = false, features = ["std", "bit-set"] }
 roxmltree = "0.21.3"
+vt100 = "0.18.1"
