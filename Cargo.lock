@@ -1260,7 +1260,6 @@ dependencies = [
  "milon-native",
  "milon-protocol",
  "nix 0.31.4",
- "proptest",
  "serde_json",
  "tokio",
 ]
