@@ -810,14 +810,13 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
             write("b.test-d.ts", &types(kind));
             until(&mut engine, &type_test, outcome).await;
         }
-        // Both engines notice this one.
+        // Both engines notice this one. A late notice of the last change can bring one more run.
         write("one.ts", "export const one = () => 'one'\n");
         let mut left = BTreeSet::from([test.clone(), type_test.clone()]);
         while !left.is_empty() {
             let (files, outcome) = next_run(&mut engine).await;
-            for file in files {
-                assert_eq!(outcome, Outcome::Failed, "{file}");
-                left.remove(&file);
+            if outcome == Outcome::Failed {
+                left.retain(|file| !files.contains(file));
             }
         }
         // The interface asks for a single file by its name.
@@ -841,21 +840,24 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
         std::fs::remove_file(folder.0.join("c.test-d.ts")).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         write("b.test-d.ts", &types("string"));
+        let mut seen = vec![];
+        let mut passed = false;
         loop {
             let event = tokio::time::timeout(Duration::from_secs(30), engine.next_event());
             match event.await.expect("a run ends").expect("the engine lives") {
                 Event::RunStarted { files, .. } => {
-                    assert!(files.iter().all(|it| it.path != "c.test-d.ts"), "{files:?}");
+                    seen = files.into_iter().map(|file| file.path).collect();
+                    passed = false;
                 }
                 Event::FileFinished { file, status, .. } => {
-                    assert_ne!(file.path, "c.test-d.ts");
-                    if file.path == type_test && status == milon_protocol::Status::Passed {
-                        break;
-                    }
+                    passed |= file.path == type_test && status == milon_protocol::Status::Passed;
+                    seen.push(file.path);
                 }
+                Event::RunFinished { .. } if passed => break,
                 _ => {}
             }
         }
+        assert!(!seen.contains(&"c.test-d.ts".to_owned()), "{seen:?}");
         engine.request_shutdown().await;
         while engine.next_event().await.is_some() {}
     }

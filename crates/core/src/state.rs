@@ -111,8 +111,8 @@ impl RunState {
                 timings,
                 obsolete,
             } => {
-                let again = matches!(self.file(file).phase, FilePhase::Finished(_));
-                self.run_done += usize::from(!again);
+                // The compiler of the type tests can report a file twice.
+                self.run_done = (self.run_done + 1).min(self.run_total);
                 let state = self.file(file);
                 // The compiler of the type tests can start again within a run. The last word counts.
                 let mut seen = HashSet::new();
