@@ -609,8 +609,34 @@ function descriptors(object) {
 const same = (a, b) =>
   a && b && Object.is(a.value, b.value) && a.get === b.get && a.set === b.set && a.writable === b.writable && a.enumerable === b.enumerable && a.configurable === b.configurable
 
+/**
+ * Whether `restore` has nothing to do. Most files change nothing, and there are hundreds of
+ * objects, so this makes no object with all descriptors. In doubt it says no.
+ */
+function isAsKept({ object, keys, olds }) {
+  const now = Reflect.ownKeys(object)
+  if (now.length !== keys.length) return false
+  for (let index = 0; index < now.length; index++) {
+    if (now[index] !== keys[index]) return false
+    const old = olds[index]
+    // Without one, Node changes it by itself.
+    if (old && !same(Reflect.getOwnPropertyDescriptor(object, now[index]), old)) return false
+  }
+  return true
+}
+
+function keepObject(object) {
+  const kept = descriptors(object)
+  const keys = Reflect.ownKeys(object)
+  const emitter = isEmitter(object)
+  const olds = keys.map(key => (emitter && typeof kept[key]?.value !== 'function' ? undefined : kept[key]))
+  return { object, kept, keys, olds, prototype: Object.getPrototypeOf(object), extensible: Object.isExtensible(object) }
+}
+
 /** Puts an object back. Returns whether something was different. */
-function restore(object, kept) {
+function restore(entry) {
+  if (isAsKept(entry)) return false
+  const { object, kept } = entry
   let changed = false
   const now = descriptors(object)
   const emitter = isEmitter(object)
@@ -633,7 +659,7 @@ const matchersObject = () => globalThis[Symbol.for('$$jest-matchers-object')]
 /** Runs once, before the first test file: everything shared is as new. */
 function keepShared() {
   for (const value of [globalThis.console, globalExpect, vi, chai, chai.config, chai.expect, chai.Assertion, chai.util, custom, globalExpect.not, chai.expect.not, matchersObject().matchers]) keep(shared, value)
-  keptObjects = [...shared].map(object => [object, descriptors(object), Object.getPrototypeOf(object), Object.isExtensible(object)])
+  keptObjects = [...shared].map(keepObject)
   keptCache = new Map(Object.entries(Module._cache))
   keptStateKeys = new Set(Reflect.ownKeys(globalExpect.getState()))
   keptTesters = matchersObject().customEqualityTesters.length
@@ -705,8 +731,9 @@ function restoreGlobals() {
   vi.restoreAllMocks()
   spy.forgetAll()
   let changed = false
-  for (const [object, kept, prototype, extensible] of keptObjects) {
-    changed = restore(object, kept) || changed
+  for (const entry of keptObjects) {
+    const { object, prototype, extensible } = entry
+    changed = restore(entry) || changed
     if (Object.getPrototypeOf(object) !== prototype && !Reflect.setPrototypeOf(object, prototype)) dirty = true
     if (extensible !== Object.isExtensible(object)) dirty = true
   }
