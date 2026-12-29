@@ -18,12 +18,14 @@ const replaceReporters = reporter => ({
 })
 
 function readReports({ reporters, outputFile }) {
-  const found = { junit: null, ignored: [] }
+  // Without reporters in the config, Vitest uses this one in GitHub Actions.
+  const found = { junit: null, ignored: [], github_summary: reporters == null ? true : null }
   for (const entry of [reporters ?? []].flat()) {
     const [reporter, options] = [entry].flat()
     const name = typeof reporter === 'string' ? reporter : (reporter?.constructor?.name ?? 'custom')
     const file = options?.outputFile ?? (typeof outputFile === 'string' ? outputFile : outputFile?.[name])
     if (name === 'junit' && file) found.junit = file
+    else if (name === 'github-actions') found.github_summary = options?.jobSummary?.enabled !== false
     else if (!PRINTERS.includes(name)) found.ignored.push(name)
   }
   return found

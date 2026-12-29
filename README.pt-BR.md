@@ -133,7 +133,7 @@ Um teste que nunca termina não trava o milon. O `/stop` troca o motor depois de
 
 No CI e em pipe, o milon roda uma vez e imprime texto puro. O `milon run` faz o mesmo em qualquer lugar, e o `--json` imprime um evento por linha. [Relatórios para outras ferramentas](docs/reports.md) (em inglês) descreve esse formato, e no que o relatório JUnit difere do Vitest.
 
-No GitHub Actions, as falhas também aparecem do lado do código no pull request.
+No GitHub Actions, as falhas também aparecem do lado do código no pull request, e a página do job ganha um resumo. Como no Vitest, o resumo some quando o `reporters` não tem o `github-actions`, ou quando põe `jobSummary.enabled: false` nele.
 
 Para a página de testes do seu CI, o `milon run --junit report.xml` grava um relatório JUnit. Sem a opção, ele vai pra onde a sua config diz: o `outputFile` do reporter `junit`, ou o `test.outputFile`. As outras opções desse reporter não são lidas.
 

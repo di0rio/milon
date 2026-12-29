@@ -2046,6 +2046,118 @@ fn github_gets_the_place_of_a_failure() {
     );
 }
 
+#[test]
+fn github_gets_a_summary_where_vitest_writes_one() {
+    let test = "import { expect, it } from 'vitest'
+let tries = 0
+it('is `flaky`', { retry: 1 }, () => expect(++tries).toBe(2))
+it('passes', () => {})
+it('fails', () => expect(1).toBe(2))
+it.todo('later')
+";
+    let quiet = "{ test: { reporters: [['github-actions', { jobSummary: { enabled: false } }]] } }";
+    let named = "{ test: { reporters: ['default', 'github-actions'] } }";
+    let other = "{ test: { reporters: 'default' } }";
+    let cases: [(&str, &str, &[&str], bool); 7] = [
+        ("unset", "{}", &[], true),
+        ("named", named, &[], true),
+        ("other", other, &[], false),
+        ("quiet", quiet, &[], false),
+        ("flag", "{}", &["--reporter=dot"], false),
+        ("flag-named", other, &["--reporter=github-actions"], true),
+        ("flag-quiet", quiet, &["--reporter=github-actions"], false),
+    ];
+    for engine in ENGINES {
+        for (name, config, args, expected) in cases {
+            let what = format!("summary{engine}-{name}");
+            let config = format!("export default {config}\n");
+            let it = project(
+                &what,
+                &[("vitest.config.mjs", &config), ("a.test.ts", test)],
+            );
+            // Another step wrote this.
+            it.write("summary.md", "before\n");
+            let output = command(&it.0)
+                .args([engine])
+                .args(args)
+                .env("GITHUB_ACTIONS", "true")
+                .env("GITHUB_STEP_SUMMARY", it.path("summary.md"))
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(1), "{what} {}", stderr(&output));
+            let written = std::fs::read_to_string(it.path("summary.md")).unwrap();
+            let summary = "before
+## milon test report
+
+- **Files**: ❌ **1 failed**
+- **Tests**: ❌ **1 failed** · ✅ **2 passed** · 1 todo · 1 flaky
+
+### Flaky tests
+
+These passed only after a retry.
+
+- `a.test.ts > is 'flaky'`
+
+";
+            assert_eq!(
+                written,
+                if expected { summary } else { "before\n" },
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
+fn github_gets_one_summary_for_all_parts() {
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let it = project("summary-parts", &[("a.test.ts", test), ("b.test.ts", test)]);
+    let github = |mut command: Command| {
+        command.env("GITHUB_ACTIONS", "true");
+        command.env("GITHUB_STEP_SUMMARY", it.path("summary.md"));
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    };
+    // The flags of the parts count, and `milon merge` does not get them.
+    for reporter in ["dot", "github-actions"] {
+        for shard in ["1/2", "2/2"] {
+            let mut part = command(&it.0);
+            part.args(["--shard", shard, "--save", &it.path("parts")]);
+            part.args(["--reporter", reporter]);
+            github(part);
+        }
+        let summary = it.path("summary.md");
+        assert!(!std::path::Path::new(&summary).exists(), "{reporter}");
+        let mut merge = Command::new(env!("CARGO_BIN_EXE_milon"));
+        merge.args(["merge", &it.path("parts"), "--root", &it.path("")]);
+        github(merge);
+    }
+    let written = std::fs::read_to_string(it.path("summary.md")).unwrap();
+    assert_eq!(written.matches("✅ **2 passed**").count(), 2, "{written}");
+}
+
+#[test]
+fn a_project_without_vite_is_told_so() {
+    // Not in `fixtures`, where Node.js finds the packages of the folder above.
+    let folder = std::env::temp_dir().join(format!("milon-no-vite-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.test.ts"), "").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_milon"))
+        .arg("run")
+        .current_dir(&folder)
+        .env("XDG_CACHE_HOME", folder.join("cache"))
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let errors = stderr(&output);
+    assert_eq!(output.status.code(), Some(2), "{errors}");
+    assert!(
+        errors.starts_with("error: Vite is not installed in "),
+        "{errors}"
+    );
+    assert_eq!(errors.lines().count(), 1, "{errors}");
+}
+
 /// The plugin makes up a module, reads files of its own kind and changes the others.
 const PLUGINS: [(&str, &str); 7] = [
     (
@@ -2998,7 +3110,7 @@ fn a_config_that_does_not_load_is_reported_once() {
         let text = stdout(&output) + &errors;
         assert_eq!(output.status.code(), Some(2), "{name} {text}");
         assert!(!errors.contains("own engine"), "{name} {errors}");
-        let start = "error: Vitest could not start:";
+        let start = "error: the config cannot be used:";
         assert_eq!(errors.matches(start).count(), 1, "{name} {errors}");
         assert_eq!(text.matches(said).count(), 1, "{name} {text}");
     }

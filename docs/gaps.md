@@ -29,7 +29,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 
 - `toBeFasterThan` and `toBeSlowerThan`, which only make sense in benchmarks.
 - Without the package `vitest`: `vitest/config` inside a test file, and in a config with Node.js older than 22.15. Coverage needs `@vitest/coverage-v8`, because its Istanbul libraries make the report.
-- Reporters of Vitest. milon writes JUnit and its own text.
+- Reporters of Vitest. milon writes JUnit, its own text, and a summary of its own in GitHub Actions. That one does not count the retries of a flaky test, and does not read the other options of `jobSummary`: `title`, `outputPath` and `fileLinks`.
 
 ## Different, and seldom noticed
 

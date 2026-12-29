@@ -9,11 +9,13 @@ import { join, resolve } from 'node:path'
 const tarball = resolve(process.argv[2])
 const folder = mkdtempSync(join(tmpdir(), 'milon-try-'))
 const windows = process.platform === 'win32'
+// These failures are on purpose, and do not belong on the page of the job.
+const { GITHUB_STEP_SUMMARY: _, ...env } = process.env
 const write = (name, text) => writeFileSync(join(folder, name), text)
 
 function run(command, ...args) {
   // On Windows, npm and npx are scripts, and those need a shell.
-  const { status, stdout, stderr } = spawnSync(command, args, { cwd: folder, encoding: 'utf8', shell: windows })
+  const { status, stdout, stderr } = spawnSync(command, args, { cwd: folder, env, encoding: 'utf8', shell: windows })
   return { status, text: stdout + stderr }
 }
 function check(what, { status, text }, expected, ...parts) {
@@ -44,7 +46,14 @@ check('a failing test', milon('run'), 1, 'Tests  1 failed, 3 passed', 'fails.tes
 if (!windows) {
   write('stuck.test.ts', "import { it } from 'vitest'\nit('never ends', () => { console.log(`stuck ${process.pid}`); return new Promise(() => {}) }, 0)\n")
   // The terminal sends it to the whole group, so also to npx and to the script of the package.
-  const child = spawn('npx', ['milon', 'run', 'stuck'], { cwd: folder, detached: true, stdio: ['ignore', 'pipe', 'inherit'] })
+  await interrupt('Ctrl-C', 'npx', ['milon'], child => -child.pid)
+  // Docker and other programs send it only to the process that they started.
+  if (process.execve) await interrupt('SIGINT for one process', process.execPath, ['node_modules/milon-cli/bin/milon.js'], child => child.pid)
+}
+rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
+
+async function interrupt(what, command, args, target) {
+  const child = spawn(command, [...args, 'run', 'stuck'], { cwd: folder, env, detached: true, stdio: ['ignore', 'pipe', 'inherit'] })
   const worker = await new Promise(done => {
     let text = ''
     child.stdout.on('data', data => {
@@ -54,13 +63,12 @@ if (!windows) {
   })
   const late = setTimeout(() => process.kill(-child.pid, 'SIGKILL'), 20_000)
   const ended = new Promise(done => child.once('exit', (code, signal) => done(signal ?? code)))
-  process.kill(-child.pid, 'SIGINT')
+  process.kill(target(child), 'SIGINT')
   const how = await ended
   clearTimeout(late)
   // npx ends with the signal itself, and otherwise passes on the exit code of milon.
-  assert.ok(how === 130 || how === 'SIGINT', `Ctrl-C ended with ${how}`)
+  assert.ok(how === 130 || how === 'SIGINT', `${what} ended with ${how}`)
   await new Promise(done => setTimeout(done, 2000))
   assert.throws(() => process.kill(worker, 0), 'the worker is still there')
-  console.log('ok  Ctrl-C')
+  console.log(`ok  ${what}`)
 }
-rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
