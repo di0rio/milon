@@ -2031,6 +2031,27 @@ fn related_runs_the_tests_that_load_a_file() {
     }
 }
 
+/// Two stars in front of an ending enter folders, and `|` between two globs is refused.
+#[test]
+fn unusual_globs_find_the_same_files() {
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    for (name, include) in [("stars", "**.test.ts"), ("or", "*.test.ts|src/*.test.ts")] {
+        let config = format!("export default {{ test: {{ include: ['{include}'] }} }}\n");
+        let it = project(
+            &format!("glob-{name}"),
+            &[
+                ("vitest.config.mjs", &config),
+                ("a.test.ts", test),
+                ("src/b.test.ts", test),
+            ],
+        );
+        for engine in ENGINES {
+            let text = stdout(&milon(&it.0, &[engine]));
+            assert!(text.contains("Files  2 passed"), "{name} {engine} {text}");
+        }
+    }
+}
+
 #[test]
 fn github_gets_the_place_of_a_failure() {
     let output = command("basic")

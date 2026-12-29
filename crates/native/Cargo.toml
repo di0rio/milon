@@ -25,3 +25,6 @@ nix = { version = "0.31", features = ["signal", "user"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std", "bit-set"] }

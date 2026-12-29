@@ -17,3 +17,6 @@ clap = { version = "4.6.10", features = ["derive"] }
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.31", features = ["hostname"] }
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std", "bit-set"] }
