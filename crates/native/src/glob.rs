@@ -810,7 +810,8 @@ process.stdin.on('data', data => (text += data)).on('end', () => {
         #[test]
         fn no_text_is_a_glob_that_panics(glob in proptest::collection::vec(proptest::prelude::any::<char>(), 0..10)) {
             let glob = String::from_iter(glob);
-            let _ = Matcher::new(Path::new("/a"), &[glob.clone()], &[glob], &[]);
+            let one = [glob];
+            let _ = Matcher::new(Path::new("/a"), &one, &one, &[]);
         }
     }
 }

@@ -23,6 +23,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 | `watchTriggerPatterns` while it watches | |
 | A `globalSetup` that changes the config, uses `onTestsRerun`, or a part of the project that milon does not have | |
 | A test that uses domain snapshots, `new EvaluatedModules()` or `bench` of its context, or a package that needs a worker of Vitest, such as `@vitest/web-worker` | Seen while the test runs, so the run starts again |
+| Rare forms of globs, such as `a\|b` without a group, `**(a)` or `{1..3}` | [Found by comparing random globs](invariants.md) |
 | Vitest older than 4.1 | |
 
 ## Missing
