@@ -113,6 +113,7 @@ Read `DESIGN.md` and `design/system.md` before you change how it looks or reacts
 ## Tests
 
 - `crates/cli/tests/vitest.rs` runs the real binary on `fixtures`. Most behaviour belongs here, with both `ENGINES`.
+- `crates/cli/tests/properties.rs` runs it on projects made at random: filters, parts, the cache and Ctrl-C.
 - `node compare/compare.mjs` finds what no fixture has. Run it before a release that changes the native engine. It needs `cargo build --release` first.
 - `fixtures/parity` compares both engines in detail. Add a case there when you fix a difference.
 - A rule for all input is a test with random input (`proptest`), listed in `docs/invariants.md`. For `expect`, add values to `fixtures/parity/src/random.ts`.

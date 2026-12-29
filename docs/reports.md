@@ -4,7 +4,9 @@
 
 `milon run --json` prints one JSON object per line. `--save` keeps the same lines in a file, after a first line about the part (`protocol`, `index`, `count`, `coverage`).
 
-The first event is `ready`. Its `protocol` is the version of this format, now `1`. It goes up when a tool that reads the old format would misread the new one. New fields and new types of events can come without that, so ignore what you do not know.
+A run starts with `ready`. Before it there can only be a `warning`, when Vitest runs the project, or a `fatal`, which ends everything. The `protocol` of `ready` is the version of this format, now `1`. It goes up when a tool that reads the old format would misread the new one. New fields and new types of events can come without that, so ignore what you do not know.
+
+When milon finds out during a run that only Vitest can do it, a `warning` says so and another `run_started` follows, without a `run_finished` in between. Then forget the results since the first one. A `run_started` with `joins` is different: it adds files to the run, and the results stay.
 
 Every event has a `type`:
 
@@ -22,6 +24,7 @@ Every event has a `type`:
 | `run_finished` | `outcome` (`passed`, `failed` or `interrupted`), `duration_ms`, `errors` |
 | `fatal` | `message`. milon could not run the tests |
 
+- `reports` is what the config asks for: `junit` (the path of that report, or `null`), `ignored` (the reporters that milon does not run) and `github_summary` (`null` when the reporters leave out `github-actions`). In a file of `--save`, the flags of the command count too.
 - `file` has a `path` from the root, with `/` on every system, and a `project` when the project has a name.
 - `test` has `id`, `path` (the names of the `describe` blocks, then its own), `status`, `duration_ms`, `flaky` (passed only after a retry), `errors`, `kind` (`usual`, `todo` or `expected_failure`), `note` (why it skipped itself) and `annotations` (`kind`, `message`, `at`).
 - `status` is `passed`, `failed` or `skipped`.

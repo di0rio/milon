@@ -92,7 +92,7 @@ Or install it for every project:
 | pnpm | `pnpm add -g milon-cli` |
 | Bun | `bun add -g milon-cli` |
 
-It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64). The right binary is already in the package, so you do not need Rust. Node.js must be installed, also when you use Bun, because the tests run in it.
+It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64, which also runs on ARM). The right binary is already in the package, so you do not need Rust. Node.js must be installed, also when you use Bun, because the tests run in it.
 
 ## Use it
 
@@ -109,7 +109,7 @@ milon --inspect-brk   # one file at a time, and waits for your debugger
 milon related src/cart.ts   # runs once, only the tests that load the file
 ```
 
-`milon --help` lists the rest: `--config`, `--exclude`, `--tags-filter`, `--max-workers`, `--test-timeout`, `--retry`, `--silent`, `--environment` and `--pass-with-no-tests`. They win over the config.
+`milon --help` lists the rest: `--config`, `--exclude`, `--tags-filter`, `--max-workers`, `--test-timeout`, `--retry`, `--silent`, `--environment` and `--pass-with-no-tests`. They win over the config. `--root` runs the project of another folder.
 
 A script that calls `vitest` also works with `milon`, because it takes `--run`, `--watch=false`, `--testNamePattern`, `--reporter`, `--outputFile` and `--coverage.*` too. It also takes flags that only change the config: `--globals`, `--pool`, `--dir`, `--mode`, `--hookTimeout`, `--maxConcurrency`, `--allowOnly`, `--sequence.shuffle`, `--typecheck`, `--no-isolate`, `--no-file-parallelism`, `--no-coverage` and `--no-color`.
 
@@ -199,7 +199,7 @@ Medians of 5 alternating runs of version 0.4.0 on Linux, on a computer with 16 t
 
 Without isolation, files share what others changed, so some projects fail. In a project of small files that allows it, `--no-isolate` can be as fast as milon.
 
-Repeat it with `node compare/compare.mjs --time`. The same script compares the results: they were the same in all tests of 11 open source projects, more than 25,000. See the [list](docs/gaps.md#how-it-was-compared).
+Repeat it with `node compare/compare.mjs --time`. The same script compares the results: of more than 25,000 tests in 11 open source projects, one differed. It has to end in 30 ms, and it can take longer when all processors are busy. See the [list](docs/gaps.md#how-it-was-compared).
 
 ### What still runs in Vitest
 
@@ -240,7 +240,7 @@ Before committing (CI runs the same):
 cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 ```
 
-[AGENTS.md](AGENTS.md) maps the code, for people and for coding agents, and says how a release works. Report a vulnerability as [SECURITY.md](SECURITY.md) says, not in an issue.
+[AGENTS.md](AGENTS.md) maps the code, for people and for coding agents, and says how a release works. [What always has to be true](docs/invariants.md) lists the rules that a change must not break, and how each one is checked. Report a vulnerability as [SECURITY.md](SECURITY.md) says, not in an issue.
 
 ## License
 
