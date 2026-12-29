@@ -836,7 +836,8 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
             // The compiler can still be in a run of its own, which this one ends.
             until(&mut engine, &path, Outcome::Failed).await;
         }
-        // A file that is gone must not come back with the next change.
+        // A file that is gone must not come back with the next change. What came before is fine.
+        quiet(&mut engine, &mut crate::state::RunState::default()).await;
         std::fs::remove_file(folder.0.join("c.test-d.ts")).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         write("b.test-d.ts", &types("string"));
@@ -857,6 +858,86 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
         }
         engine.request_shutdown().await;
         while engine.next_event().await.is_some() {}
+    }
+
+    /// On macOS the compiler can say that it starts and that it is done at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn type_tests_run_again_after_a_fast_compiler() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../fixtures/tmp-fast-types-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let folder = Folder(root);
+        let write = |file: &str, text: &str| std::fs::write(folder.0.join(file), text).unwrap();
+        let checker = folder.0.join("checker.mjs");
+        write(
+            "checker.mjs",
+            "#!/usr/bin/env node
+import { existsSync, rmSync } from 'node:fs'
+console.log('Found 0 errors. Watching for file changes.')
+setInterval(() => {
+  if (!existsSync('changed')) return
+  rmSync('changed')
+  process.stdout.write('File change detected.\\nFound 0 errors. Watching for file changes.\\n')
+}, 10)
+",
+        );
+        std::fs::set_permissions(&checker, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write(
+            "vitest.config.mjs",
+            "export default { test: { typecheck: { enabled: true, checker: `${import.meta.dirname}/checker.mjs` } } }",
+        );
+        write("a.test-d.ts", PASSES);
+        let settings = Settings {
+            watch: true,
+            ..Settings::default()
+        };
+        let mut engine = Engine::start(Kind::Native, &folder.0, settings).unwrap();
+        let mut state = crate::state::RunState::default();
+        let file = FileId {
+            path: "a.test-d.ts".into(),
+            project: None,
+        };
+        for files in [vec![], vec![file.clone()], vec![file.clone()]] {
+            let run = Command::Run {
+                files,
+                filters: vec![],
+                changed: None,
+                name_pattern: None,
+                update: false,
+            };
+            engine.send(&run).await.unwrap();
+            // Every order shows the file, also when the compiler had nothing to do.
+            let mut shown = false;
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(30), engine.next_event());
+                let event = event.await.expect("a run ends").expect("the engine lives");
+                state.apply(&event);
+                shown |= matches!(event, Event::FileFinished { .. });
+                if matches!(event, Event::RunFinished { .. }) {
+                    break;
+                }
+            }
+            assert!(shown);
+            write("changed", "");
+            quiet(&mut engine, &mut state).await;
+            assert_eq!(state.test_counts().passed, 1);
+            assert_eq!(state.test_counts().skipped, 0);
+            assert_eq!(state.run_done, 1);
+        }
+    }
+
+    /// Waits until nothing comes any more.
+    async fn quiet(engine: &mut Engine, state: &mut crate::state::RunState) {
+        let wait = Duration::from_millis(700);
+        while let Ok(event) = tokio::time::timeout(wait, engine.next_event()).await {
+            state.apply(&event.expect("the engine lives"));
+        }
     }
 
     /// Waits for the run in which `file` ends like this. The watcher and the compiler can both

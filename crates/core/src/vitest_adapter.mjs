@@ -142,6 +142,24 @@ function withTypes(specifications) {
   return [...specifications.filter(({ pool }) => pool !== 'typescript'), ...[...typeTests.values()].filter(spec => checked.has(spec.project) && !isGone(spec))]
 }
 
+const inOrder = new WeakSet()
+
+/**
+ * The compiler can say that it starts and that it is done at once. Vitest then handles both at the
+ * same time, and loses results or the end of the run.
+ */
+function keepOrder(checker) {
+  if (!watch || !checker?._onWatcherRerun || inOrder.has(checker)) return
+  inOrder.add(checker)
+  const { _onWatcherRerun: start, prepareResults } = checker
+  let started
+  checker._onWatcherRerun = () => (started = start())
+  checker.prepareResults = async output => {
+    await started
+    return prepareResults.call(checker, output)
+  }
+}
+
 /** Nothing changed, so the compiler has nothing to say, and Vitest reports no file. */
 function repeatTypes() {
   for (const key of [...waiting]) {
@@ -181,6 +199,7 @@ const reporter = {
     complete = false
   },
   onTestModuleQueued(module) {
+    keepOrder(module.project.typechecker)
     // The compiler watches the files too, and Vitest does not announce the runs that it starts.
     if (!running) reporter.onTestRunStart([...typeTests.values()].filter(({ project }) => project.name === module.project.name))
     if (isGone(module)) return
