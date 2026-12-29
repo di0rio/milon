@@ -170,7 +170,7 @@ function untilAborted(run, context) {
 
 // ---- What a test gets ----------------------------------------------------------------------
 
-export function recordAsync(test, promise) {
+function recordAsync(test, promise) {
   promise = promise.finally(() => {
     const index = test.promises?.indexOf(promise) ?? -1
     if (index >= 0) test.promises.splice(index, 1)

@@ -95,8 +95,6 @@ pub mod mark {
 pub mod space {
     /// Left column of every row: the selection mark, then one empty cell.
     pub const GUTTER: u16 = 2;
-    pub const COLUMN_GAP: u16 = 2;
-    pub const GROUP_GAP: u16 = 1;
     /// Longer lines are hard to follow, so wide terminals keep empty space on the right.
     pub const MAX_WIDTH: u16 = 100;
     /// Below this width, rows drop the duration and keep the path.

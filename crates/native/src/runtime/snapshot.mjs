@@ -134,7 +134,6 @@ export class SnapshotFile {
     this.counters = new Map()
     // One entry for each thing that happened, so that a retry can take it back.
     this.taken = []
-    this.results = []
     this.inline = []
     this.places = []
     this.raw = []
@@ -177,19 +176,13 @@ export class SnapshotFile {
 
     const result = { pass: true, actual: '', expected: '', count: checked.count, key }
     const writes = this.update === 'all' || this.update === 'new'
-    let kind = 'matched'
     if ((found && this.update === 'all') || ((!found || !persisted) && writes)) {
-      if (this.update !== 'all' || !pass) {
-        kind = this.update === 'all' && found ? 'updated' : 'added'
-        this.#add(testId, key, serialized, place, rawSnapshot, assertionName)
-      }
+      if (this.update !== 'all' || !pass) this.#add(testId, key, serialized, place, rawSnapshot, assertionName)
     } else if (!pass) {
-      kind = 'unmatched'
       result.pass = false
       result.actual = rawSnapshot ? serialized : unwrap(serialized).trim()
       result.expected = expected === undefined || rawSnapshot ? expected : unwrap(expected).trim()
     }
-    this.results.push({ testName, id: testId, kind })
     return result
   }
 
@@ -236,7 +229,6 @@ export class SnapshotFile {
       this.counters.set(name, count - 1)
     }
     this.taken = this.taken.filter((entry) => !mine(entry))
-    this.results = this.results.filter((entry) => !mine(entry))
     const other = (entry) => !ids.has(entry.id)
     this.inline = this.inline.filter(other)
     this.places = this.places.filter(other)
@@ -266,17 +258,7 @@ export class SnapshotFile {
       }
       fileDeleted = true
     }
-    const total = (kind) => this.results.filter((result) => result.kind === kind).length
-    return {
-      filepath: this.testPath,
-      added: total('added'),
-      fileDeleted,
-      matched: total('matched'),
-      unchecked: fileDeleted ? 0 : uncheckedKeys.length,
-      uncheckedKeys,
-      unmatched: total('unmatched'),
-      updated: total('updated'),
-    }
+    return { unchecked: fileDeleted ? 0 : uncheckedKeys.length, uncheckedKeys }
   }
 
   async #writeFile() {
