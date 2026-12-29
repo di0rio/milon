@@ -194,6 +194,7 @@ pub struct Session {
     /// Files that changed but that no test loads.
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
+    shard_times: Times,
     watcher: Option<Watcher>,
     /// Present when it is measured.
     coverage: Option<Coverage>,
@@ -285,14 +286,49 @@ fn tags_of(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// How many milliseconds each file takes, by its name in the reports.
+type Times = BTreeMap<String, u64>;
+
 /// Splits like Vitest, by the hash of the path: every machine gets the same answer without
-/// knowing how long the files take. `vitest_adapter.mjs` has the same code, because one part
-/// can need Vitest's own engine while the others do not.
-fn take_shard(plan: &mut Vec<Planned>, Shard { index, count }: Shard) {
+/// knowing how long the files take. With `times`, which must be the same for all of them, the
+/// longest files are given away first, each to the part with the least to do.
+/// `vitest_adapter.mjs` has the same code, because one part can need Vitest's own engine while
+/// the others do not.
+fn take_shard(plan: &mut Vec<Planned>, Shard { index, count }: Shard, times: &Times) {
     plan.sort_by_cached_key(|it| {
         let hash = Sha1::digest(format!("/{}", it.file.path));
         (hash, it.file.project.clone())
     });
+    if !times.is_empty() {
+        let mut known: Vec<_> = times.values().copied().collect();
+        known.sort_unstable();
+        // For a new file. No file is free, or one part would get all the quick ones.
+        let usual = known[known.len() / 2];
+        let mut order: Vec<_> = plan
+            .iter()
+            .enumerate()
+            .map(|(at, it)| {
+                let name = match &it.file.project {
+                    Some(project) => format!("[{project}] {}", it.file.path),
+                    None => it.file.path.clone(),
+                };
+                (times.get(&name).copied().unwrap_or(usual).max(1), at)
+            })
+            .collect();
+        order.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+        let mut parts = vec![0; count];
+        let mut mine = BTreeSet::new();
+        for (time, at) in order {
+            let least = (0..count).min_by_key(|part| parts[*part]).unwrap_or(0);
+            parts[least] += time;
+            if least == index - 1 {
+                mine.insert(at);
+            }
+        }
+        let mut at = 0..;
+        plan.retain(|_| at.next().is_some_and(|at| mine.contains(&at)));
+        return;
+    }
     let (size, larger) = (plan.len() / count, plan.len() % count);
     let start = |index: usize| index * size + index.min(larger);
     plan.truncate(start(index));
@@ -358,6 +394,13 @@ impl Session {
         }
         let matchers = matchers(&config)?;
         let types = type_matchers(&config)?;
+        let shard_times = match &settings.shard_times {
+            Some(path) => fs::read(path)
+                .ok()
+                .and_then(|text| serde_json::from_slice(&text).ok())
+                .ok_or_else(|| format!("times in {} that cannot be read", path.display()))?,
+            None => Times::new(),
+        };
         let durations = fs::read(cache.join("durations.json"))
             .ok()
             .and_then(|text| serde_json::from_slice(&text).ok())
@@ -395,6 +438,7 @@ impl Session {
             dynamic: BTreeMap::new(),
             unused: FxHashSet::default(),
             durations,
+            shard_times,
             unaffected: false,
             broken: false,
             compiled: false,
@@ -657,7 +701,7 @@ impl Session {
         let is_type: BTreeSet<_> = types.iter().map(|it| it.file.clone()).collect();
         if let Some(shard) = self.settings.shard {
             plan.append(&mut types);
-            take_shard(plan, shard);
+            take_shard(plan, shard, &self.shard_times);
             types = plan
                 .extract_if(.., |it| is_type.contains(&it.file))
                 .collect();
@@ -1908,8 +1952,12 @@ mod tests {
     }
 
     fn shard(plan: &[Planned], index: usize, count: usize) -> Vec<FileId> {
+        shard_by(&Times::new(), plan, index, count)
+    }
+
+    fn shard_by(times: &Times, plan: &[Planned], index: usize, count: usize) -> Vec<FileId> {
         let mut part = plan.to_vec();
-        take_shard(&mut part, Shard { index, count });
+        take_shard(&mut part, Shard { index, count }, times);
         part.into_iter().map(|it| it.file).collect()
     }
 
@@ -1958,6 +2006,7 @@ mod tests {
         let script = format!(
             "const {{ createHash }} = require('node:crypto')
 const toPath = path => path
+const times = new Map(JSON.parse(process.argv[2]))
 let shard
 function takeShard{code}
 }}
@@ -1970,19 +2019,58 @@ for (let count = 1; count < 8; count++) for (let index = 1; index <= count; inde
 console.log(JSON.stringify(all))"
         );
         let files: Vec<_> = plan.iter().map(|it| &it.file).collect();
-        let output = std::process::Command::new("node")
-            .args(["-e", &script, &serde_json::to_string(&files).unwrap()])
-            .output()
-            .unwrap();
-        let theirs: Vec<Vec<FileId>> = serde_json::from_slice(&output.stdout).unwrap();
-        let ours: Vec<_> = (1..8)
-            .flat_map(|count| (1..=count).map(move |index| (index, count)))
-            .map(|(index, count)| shard(&plan, index, count))
+        // Some are new, some take the same time, and one takes none.
+        let some: Times = (0..)
+            .zip(&files)
+            .filter(|(at, _)| at % 3 != 0)
+            .map(|(at, file)| {
+                let name = match &file.project {
+                    Some(project) => format!("[{project}] {}", file.path),
+                    None => file.path.clone(),
+                };
+                (name, at * at % 11 * 40)
+            })
             .collect();
-        assert_eq!(ours, theirs);
+        for times in [Times::new(), some] {
+            let listed: Vec<_> = times.iter().collect();
+            let output = std::process::Command::new("node")
+                .args(["-e", &script])
+                .arg(serde_json::to_string(&files).unwrap())
+                .arg(serde_json::to_string(&listed).unwrap())
+                .output()
+                .unwrap();
+            let theirs: Vec<Vec<FileId>> = serde_json::from_slice(&output.stdout).unwrap();
+            let ours: Vec<_> = (1..8)
+                .flat_map(|count| (1..=count).map(move |index| (index, count)))
+                .map(|(index, count)| shard_by(&times, &plan, index, count))
+                .collect();
+            assert_eq!(ours, theirs);
+        }
     }
 
     proptest::proptest! {
+        /// The longest part is never more than one file longer than the shortest.
+        #[test]
+        fn parts_by_time_hold_every_file_once(
+            known in proptest::collection::vec(proptest::option::of(0..5000u64), 1..60),
+            count in 1..12usize,
+        ) {
+            let name = |at: usize| format!("{at}.ts");
+            let plan: Vec<_> = (0..known.len()).map(|at| planned(&name(at), None)).collect();
+            let times: Times = known.iter().enumerate().filter_map(|(at, time)| Some((name(at), (*time)?))).collect();
+            let parts: Vec<_> = (1..=count).map(|index| shard_by(&times, &plan, index, count)).collect();
+            let mut all: Vec<_> = parts.iter().flatten().cloned().collect();
+            proptest::prop_assert_eq!(all.len(), plan.len());
+            all.sort();
+            all.dedup();
+            proptest::prop_assert_eq!(all.len(), plan.len());
+            if times.len() == plan.len() {
+                let long = |part: &Vec<FileId>| part.iter().map(|it| times[&it.path].max(1)).sum::<u64>();
+                let (least, most) = (parts.iter().map(long).min().unwrap(), parts.iter().map(long).max().unwrap());
+                proptest::prop_assert!(most - least <= *times.values().max().unwrap().max(&1));
+            }
+        }
+
         #[test]
         fn a_mixed_order_holds_every_file_once(files in 0..200usize, seed in 0u32..u32::MAX) {
             let mut plan: Vec<_> = (0..files).map(|it| planned(&format!("{it:03}"), None)).collect();

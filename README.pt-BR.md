@@ -139,7 +139,7 @@ Para a página de testes do seu CI, o `milon run --junit report.xml` grava um re
 
 O `milon run --changed` roda só os testes que carregam um arquivo sem commit, e o `--changed=origin/main` conta também os commits da sua branch. Roda tudo quando muda a config, um lockfile, um `package.json`, um `tsconfig`, um `.env` ou um arquivo do `forceRerunTriggers`. Com `--coverage`, o relatório tem só os arquivos que mudaram, como no Vitest. No CI, o checkout precisa do histórico: `fetch-depth: 0` no `actions/checkout`.
 
-Para dividir uma execução entre máquinas, dê uma parte a cada uma: `milon run --shard 1/3`, `2/3` e `3/3`. Juntas, elas rodam cada arquivo uma vez. A divisão é igual à do Vitest, pelo nome dos arquivos e não pelo tempo que levam.
+Para dividir uma execução entre máquinas, dê uma parte a cada uma: `milon run --shard 1/3`, `2/3` e `3/3`. Juntas, elas rodam cada arquivo uma vez. A divisão é igual à do Vitest, pelo nome dos arquivos e não pelo tempo que levam. O `--shard-times`, abaixo, muda isso.
 
 Para ter um resultado só no final, guarde cada parte com `--save` e junte todas:
 
@@ -149,6 +149,15 @@ milon merge parts --junit report.xml            # no final, com os arquivos de t
 ```
 
 O `milon merge` mostra um resumo só, gera um relatório de coverage só e confere os limites de coverage. Ele falha quando algum teste falhou ou quando falta uma parte. Salvar uma parte de novo começa outra execução, e apaga as partes antigas daquela pasta.
+
+Quando alguns arquivos são bem mais lentos que os outros, uma máquina termina muito depois do resto. Divida pelo tempo:
+
+```sh
+milon merge parts --times test-times.json                        # grava quanto cada arquivo levou
+milon run --shard 1/3 --shard-times test-times.json --save parts # da próxima execução em diante
+```
+
+Todas as máquinas precisam do mesmo arquivo, então faça commit dele. Com arquivos diferentes, algum teste não rodaria em lugar nenhum: o `milon merge` então falha e avisa. Grave de novo de vez em quando. Até lá, um arquivo novo conta como um comum.
 
 A primeira rodada num projeto compila os pacotes. Guarde a pasta entre as execuções do CI, e as próximas pulam essa parte:
 

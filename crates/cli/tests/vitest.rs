@@ -2952,6 +2952,69 @@ fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
         .unwrap()
 }
 
+/// The two slow files go to different parts, also when Vitest runs one of them.
+#[test]
+fn parts_can_take_equally_long() {
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let names = ["a", "b", "c", "d", "e", "f"].map(|it| format!("{it}.test.ts"));
+    let files: Vec<_> = names.iter().map(|it| (&**it, test)).collect();
+    let it = project("times", &files);
+    let times = it.path("times.json");
+    let write = |slow: [&str; 2]| {
+        let all = names.iter().map(|name| {
+            let time = if slow.contains(&&**name) { 900 } else { 10 };
+            format!("\"{name}\": {time}")
+        });
+        let all: Vec<_> = all.collect();
+        std::fs::write(&times, format!("{{{}}}", all.join(","))).unwrap();
+    };
+    let run = |part: &str, engine: &str, save: &str| {
+        let output = milon(
+            &it.0,
+            &[engine, part, "--shard-times", &times, "--save", save],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        let ran = names.iter().filter(|name| text.contains(&***name));
+        ran.cloned().collect::<BTreeSet<_>>()
+    };
+    for slow in [["a.test.ts", "b.test.ts"], ["c.test.ts", "f.test.ts"]] {
+        write(slow);
+        let parts = it.path("parts");
+        let _ = std::fs::remove_dir_all(&parts);
+        let [first, second] = [
+            run("--shard=1/2", ENGINES[0], &parts),
+            run("--shard=2/2", ENGINES[1], &parts),
+        ];
+        assert_eq!((first.len(), second.len()), (3, 3));
+        assert!(first.is_disjoint(&second), "{first:?} {second:?}");
+        assert!(first.contains(slow[0]) != first.contains(slow[1]));
+        // Merged, they say how long each file took now.
+        let new = it.path("new.json");
+        let output = Command::new(env!("CARGO_BIN_EXE_milon"))
+            .args(["merge", &parts, "--root", &format!("{FIXTURES}{}", it.0)])
+            .args(["--times", &new])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let new: Value = serde_json::from_str(&std::fs::read_to_string(new).unwrap()).unwrap();
+        assert_eq!(new.as_object().unwrap().len(), names.len());
+    }
+
+    // One machine has other times, so a file can be in no part.
+    let parts = it.path("mixed");
+    run("--shard=1/2", ENGINES[1], &parts);
+    write(["a.test.ts", "d.test.ts"]);
+    run("--shard=2/2", ENGINES[1], &parts);
+    let output = merge(&it.0, std::path::Path::new(&parts), "");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("different times"));
+
+    let output = milon(&it.0, &["--shard=1/2", "--shard-times=none.json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("milon merge --times"));
+}
+
 #[test]
 fn parts_of_an_older_run_do_not_count() {
     let test = "import { it } from 'vitest'\nit('x', () => {})\n";

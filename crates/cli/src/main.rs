@@ -82,6 +82,11 @@ struct Options {
     #[arg(long, value_name = "INDEX/COUNT")]
     shard: Option<Shard>,
 
+    /// Split by how long the files take, with a file from `milon merge --times`. Every part needs
+    /// the same one
+    #[arg(long, value_name = "FILE", requires = "shard")]
+    shard_times: Option<PathBuf>,
+
     /// Run once, and keep the result in this folder for `milon merge`
     #[arg(long, value_name = "DIR")]
     save: Option<PathBuf>,
@@ -576,9 +581,11 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         EngineName::Native => Kind::Native,
         EngineName::Vitest => Kind::Vitest,
     };
+    let shard_times = options.shard_times.as_deref().map(merge::Times::open);
+    let shard_times = shard_times.transpose()?;
     let coverage_file = match &options.save {
         Some(folder) => Some(
-            merge::prepare(folder, options.shard)
+            merge::prepare(folder, options.shard, shard_times.as_ref())
                 .map_err(|error| format!("cannot write to {}: {error}", folder.display()))?,
         ),
         None => None,
@@ -589,6 +596,7 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         coverage: options.coverage,
         bail: options.bail,
         shard: options.shard,
+        shard_times: shard_times.map(|it| it.path),
         options: options.for_vitest(),
         only_types: false,
     };
@@ -753,7 +761,8 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     if let Some(folder) = &args.save
         && (outcome != Outcome::Passed || engine.exited_cleanly())
     {
-        merge::save(folder, args.shard, &events)
+        let times = args.shard_times.as_deref().map(merge::Times::open);
+        merge::save(folder, args.shard, times.transpose()?.as_ref(), &events)
             .map_err(|error| format!("cannot write to {}: {error}", folder.display()))?;
     }
     if state.files.is_empty() && outcome == Outcome::Failed {

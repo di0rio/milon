@@ -11,7 +11,8 @@ How sure a check is:
 | Rule | How sure | Where |
 |---|---|---|
 | Parts of `--shard` hold every file once, and differ by one file at most | Proved, see below. The code is exhausted up to 40 files in 44 parts | `session.rs` |
-| Rust and `vitest_adapter.mjs` split in the same way | Exhausted for 7 counts, with names that JavaScript and Rust sort differently | `session.rs` |
+| Rust and `vitest_adapter.mjs` split in the same way | Exhausted for 7 counts, with names that JavaScript and Rust sort differently, with and without times | `session.rs` |
+| With `--shard-times`, parts hold every file once, and differ by the longest file at most | Searched | `session.rs` |
 | Two engines look like one run, whichever ends first | Exhausted for one run: every pair of results in every order | `engine.rs` |
 | While watching, a run always ends, also when the compiler of the type tests starts one by itself | Exhausted for 9 ways in which an order can meet such runs, in every order with up to 2 runs of the native engine | `engine.rs` |
 | A date in the JUnit report is right | Exhausted for each day until 2400 | `junit.rs` |

@@ -1,7 +1,7 @@
 // Runs inside Node, started by engine.rs with the project root as the working directory.
 // Translates the Vitest Node API into the milon protocol (crates/protocol).
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, relative, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { Writable } from 'node:stream'
@@ -20,7 +20,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, coverage, bail, shard, options, coverage_file: coverageFile, only_types: onlyTypes } = JSON.parse(process.argv[1])
+const { watch, coverage, bail, shard, shard_times: shardTimes, options, coverage_file: coverageFile, only_types: onlyTypes } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -396,6 +396,9 @@ async function affected(changed, found, filters) {
   return vitest.getRelevantTestSpecifications(filters)
 }
 
+/** How many milliseconds each file takes, by its name in the reports. */
+const times = new Map(shardTimes ? Object.entries(JSON.parse(readFileSync(shardTimes, 'utf8'))) : [])
+
 /** See `take_shard` in the native engine. Both must split in the same way. */
 function takeShard(specifications) {
   const key = spec => [createHash('sha1').update(`/${toPath(spec.moduleId)}`).digest('hex'), spec.project.name || '']
@@ -404,6 +407,19 @@ function takeShard(specifications) {
     // By bytes, as Rust does it. The order of JavaScript differs for some letters.
     .sort((a, b) => Buffer.compare(Buffer.from(a.key), Buffer.from(b.key)))
     .map(({ spec }) => spec)
+  if (times.size > 0) {
+    const usual = [...times.values()].sort((a, b) => a - b)[times.size >> 1]
+    const nameOf = ({ project, moduleId }) => (project.name ? `[${project.name}] ${toPath(moduleId)}` : toPath(moduleId))
+    const order = sorted.map((spec, at) => ({ at, time: Math.max(times.get(nameOf(spec)) ?? usual, 1) })).sort((a, b) => b.time - a.time)
+    const parts = Array(shard.count).fill(0)
+    const mine = new Set()
+    for (const { at, time } of order) {
+      const least = parts.indexOf(Math.min(...parts))
+      parts[least] += time
+      if (least === shard.index - 1) mine.add(at)
+    }
+    return sorted.filter((_, at) => mine.has(at))
+  }
   const size = Math.floor(sorted.length / shard.count)
   const larger = sorted.length % shard.count
   const start = index => index * size + Math.min(index, larger)
