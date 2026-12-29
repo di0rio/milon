@@ -23,7 +23,7 @@ Motor em Rust · 1,2x a 4,6x mais rápido que o `vitest run` nos projetos medido
 
 O milon mostra os seus testes no painel de terminal do Cursor, do VS Code ou do Zed. Ele ocupa poucas linhas embaixo, coloca o que quebrou no topo da lista e abre o diff quando você aperta Enter.
 
-O motor é escrito em Rust e tem os próprios `vi`, `expect`, mocks, snapshots e relatório de coverage, feitos pra dar o mesmo resultado que o Vitest 4.1 e o 5. Seus testes e sua config ficam como estão. Precisa do Node.js 22.12 ou mais novo e do Vite do seu projeto.
+O motor é escrito em Rust e tem os próprios `vi`, `expect`, mocks, snapshots e relatório de coverage, feitos pra dar o mesmo resultado que o Vitest 4.1 e o 5. Seus testes e sua config ficam como estão. Precisa do Node.js 22.15 ou mais novo e do Vite do seu projeto.
 
 Projeto pessoal e open source (MIT, veja [LICENSE](LICENSE)). O milon não tem ligação com o time do Vitest.
 
@@ -207,7 +207,7 @@ O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa
 
 Testes de tipo (`typecheck.enabled`) também precisam do Vitest e do TypeScript, mas só eles rodam lá. Os outros testes ficam no motor do milon, e os dois resultados saem como um só.
 
-Só essa parte precisa do pacote `vitest`. Sem ele, o milon ainda roda os outros projetos, pelas regras do Vitest 5. Uma config que importa `vitest/config` precisa então do Node.js 22.15 ou mais novo. A [lista de diferenças](docs/gaps.md) diz o que mais falta.
+Só essa parte precisa do pacote `vitest`. Sem ele, o milon ainda roda os outros projetos, pelas regras do Vitest 5. A [lista de diferenças](docs/gaps.md) diz o que mais falta.
 
 Quando a config tem vários projetos e só alguns precisam disso, os outros continuam no motor do milon. Todos vão pro Vitest quando um precisa esperar o outro ou quando dividem algo: `groupOrder`, um limite em `maxWorkers`, ordem aleatória, um `globalSetup`, `--coverage`, `--shard`, `--bail` ou `--inspect-brk`.
 

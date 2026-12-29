@@ -23,7 +23,7 @@ Rust engine · 1.2x to 4.6x faster than `vitest run` in the projects we measured
 
 milon shows your tests in the terminal panel of Cursor, VS Code or Zed. It takes a few lines at the bottom, puts what broke at the top of the list, and opens the diff when you press Enter.
 
-Its engine is written in Rust and has its own `vi`, `expect`, mocks, snapshots and coverage report, made to give the same results as Vitest 4.1 and 5. Your tests and config stay as they are. It needs Node.js 22.12 or newer and the Vite of your project.
+Its engine is written in Rust and has its own `vi`, `expect`, mocks, snapshots and coverage report, made to give the same results as Vitest 4.1 and 5. Your tests and config stay as they are. It needs Node.js 22.15 or newer and the Vite of your project.
 
 Personal, open-source project (MIT, see [LICENSE](LICENSE)). milon is not affiliated with the Vitest team.
 
@@ -207,7 +207,7 @@ milon switches to Vitest's own engine and says why when a project uses browser m
 
 Type tests (`typecheck.enabled`) also need Vitest and TypeScript, but only they run there. The other tests stay in milon's engine, and both results come as one.
 
-This is the only part that needs the package `vitest`. Without it, milon still runs the other projects, by the rules of Vitest 5. A config that imports `vitest/config` then needs Node.js 22.15 or newer. The [list of differences](docs/gaps.md) says what else is missing.
+This is the only part that needs the package `vitest`. Without it, milon still runs the other projects, by the rules of Vitest 5. The [list of differences](docs/gaps.md) says what else is missing.
 
 When the config has several projects and only some need that, the others stay in milon's engine. All of them go to Vitest when they have to wait for each other or share something: `groupOrder`, a limit in `maxWorkers`, a random order, a `globalSetup`, `--coverage`, `--shard`, `--bail` or `--inspect-brk`.
 
