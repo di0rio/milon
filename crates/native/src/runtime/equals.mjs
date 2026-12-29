@@ -151,7 +151,7 @@ export function iterableEquality(a, b, testers = [], seenA = [], seenB = []) {
   return listedInFull(a) || same(Object.entries(a), Object.entries(b))
 }
 
-export const hasKeys = value =>
+const hasKeys = value =>
   value !== null && typeof value === 'object' && !Array.isArray(value) && !isError(value) &&
   !(value instanceof Date) && !(value instanceof Set) && !(value instanceof Map)
 
