@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // The package holds one binary per system. This file finds and runs the right one.
 const { spawn } = require('node:child_process')
-const { existsSync } = require('node:fs')
+const { accessSync, constants, existsSync } = require('node:fs')
 const { join } = require('node:path')
 
 // Windows on ARM also runs programs for x64.
@@ -11,6 +11,21 @@ const path = join(__dirname, '..', 'binaries', target, process.platform === 'win
 if (!existsSync(path)) {
   console.error(`error: milon does not support ${target} yet`)
   process.exit(2)
+}
+
+// Becomes milon, so that a signal for this process always gets there. Node.js before 22.15 and
+// Windows cannot do it. When it fails it ends Node.js, so this first checks what can fail.
+if (process.execve && process.platform !== 'win32' && canRun()) {
+  process.execve(path, [path, ...process.argv.slice(2)], process.env)
+}
+
+function canRun() {
+  try {
+    accessSync(path, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
 }
 
 const child = spawn(path, process.argv.slice(2), { stdio: 'inherit' })
