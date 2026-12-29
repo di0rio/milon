@@ -70,8 +70,8 @@ struct Side {
     has_files: [bool; 2],
     /// The run that both work on was announced.
     open: bool,
-    /// Which one ended first, and what it said.
-    ended: Option<(usize, Ended)>,
+    /// Which one ended first, whether it only failed because it had no file, and what it said.
+    ended: Option<(usize, bool, Ended)>,
 }
 
 impl Side {
@@ -103,33 +103,37 @@ impl Side {
                 })
             }
             Event::RunFinished {
-                mut outcome,
+                outcome,
                 duration_ms,
                 errors,
             } => {
                 self.owed[from] = self.owed[from].saturating_sub(1);
-                // No test file is only a failure when the other one has none either.
-                if outcome == Outcome::Failed && !self.has_files[from] && errors.is_empty() {
-                    let other_waits = self.owed[1 - from] > 0 && self.ended.is_none();
-                    if other_waits || self.has_files[1 - from] {
-                        outcome = Outcome::Passed;
-                    }
-                }
+                let empty = |outcome, had_files: bool, errors: &[_]| {
+                    outcome == Outcome::Failed && !had_files && errors.is_empty()
+                };
+                let mut found_none = empty(outcome, self.has_files[from], &errors);
                 // The compiler of the type tests can start again, and then only its last word counts.
-                let other = self.ended.take().filter(|(other, _)| *other != from);
+                let other = self.ended.take().filter(|(other, ..)| *other != from);
                 let all = match other {
                     None => (outcome, duration_ms, errors),
-                    Some((_, (other, time, mut others))) => {
+                    Some((_, other_found_none, (other, time, mut others))) => {
                         others.extend(errors);
+                        // No test file is only a failure when the other one has none either.
+                        let outcomes: &[_] = match (found_none, other_found_none) {
+                            (true, false) => &[other],
+                            (false, true) => &[outcome],
+                            _ => &[outcome, other],
+                        };
                         let worst = [Outcome::Interrupted, Outcome::Failed]
                             .into_iter()
-                            .find(|it| [outcome, other].contains(it));
+                            .find(|it| outcomes.contains(it));
+                        found_none &= other_found_none;
                         let worst = worst.unwrap_or(Outcome::Passed);
                         (worst, time.max(duration_ms), others)
                     }
                 };
                 if self.owed != [0, 0] {
-                    self.ended = Some((from, all));
+                    self.ended = Some((from, found_none, all));
                     return None;
                 }
                 self.open = false;
@@ -853,5 +857,159 @@ export default { test: { projects: [project('a', true), project('b', false)] } }
             let (files, found) = next_run(engine).await;
             !(files.contains(file) && found == outcome)
         } {}
+    }
+}
+
+#[cfg(test)]
+mod merging {
+    use super::*;
+
+    /// What one engine says about one run.
+    #[derive(Clone, Copy, Debug)]
+    struct Said {
+        files: bool,
+        outcome: Outcome,
+        error: bool,
+    }
+
+    fn all_said() -> Vec<Said> {
+        let mut all = vec![];
+        for outcome in [Outcome::Passed, Outcome::Failed, Outcome::Interrupted] {
+            for (files, error) in [(true, false), (true, true), (false, false), (false, true)] {
+                // An error outside the tests never leaves a run that passed.
+                if !(error && outcome == Outcome::Passed) {
+                    all.push(Said {
+                        files,
+                        outcome,
+                        error,
+                    });
+                }
+            }
+        }
+        all
+    }
+
+    fn events(from: usize, said: Said) -> [Event; 2] {
+        let file = FileId {
+            path: format!("{from}.test.ts"),
+            project: None,
+        };
+        let error = UnhandledError {
+            path: Some(format!("{from}")),
+            error: milon_protocol::TestError {
+                name: "Error".into(),
+                message: String::new(),
+                diff: None,
+                stack: vec![],
+            },
+        };
+        [
+            Event::RunStarted {
+                files: said.files.then_some(file).into_iter().collect(),
+                complete: true,
+                joins: false,
+            },
+            Event::RunFinished {
+                outcome: said.outcome,
+                duration_ms: 1.0 + from as f64,
+                errors: said.error.then_some(error).into_iter().collect(),
+            },
+        ]
+    }
+
+    /// Every order in which the events of two engines can arrive.
+    fn orders(left: usize, right: usize) -> Vec<Vec<usize>> {
+        if left + right == 0 {
+            return vec![vec![]];
+        }
+        let mut all = vec![];
+        for (from, rest) in [
+            (0, left.checked_sub(1).map(|it| (it, right))),
+            (1, right.checked_sub(1).map(|it| (left, it))),
+        ] {
+            for mut order in rest.into_iter().flat_map(|(a, b)| orders(a, b)) {
+                order.insert(0, from);
+                all.push(order);
+            }
+        }
+        all
+    }
+
+    fn side() -> Side {
+        Side {
+            // Nothing here talks to it.
+            process: Box::new(Process::spawn(tokio::process::Command::new("node")).unwrap()),
+            projects: vec![],
+            files: BTreeSet::new(),
+            gone: false,
+            owed: [0, 0],
+            has_files: [false; 2],
+            open: false,
+            ended: None,
+        }
+    }
+
+    const RUN: Command = Command::Run {
+        files: vec![],
+        filters: vec![],
+        changed: None,
+        name_pattern: None,
+        update: false,
+    };
+
+    /// Not a sample: every pair of results, in every order. So for one run this is a proof.
+    #[tokio::test]
+    async fn two_engines_always_look_like_one_run() {
+        let mut side = side();
+        for a in all_said() {
+            for b in all_said() {
+                for order in orders(2, 2) {
+                    side.divide(&RUN);
+                    let mut left = [events(0, a), events(1, b)].map(Vec::from);
+                    let shown: Vec<_> = order
+                        .iter()
+                        .filter_map(|&from| side.merge(from, left[from].remove(0)))
+                        .collect();
+                    let what = format!("{a:?} {b:?} {order:?} {shown:?}");
+
+                    let joins: Vec<_> = shown
+                        .iter()
+                        .filter_map(|event| match event {
+                            Event::RunStarted { joins, .. } => Some(*joins),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(joins, [false, true], "{what}");
+                    let ends = shown
+                        .iter()
+                        .filter(|it| matches!(it, Event::RunFinished { .. }));
+                    assert_eq!(ends.count(), 1, "{what}");
+                    let Some(Event::RunFinished {
+                        outcome,
+                        duration_ms,
+                        errors,
+                    }) = shown.last()
+                    else {
+                        panic!("{what}");
+                    };
+                    // Without a file, an engine only fails when the other says the same.
+                    let empty = |it: Said| !it.files && it.outcome == Outcome::Failed && !it.error;
+                    let both = match (empty(a), empty(b)) {
+                        (true, false) => vec![b.outcome],
+                        (false, true) => vec![a.outcome],
+                        _ => vec![a.outcome, b.outcome],
+                    };
+                    let expected = [Outcome::Interrupted, Outcome::Failed]
+                        .into_iter()
+                        .find(|it| both.contains(it))
+                        .unwrap_or(Outcome::Passed);
+                    assert_eq!(*outcome, expected, "{what}");
+                    assert!((*duration_ms - 2.0).abs() < 0.1, "{what}");
+                    let count = usize::from(a.error) + usize::from(b.error);
+                    assert_eq!(errors.len(), count, "{what}");
+                    assert!(side.owed == [0, 0] && !side.open && side.ended.is_none());
+                }
+            }
+        }
     }
 }
