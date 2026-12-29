@@ -75,7 +75,6 @@ jobs:
         with:
           path: binaries
       - run: node npm/pack.mjs binaries
-      - run: node npm/dist/milon/bin/milon.js --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-package
@@ -83,12 +82,14 @@ jobs:
       # A tarball keeps the executable bits that artifacts lose.
       - id: tarball
         run: |
-          npm pack ./npm/dist/milon && mv milon-*.tgz milon.tgz
-          echo "digest=$(sha512sum milon.tgz | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+          mkdir tarballs
+          npm pack ./npm/dist/* --pack-destination tarballs
+          cd tarballs && sha512sum *.tgz > sums
+          echo "digest=$(sha512sum sums | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-tarball
-          path: milon.tgz
+          path: tarballs
 
   # Installs the finished package the way a user does, on every system it supports.
   try:
@@ -109,13 +110,13 @@ jobs:
         with:
           name: npm-tarball
           path: tarball
-      - run: node npm/try.mjs tarball/milon.tgz
+      - run: node npm/try.mjs tarball
 
   publish:
     needs: [targets, test, pack, try]
     if: needs.targets.outputs.new == 'true' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     # npm trusts only this environment, and it only takes `main`.
     environment: npm
     permissions:
@@ -133,17 +134,27 @@ jobs:
         with:
           name: npm-tarball
       # What npm gets is what the last job tried.
-      - run: echo "$DIGEST  milon.tgz" | sha512sum --check
+      - run: echo "$DIGEST  sums" | sha512sum --check && sha512sum --check sums
       # A second attempt must still reach the tag when only that part failed, but the tag must
       # never name other code than what npm has. Then re-run the failed job of the first run.
       - run: |
-          published=$(npm view "milon-cli@$VERSION" dist.integrity || true)
-          if [ -z "$published" ]; then
-            npm publish ./milon.tgz
-          elif [ "$published" != "sha512-$(openssl dgst -sha512 -binary milon.tgz | base64 -w0)" ]; then
-            echo "::error::npm already has another build of $VERSION"
-            exit 1
-          fi
+          publish() {
+            published=$(npm view "$1@$VERSION" dist.integrity || true)
+            if [ -z "$published" ]; then
+              npm publish "./$1-$VERSION.tgz"
+            elif [ "$published" != "sha512-$(openssl dgst -sha512 -binary "$1-$VERSION.tgz" | base64 -w0)" ]; then
+              echo "::error::npm already has another build of $1 $VERSION"
+              exit 1
+            fi
+          }
+          # npm skips an optional package that it cannot find, so the binaries come first, and
+          # milon-cli waits until all of them can be installed.
+          for file in milon-cli-*-"$VERSION".tgz; do publish "${file%-"$VERSION".tgz}"; done
+          for file in milon-cli-*-"$VERSION".tgz; do
+            name=${file%-"$VERSION".tgz}
+            until curl -fsS -o /dev/null "https://registry.npmjs.org/$name/$VERSION"; do sleep 10; done
+          done
+          publish milon-cli
       - run: gh release create "v$VERSION" --target "$GITHUB_SHA" --generate-notes
         env:
           GH_TOKEN: ${{ github.token }}
