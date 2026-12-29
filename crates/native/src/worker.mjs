@@ -559,8 +559,10 @@ let keptTesters
 let dirty = false
 
 const isObject = value => value !== null && (typeof value === 'object' || typeof value === 'function')
+/** These have settings that tests change, besides the events. */
+const withSettings = [process, process.getBuiltinModule('cluster')]
 /** Node changes the data of its streams and emitters by itself. */
-const isEmitter = object => object !== process && Boolean(Object.getOwnPropertyDescriptor(object, '_events')?.value)
+const isEmitter = object => !withSettings.includes(object) && Boolean(Object.getOwnPropertyDescriptor(object, '_events')?.value)
 
 function keep(objects, value) {
   // Restored elsewhere, or changed by Node.
@@ -578,12 +580,14 @@ const shared = new Set()
     // Reading creates them. Storage prints a warning.
     ...Reflect.ownKeys(globalThis).filter(key => !/Storage$/.test(String(key))).map(key => globalThis[key]),
     process, process.stdin, process.stdout, process.stderr,
-    ...['fs', 'fs/promises', 'path', 'os', 'child_process', 'http', 'https', 'net', 'dns', 'dns/promises', 'crypto', 'timers', 'timers/promises', 'util', 'url', 'events', 'stream', 'stream/promises', 'module', 'zlib', 'worker_threads', 'tls', 'buffer', 'perf_hooks', 'readline', 'assert'].map(builtin),
+    ...['fs', 'fs/promises', 'path', 'os', 'child_process', 'http', 'https', 'net', 'dns', 'dns/promises', 'crypto', 'timers', 'timers/promises', 'util', 'url', 'events', 'stream', 'stream/promises', 'module', 'zlib', 'worker_threads', 'tls', 'buffer', 'perf_hooks', 'readline', 'readline/promises', 'assert', 'async_hooks', 'cluster', 'dgram', 'diagnostics_channel', 'http2', 'path/win32', 'querystring', 'stream/consumers', 'stream/web', 'string_decoder', 'tty', 'v8', 'vm'].map(builtin),
     // Behind getters, which the walk below does not call.
     builtin('http').globalAgent, builtin('https').globalAgent, globalThis.crypto.subtle, builtin('util').inspect.defaultOptions,
-    Object.getPrototypeOf([][Symbol.iterator]()),
+    ...[[], new Map(), new Set(), ''].map(it => Object.getPrototypeOf(it[Symbol.iterator]())),
+    Object.getPrototypeOf(''.matchAll(/a/g)),
     Object.getPrototypeOf(async () => {}),
-    Object.getPrototypeOf(function* () {}),
+    ...[function* () {}, async function* () {}].flatMap(it => [Object.getPrototypeOf(it), Object.getPrototypeOf(it).prototype]),
+    Object.getPrototypeOf(Object.getPrototypeOf(async function* () {}).prototype),
     Object.getPrototypeOf(Uint8Array),
   ]
   for (const root of roots) {
@@ -599,10 +603,11 @@ const shared = new Set()
 function descriptors(object) {
   const all = Object.getOwnPropertyDescriptors(object)
   // Node changes these by itself. Listeners have their own way back.
-  if (object === process) for (const key of ['_events', '_eventsCount', '_maxListeners', '_exiting', 'exitCode', 'title']) delete all[key]
+  if (withSettings.includes(object)) for (const key of ['_events', '_eventsCount', '_maxListeners', '_exiting', 'exitCode', 'title']) delete all[key]
   return all
 }
-const same = (a, b) => a && b && Object.is(a.value, b.value) && a.get === b.get && a.set === b.set
+const same = (a, b) =>
+  a && b && Object.is(a.value, b.value) && a.get === b.get && a.set === b.set && a.writable === b.writable && a.enumerable === b.enumerable && a.configurable === b.configurable
 
 /** Puts an object back. Returns whether something was different. */
 function restore(object, kept) {
@@ -628,7 +633,7 @@ const matchersObject = () => globalThis[Symbol.for('$$jest-matchers-object')]
 /** Runs once, before the first test file: everything shared is as new. */
 function keepShared() {
   for (const value of [globalThis.console, globalExpect, vi, chai, chai.config, chai.expect, chai.Assertion, chai.util, custom, globalExpect.not, chai.expect.not, matchersObject().matchers]) keep(shared, value)
-  keptObjects = [...shared].map(object => [object, descriptors(object), Object.isExtensible(object)])
+  keptObjects = [...shared].map(object => [object, descriptors(object), Object.getPrototypeOf(object), Object.isExtensible(object)])
   keptCache = new Map(Object.entries(Module._cache))
   keptStateKeys = new Set(Reflect.ownKeys(globalExpect.getState()))
   keptTesters = matchersObject().customEqualityTesters.length
@@ -700,8 +705,9 @@ function restoreGlobals() {
   vi.restoreAllMocks()
   spy.forgetAll()
   let changed = false
-  for (const [object, kept, extensible] of keptObjects) {
+  for (const [object, kept, prototype, extensible] of keptObjects) {
     changed = restore(object, kept) || changed
+    if (Object.getPrototypeOf(object) !== prototype && !Reflect.setPrototypeOf(object, prototype)) dirty = true
     if (extensible !== Object.isExtensible(object)) dirty = true
   }
   if (changed) syncBuiltinESMExports()

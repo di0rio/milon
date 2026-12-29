@@ -603,8 +603,20 @@ fn native_engine_agrees_with_vitest() {
 /// changed.
 #[test]
 fn files_do_not_see_what_others_changed() {
-    for fixture in ["isolation", "isolation-vitest"] {
-        let output = milon(fixture, &["--engine=native"]);
+    let output = milon("isolation", &["--engine=native", "mess"]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    let processes = text.lines().filter(|line| line.starts_with("PROCESS "));
+    let processes: Vec<_> = processes.collect();
+    assert_eq!(processes.len(), 3, "{text}");
+    // In a process of its own, a file would find everything clean without any help.
+    assert!(processes.iter().all(|it| *it == processes[0]), "{text}");
+
+    for (fixture, args) in [
+        ("isolation", &["--engine=native", "open"][..]),
+        ("isolation-vitest", &["--engine=native"]),
+    ] {
+        let output = milon(fixture, args);
         assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
     }
 }
@@ -2031,23 +2043,31 @@ fn related_runs_the_tests_that_load_a_file() {
     }
 }
 
-/// Two stars in front of an ending enter folders, and `|` between two globs is refused.
 #[test]
 fn unusual_globs_find_the_same_files() {
     let test = "import { it } from 'vitest'\nit('x', () => {})\n";
-    for (name, include) in [("stars", "**.test.ts"), ("or", "*.test.ts|src/*.test.ts")] {
-        let config = format!("export default {{ test: {{ include: ['{include}'] }} }}\n");
+    let cases = [
+        // Two stars next to other text only enter folders in `exclude`.
+        ("stars", "include: ['**.test.ts']", 1),
+        ("no-stars", "exclude: ['**.test.ts']", 0),
+        ("or", "include: ['*.test.ts|src/*.test.ts']", 2),
+        // It names a folder, and once every folder was left out.
+        ("folder", "exclude: ['**/x']", 2),
+    ];
+    for (name, config, expected) in cases {
+        let config = format!("export default {{ test: {{ {config}, passWithNoTests: true }} }}\n");
         let it = project(
             &format!("glob-{name}"),
             &[
-                ("vitest.config.mjs", &config),
+                ("vitest.config.mjs", config.as_str()),
                 ("a.test.ts", test),
                 ("src/b.test.ts", test),
             ],
         );
         for engine in ENGINES {
             let text = stdout(&milon(&it.0, &[engine]));
-            assert!(text.contains("Files  2 passed"), "{name} {engine} {text}");
+            let found = text.lines().filter(|line| line.starts_with('✓')).count();
+            assert_eq!(found, expected, "{name} {engine} {text}");
         }
     }
 }
