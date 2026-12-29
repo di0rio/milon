@@ -6,8 +6,7 @@
 use std::{
     collections::BTreeSet,
     path::PathBuf,
-    process::{Command, Output, Stdio},
-    time::{Duration, Instant},
+    process::{Command, Output},
 };
 
 use serde_json::Value;
@@ -302,6 +301,12 @@ fn a_used_cache_says_the_same_as_a_new_one() {
 #[cfg(unix)]
 #[test]
 fn a_ctrl_c_at_any_moment_ends_everything() {
+    use std::{
+        os::unix::process::ExitStatusExt,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
     let it = Project::new("ctrl-c");
     it.write(
         "vitest.config.mjs",
@@ -344,13 +349,10 @@ fn a_ctrl_c_at_any_moment_ends_everything() {
             }
             std::thread::sleep(Duration::from_millis(10));
         };
-        // It can have finished by itself in between.
-        let expected: &[_] = if was_running {
-            &[Some(130), Some(0)]
-        } else {
-            &[Some(0)]
-        };
-        assert!(expected.contains(&status.code()), "round {round}: {status}");
+        // It can have finished by itself in between, or not listen yet, and then the signal ends it.
+        let interrupted = status.code() == Some(130) || status.signal() == Some(2);
+        let ended = status.code() == Some(0) || (was_running && interrupted);
+        assert!(ended, "round {round}: {status}");
         #[cfg(target_os = "linux")]
         {
             std::thread::sleep(Duration::from_millis(100));
