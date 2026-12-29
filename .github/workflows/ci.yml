@@ -28,6 +28,8 @@ jobs:
         include:
           # The oldest Node.js line and the oldest Vitest that the native engine supports.
           - { os: ubuntu-latest, node: 22, vitest: locked }
+          # Has things that older ones do not, such as `sessionStorage`.
+          - { os: ubuntu-latest, node: 26, vitest: locked }
           - { os: ubuntu-latest, node: 24, vitest: 4.1.0 }
           # Compiles with esbuild, and other options hold the JSX settings.
           - { os: ubuntu-latest, node: 24, vitest: locked, vite: 7 }

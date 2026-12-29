@@ -7,7 +7,7 @@ Map of this repository for coding agents. `README.md` explains milon to its user
 milon runs the tests of Vitest projects. One Rust binary finds, compiles and schedules the tests and shows the results. Node.js processes run them with milon's own `vi`, `expect` and snapshots.
 
 - npm package: `milon-cli`. Command: `milon`, with `milon-cli` as a second name for `npx` and `bunx`.
-- Needs Node.js 22.12 and the Vite of the project. The native engine follows the rules of Vitest 4.1 or 5, whichever the project has, and of 5 when it has none. Older ones, and what milon does not support, run in Vitest's own engine.
+- Needs Node.js 22.15 and the Vite of the project. The native engine follows the rules of Vitest 4.1 or 5, whichever the project has, and of 5 when it has none. Older ones, and what milon does not support, run in Vitest's own engine.
 - Two modes: the interface (`milon`), which watches, and one run with plain text (`milon run`, CI, pipes and flags such as `--json`).
 
 ## Commands
@@ -114,6 +114,7 @@ Read `DESIGN.md` and `design/system.md` before you change how it looks or reacts
 
 - `crates/cli/tests/vitest.rs` runs the real binary on `fixtures`. Most behaviour belongs here, with both `ENGINES`.
 - `crates/cli/tests/properties.rs` runs it on projects made at random: filters, parts, the cache and Ctrl-C.
+- `crates/cli/tests/terminal.rs` runs it in a pseudo terminal, on Windows too: the interface and Ctrl-C.
 - `node compare/compare.mjs` finds what no fixture has. Run it before a release that changes the native engine. It needs `cargo build --release` first.
 - `fixtures/parity` compares both engines in detail. Add a case there when you fix a difference.
 - A rule for all input is a test with random input (`proptest`), listed in `docs/invariants.md`. For `expect`, add values to `fixtures/parity/src/random.ts`.
