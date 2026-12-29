@@ -92,7 +92,7 @@ Or install it for every project:
 | pnpm | `pnpm add -g milon-cli` |
 | Bun | `bun add -g milon-cli` |
 
-It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64, which also runs on ARM). The right binary is already in the package, so you do not need Rust. Node.js must be installed, also when you use Bun, because the tests run in it.
+It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64, which also runs on ARM). It comes with the binary of your system only, about 5 MB to download, and you do not need Rust. The binary is an optional package, so do not install with `--omit=optional`. Node.js must be installed, also when you use Bun, because the tests run in it.
 
 ## Use it
 
