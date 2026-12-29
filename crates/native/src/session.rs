@@ -1929,7 +1929,8 @@ mod tests {
             .iter()
             .flat_map(|name| projects.map(|project| planned(name, project)))
             .collect();
-        let adapter = include_str!("../../core/src/vitest_adapter.mjs");
+        // Git can write other line ends on Windows.
+        let adapter = include_str!("../../core/src/vitest_adapter.mjs").replace("\r\n", "\n");
         let (_, code) = adapter.split_once("function takeShard").unwrap();
         let (code, _) = code.split_once("\n}\n").unwrap();
         let script = format!(
