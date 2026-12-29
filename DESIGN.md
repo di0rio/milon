@@ -3,7 +3,7 @@
 > If this file and the code disagree, the code wins until the person decides. Note the conflict under Open questions.
 
 ## Product
-An open source test runner interface for JavaScript and TypeScript projects. Developers use it in a terminal, next to their editor. It runs the Vitest already installed in the project.
+An open source test runner interface for JavaScript and TypeScript projects. Developers use it in a terminal, next to their editor. It runs the tests of Vitest projects with an engine of its own, and starts the Vitest of the project for what that engine lacks.
 Main job of the main screen: see what broke, understand why, and run it again without leaving the keyboard.
 
 ## Audience and voice
@@ -52,4 +52,5 @@ Font: whatever the terminal uses.
 - 2026-12-24 — Ctrl-C in the interface exits with 130, `/quit` with 0 — like the watch mode of Vitest and `milon run`.
 
 ## Open questions
+- Lime and red also colour the diff of a failure: expected in lime, received in red. "Lime `#C6F432` means a passing test and nothing else" does not allow that. Change the rule or the diff.
 - Everything marked "(assumed)" above.

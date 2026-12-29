@@ -10,7 +10,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 
 | What | Notes |
 |---|---|
-| Type tests (`typecheck.enabled`) | Only the type tests. The others stay in milon's engine, unless the project has a `globalSetup`, `typecheck.only` or another reason of this list |
+| Type tests (`typecheck.enabled`) | Only the type tests. The others stay in milon's engine, unless there is a `globalSetup`, `typecheck.only`, or any project that needs Vitest for another reason of this list |
 | Browser mode | |
 | `isolate: false` | |
 | Benchmarks | |
@@ -21,6 +21,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 | `onUnhandledError`, and an `onConsoleLog` that reads the test | |
 | `deps.interopDefault: false`, `injectCjsGlobals: false`, `experimental.viteModuleRunner: false` | |
 | `watchTriggerPatterns` while it watches | |
+| Projects with different `ssr.resolve.conditions` | milon compiles the packages of all projects into one script |
 | `sequence.shuffle` and `describe.shuffle` with Vitest 5.2 or newer | It mixes in another way |
 | A `globalSetup` that changes the config, uses `onTestsRerun`, or a part of the project that milon does not have | |
 | A test that uses domain snapshots, `new EvaluatedModules()` or `bench` of its context, or a package that needs a worker of Vitest, such as `@vitest/web-worker` | Seen while the test runs, so the run starts again |
@@ -35,6 +36,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 
 ## Different, and seldom noticed
 
+- A test with a limit of a few milliseconds can fail more often than in Vitest when all files run, because the processors are busy. `--max-workers` with a lower number helps.
 - Type tests run at the same time as the others, and Vitest runs them last. So `--bail` does not leave them out, and a coverage report is also written when only a type test failed. The exit code is the same.
 - A cleanup that fails in a fixture of the worker fails the run. Vitest can lose that error.
 - When an `aroundEach` or `aroundAll` hook returns without waiting for `runTest()` or `runSuite()`, milon waits and gives the real result. Vitest leaves the test as pending, and the run passes even when the test fails later.
@@ -55,9 +57,9 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 
 ## How it was compared
 
-- `fixtures/parity` has 307 results in both engines, and `cargo test` compares them. The CI does it with both versions of Vitest. With 4.1 it compares results and not texts.
+- `fixtures/parity` has more than 300 results in both engines, and `cargo test` compares them. The CI does it with both versions of Vitest. With 4.1 it compares results and not texts.
 - The same project in a folder without the package `vitest` gives the same results, except for the test file that imports `vitest/config`.
-- `node compare/compare.mjs` runs the tests of eleven open source projects in both engines, each at a fixed commit. The workflow "Compare real projects" does it on Linux, macOS and Windows. On Linux, on 28 December 2026, every test had the same status in both engines:
+- `node compare/compare.mjs` runs the tests of eleven open source projects in both engines, each at a fixed commit. The workflow "Compare real projects" does it on Linux, macOS and Windows. On Linux, on 29 December 2026, version 0.4.2 gave every test the same status as Vitest, except for one of Vue core:
 
 | Project | What it adds | Passed | Skipped | Failed in both |
 |---|---|---|---|---|
@@ -73,7 +75,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 | NestJS config | Decorators | 206 | 0 | 0 |
 | NestJS | A plugin that can change every file | 8,465 | 0 | 4 |
 
-One test of Vue core has to end in 30 ms. On a busy computer it fails now and then, in both engines. Not compared: browsers.
+That test has to end in 30 ms. In five runs of the whole project on 16 threads it failed five times in milon and twice in Vitest. Alone, or with `--max-workers 4`, it passed in milon too. Not compared: browsers.
 
 ## Decided against
 

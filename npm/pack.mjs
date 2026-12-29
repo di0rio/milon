@@ -1,5 +1,5 @@
 // Builds the publishable package in npm/dist/milon, with the binary of every system inside.
-// One package of about 21 MB is easier to publish and to understand than one per system.
+// One package of about 23 MB is easier to publish and to understand than one per system.
 //
 //   node npm/pack.mjs <folder>            every target, from <folder>/<target>/milon[.exe]
 //   node npm/pack.mjs <folder> linux-x64  only this one, for a local try
@@ -34,7 +34,7 @@ copyFileSync(join(rust, 'share/doc/rust/COPYRIGHT-library.html'), join(folder, '
 const repo = 'di0rio/milon'
 const readme = readFileSync(join(root, 'README.md'), 'utf8')
   .replaceAll(/(["(])((?:design|\.github)\/)/g, `$1https://raw.githubusercontent.com/${repo}/main/$2`)
-  .replaceAll(/\]\((README\.pt-BR\.md|AGENTS\.md|SECURITY\.md|LICENSE|docs\/(?:gaps|reports)\.md(?:#[\w-]+)?)\)/g, `](https://github.com/${repo}/blob/main/$1)`)
+  .replaceAll(/\]\((README\.pt-BR\.md|AGENTS\.md|SECURITY\.md|LICENSE|docs\/[\w-]+\.md(?:#[\w-]+)?)\)/g, `](https://github.com/${repo}/blob/main/$1)`)
 writeFileSync(join(folder, 'README.md'), readme)
 
 for (const target of only ? [only] : targets) {
