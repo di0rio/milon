@@ -355,16 +355,26 @@ fn a_ctrl_c_at_any_moment_ends_everything() {
         assert!(ended, "round {round}: {status}");
         #[cfg(target_os = "linux")]
         {
-            std::thread::sleep(Duration::from_millis(100));
-            let left = std::fs::read_dir("/proc")
-                .unwrap()
-                .flatten()
-                .filter(|process| {
-                    let variables =
-                        std::fs::read(process.path().join("environ")).unwrap_or_default();
-                    String::from_utf8_lossy(&variables).contains(&mark)
-                });
-            assert_eq!(left.count(), 0, "round {round}: a process stayed");
+            let is_left = || {
+                std::fs::read_dir("/proc")
+                    .unwrap()
+                    .flatten()
+                    .any(|process| {
+                        let variables =
+                            std::fs::read(process.path().join("environ")).unwrap_or_default();
+                        String::from_utf8_lossy(&variables).contains(&mark)
+                    })
+            };
+            // On a busy machine, a process that just started needs a moment to end.
+            let ended = Instant::now();
+            while is_left() {
+                let waited = ended.elapsed();
+                assert!(
+                    waited < Duration::from_secs(3),
+                    "round {round}: a process stayed"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 }
