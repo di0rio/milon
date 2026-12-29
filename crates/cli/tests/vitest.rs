@@ -26,10 +26,15 @@ const ENGINES: [&str; 2] = ["--engine=vitest", "--engine=native"];
 
 /// The Vitest of the fixtures. The CI also runs these tests with an older one.
 fn vitest_major() -> u32 {
+    vitest_version().0
+}
+
+fn vitest_version() -> (u32, u32) {
     let package = std::fs::read_to_string(format!("{FIXTURES}node_modules/vitest/package.json"));
     let package: Value = serde_json::from_str(&package.unwrap()).unwrap();
-    let version = package["version"].as_str().unwrap();
-    version.split('.').next().unwrap().parse().unwrap()
+    let mut parts = package["version"].as_str().unwrap().split('.');
+    let mut next = || parts.next().unwrap().parse().unwrap();
+    (next(), next())
 }
 
 /// Older ones compile with esbuild, and do not know some options of the fixtures.
@@ -1108,7 +1113,13 @@ fn order_of(name: &str, config: &str, tests: &[&str]) -> Vec<String> {
         let output = milon(&it.0, &[engine]);
         assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
         // Falling back would give the right order too.
-        assert_eq!(stderr(&output), "");
+        let said = stderr(&output);
+        if name == "shuffle" && vitest_version() >= (5, 2) {
+            let falls_back = said.contains("the random order of Vitest 5.2");
+            assert_eq!(falls_back, *engine == "--engine=native", "{said}");
+        } else {
+            assert_eq!(said, "");
+        }
         std::fs::read_to_string(it.path("order.txt")).unwrap()
     };
     ENGINES.iter().map(run).collect()
@@ -1669,6 +1680,38 @@ it('not faked', () => {
     assert_eq!(runs[0], runs[1]);
 }
 
+/// While its process is busy, Vitest reports the end of a file before the tests in it.
+#[test]
+fn a_busy_vitest_does_not_repeat_results() {
+    let config = "const busy = () => {
+  const end = performance.now() + 300
+  while (performance.now() < end);
+}
+const configureVitest = ({ vitest }) => {
+  const add = vitest.snapshot.add
+  vitest.snapshot.add = function (...args) {
+    busy()
+    setImmediate(busy)
+    return add.apply(this, args)
+  }
+}
+export default { plugins: [{ name: 'busy', configureVitest }] }";
+    let test = "import { expect, it } from 'vitest'
+for (let i = 0; i < 9; i++) {
+  it(`passes ${i}`, () => {})
+  it(`fails ${i}`, () => expect(1).toBe(2))
+  it.skip(`skipped ${i}`, () => {})
+}
+";
+    let it = project(
+        "busy",
+        &[("vitest.config.mjs", config), ("a.test.ts", test)],
+    );
+    let text = stdout(&milon(&it.0, &["--engine=vitest"]));
+    assert!(text.contains("a.test.ts 27 tests, 9 skipped"), "{text}");
+    assert!(text.contains("9 failed, 9 passed, 9 skipped"), "{text}");
+}
+
 /// Vitest 4 reads it, and Vitest 5 does not.
 #[test]
 fn a_new_config_in_a_folder_above_is_noticed() {
@@ -2003,12 +2046,19 @@ expect.extend({ toBeLike: Snapshots.toMatchDomainSnapshot })
 it('x', () => { expect(() => expect(1).toBeLike('aria')).toThrow('adapter') })
 ";
     let modules = "import { EvaluatedModules, it } from 'vitest'\nit('x', () => { new EvaluatedModules() })\n";
+    let mixed = "import { describe, it } from 'vitest'\ndescribe.shuffle('x', () => { it('x', () => {}) })\n";
     for (name, reason, test) in [
         ("domain", "domain snapshots", domain),
         ("modules", "EvaluatedModules", modules),
+        ("mixed", "random order of Vitest 5.2 and newer", mixed),
     ] {
         // Vitest 4.1 has no snapshots of this kind.
-        if name == "domain" && vitest_major() < 5 {
+        let since = match name {
+            "domain" => (5, 0),
+            "mixed" => (5, 2),
+            _ => (0, 0),
+        };
+        if vitest_version() < since {
             continue;
         }
         let it = project(&format!("unfit-{name}"), &[("a.test.js", test)]);

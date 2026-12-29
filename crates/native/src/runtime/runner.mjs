@@ -2,7 +2,7 @@
 // What goes into and out of a test file belongs to `worker.mjs`, which gives it as `events`.
 import { relative, sep } from 'node:path'
 import { util } from './chai.mjs'
-import { describeError, formatMessage, inspect } from './expect.mjs'
+import { describeError, formatMessage, hooks as engine, inspect } from './expect.mjs'
 import { cleanUp, cleanUpFrom, Fixtures, openFixtures, withFixtures } from './fixtures.mjs'
 
 // Tests replace these.
@@ -407,6 +407,11 @@ function addTest(name, options, run) {
   return test
 }
 
+const mixesAnew = () => {
+  const [major, minor] = config.version.split('.').map(Number)
+  return major > 5 || (major === 5 && minor >= 2)
+}
+
 function addSuite(name, options, factory, context) {
   if (running) throw new Error('Calling the suite function inside test function is not allowed. It can be only called at the top level or inside another suite function.')
   const parent = getCurrentSuite()
@@ -414,6 +419,8 @@ function addSuite(name, options, factory, context) {
   if (config.major < 5 && options.sequential) options.concurrent = false
   options = { ...rest, ...defined(options), ...defined({ shuffle: context.shuffle, concurrent: context.concurrent }) }
   options.shuffle ??= config.sequence.shuffle
+  // `probe.mjs` knows only the config.
+  if (options.shuffle && mixesAnew()) engine.unfit('random order of Vitest 5.2 and newer')
   let mode = (context.only ?? options.only) ? 'only' : (context.skip ?? options.skip) ? 'skip' : (context.todo ?? options.todo) ? 'todo' : 'run'
   if (mode === 'run' && !factory) mode = 'todo'
   if (inherited) options.meta = Object.assign(Object.create(null), inherited, options.meta)

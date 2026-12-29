@@ -256,6 +256,8 @@ try {
     const globs = listed.some(project => typeof project !== 'object' && /[*?{[(]/.test(String(project)))
     // Without a seed in the config, each start mixes in another order.
     const mixes = top.shufflesFiles || opened.projects.some(({ config }) => config.sequence.shuffle)
+    // It mixes in another way, and has a `seed` outside of `sequence`.
+    if (mixes && (major > 5 || (major === 5 && minor >= 2))) unsupported ??= 'the random order of Vitest 5.2 and newer'
     const cacheable = !globs && !(mixes && !top.hasSeed)
     const silent = top.silent === 'passed-only' ? 'passed-only' : top.silent ? 'yes' : 'no'
     // What the config changed. Vitest starts its workers with the variables of its own process.

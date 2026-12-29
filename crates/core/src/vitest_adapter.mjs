@@ -75,6 +75,8 @@ const unfinished = new Set()
 /** The files that failed. Vitest can say `passed` when the compiler of the type tests runs again. */
 const broken = new Set()
 const reported = new Set()
+/** Shown when their file ended, before Vitest reported them. */
+const early = new Set()
 
 /** Logs that show up only when their test fails. */
 const quiet = new Map()
@@ -159,6 +161,7 @@ const reporter = {
     unfinished.clear()
     broken.clear()
     reported.clear()
+    early.clear()
     quiet.clear()
     waiting.clear()
     if (watch) for (const { pool, project, moduleId } of specifications) if (pool === 'typescript') waiting.add(typeKey(project, moduleId))
@@ -185,7 +188,7 @@ const reporter = {
     emit({ type: 'file_started', file: fileId(module.project, module.moduleId) })
   },
   onTestCaseResult(test) {
-    if (isGone(test.module)) return
+    if (isGone(test.module) || early.delete(test.id)) return
     reported.add(test.id)
     if (test.result().state === 'failed') printQuiet(test.id)
     const { state, errors } = test.result()
@@ -217,9 +220,12 @@ const reporter = {
       emit({ type: 'file_interrupted', file: fileId(module.project, module.moduleId) })
       return
     }
-    // A test can fail without running, such as `.only` in CI.
-    for (const test of module.children.allTests('failed')) {
-      if (!reported.has(test.id)) reporter.onTestCaseResult(test)
+    // A test can fail without running, such as `.only` in CI. And on a busy machine Vitest
+    // reports the end of a file before some of its tests, which come later.
+    for (const test of module.children.allTests()) {
+      if (reported.has(test.id) || test.result().state === 'pending') continue
+      reporter.onTestCaseResult(test)
+      early.add(test.id)
     }
     if (module.state() === 'failed') {
       broken.add(module.id)
