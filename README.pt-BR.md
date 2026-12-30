@@ -157,6 +157,8 @@ milon merge parts --junit report.xml            # no final, com os arquivos de t
 
 O `milon merge` mostra um resumo só, gera um relatório de coverage só e confere os limites de coverage. Ele falha quando algum teste falhou ou quando falta uma parte. Salvar uma parte de novo começa outra execução, e apaga as partes antigas daquela pasta.
 
+Só junte partes em que você confia. Os caminhos dentro delas decidem quais arquivos o relatório de coverage mostra e onde ele grava. No CI, não junte partes do pull request de um desconhecido num job que tem segredos.
+
 Quando alguns arquivos são bem mais lentos que os outros, uma máquina termina muito depois do resto. Divida pelo tempo:
 
 ```sh
