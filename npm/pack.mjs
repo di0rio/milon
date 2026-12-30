@@ -40,8 +40,9 @@ const readme = readFileSync(join(root, 'README.md'), 'utf8')
 writeFileSync(join(folder, 'README.md'), readme)
 
 for (const target of only ? [only] : targets) {
-  const binary = target.startsWith('win32') ? 'milon.exe' : 'milon'
-  const [os, cpu] = target.split('-')
+  const binary = target.startsWith('windows') ? 'milon.exe' : 'milon'
+  const [system, cpu] = target.split('-')
+  const os = system === 'windows' ? 'win32' : system
   const { license, engines, repository } = main
   const to = join(dist, `milon-cli-${target}`)
   mkdirSync(to)

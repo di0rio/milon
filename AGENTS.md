@@ -143,7 +143,7 @@ Read `DESIGN.md` and `design/system.md` before you change how it looks or reacts
 
 npm accepts it because of a trusted publisher: repository `di0rio/milon`, workflow `release.yml`, environment `npm`, with direct publishing allowed. A `404` on the `PUT` means that npm did not accept that identity. Never add an npm token instead, and never publish by hand.
 
-Each system in `targets.json` is a package, `milon-cli-<system>`, and needs the same trusted publisher. npm only takes one for a package that exists, so somebody has to publish an empty `0.0.0` of a new system once, before the release that brings it. The binaries are published first: npm skips an optional package that it cannot find, and `milon-cli` alone does not run.
+Each system in `targets.json` is a package, `milon-cli-<system>`, and needs the same trusted publisher. npm refused `milon-cli-win32-x64` as spam, so that one is `windows-x64`. npm only takes a trusted publisher for a package that exists, so somebody has to publish an empty `0.0.0` of a new system once, before the release that brings it. The binaries are published first: npm skips an optional package that it cannot find, and `milon-cli` alone does not run.
 
 Nobody can move or remove a tag `v*`, or change a release. When a version is wrong, publish a new one.
 
