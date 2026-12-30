@@ -3261,6 +3261,26 @@ fn until_fail_finds_a_test_that_fails_sometimes() {
         assert_eq!(output.status.code(), Some(0), "{text}");
         assert!(text.contains("All 2 runs passed."), "{text}");
     }
+    // Vitest looks for the type tests by itself when it follows the imports.
+    it.write("lib.ts", "export const one = 1\n");
+    it.write(
+        "types.test-d.ts",
+        "import { expectTypeOf, it } from 'vitest'\nimport { one } from './lib'\nit('t', () => { expectTypeOf(one).toEqualTypeOf<string>() })\n",
+    );
+    it.write(
+        "a.test.ts",
+        "import { it } from 'vitest'\nimport './lib'\nit('x', () => {})\n",
+    );
+    for engine in ENGINES {
+        let output = command(&it.0)
+            .args(["related", engine, "--until-fail=2"])
+            .arg(it.path("lib.ts"))
+            .output()
+            .unwrap();
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert!(text.contains("✓ run 2  1 passed"), "{text}");
+    }
     for flag in ["--until-fail", "--since-last-run"] {
         let output = milon(&it.0, &["run", flag, "--coverage"]);
         assert_eq!(output.status.code(), Some(2));
@@ -3270,35 +3290,44 @@ fn until_fail_finds_a_test_that_fails_sometimes() {
 
 #[cfg(unix)]
 #[test]
-fn ctrl_c_says_how_many_runs_passed() {
+fn a_signal_shows_what_the_last_run_did() {
     use std::io::{BufRead, BufReader, Read};
 
     let it = unstable("until-ctrl-c", "if (run === 3) await new Promise(() => {})");
     // With `globalSetup` and type tests, Vitest runs all of it, and its workers do not hear a
     // Ctrl-C while they start.
     it.write("vitest.config.mjs", "export default {}");
-    let mut child = command(&it.0)
-        .args(["run", "--until-fail"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut output = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    while !line.contains("run 2") {
-        line.clear();
-        assert!(output.read_line(&mut line).unwrap() > 0, "it ended");
+    // A CI ends a run that hangs with the second one.
+    for (signal, expected) in [
+        ("-INT", "Stopped in run 3 of 100. The 2 before it passed."),
+        ("-TERM", "printed in 3"),
+    ] {
+        let _ = std::fs::remove_file(it.path("runs.txt"));
+        let mut child = command(&it.0)
+            .args(["run", "--until-fail"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("run 2") {
+            line.clear();
+            assert!(output.read_line(&mut line).unwrap() > 0, "it ended");
+        }
+        // The log is on its way when the test has written this.
+        while std::fs::read_to_string(it.path("runs.txt")).unwrap_or_default() != "3" {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let id = child.id().to_string();
+        let sent = Command::new("kill").args([signal, &id]).status().unwrap();
+        assert!(sent.success());
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert!(rest.contains(expected), "{rest}");
+        assert_eq!(child.wait().unwrap().code(), Some(130));
     }
-    let id = child.id().to_string();
-    let interrupted = Command::new("kill").args(["-INT", &id]).status().unwrap();
-    assert!(interrupted.success());
-    let mut rest = String::new();
-    output.read_to_string(&mut rest).unwrap();
-    assert!(
-        rest.contains("Stopped in run 3 of 100. The 2 before it passed."),
-        "{rest}"
-    );
-    assert_eq!(child.wait().unwrap().code(), Some(130));
 }
 
 /// The two slow files go to different parts, also when Vitest runs one of them.

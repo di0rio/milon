@@ -70,6 +70,13 @@ pub fn progress(event: &Event, state: &RunState) {
     }
 }
 
+/// What waited until it was known that someone wants to read it.
+pub fn all(events: &[Event], state: &RunState) {
+    for event in events {
+        progress(event, state);
+    }
+}
+
 /// One run of `--until-fail` that passed.
 pub fn round(state: &RunState, round: u32, duration_ms: f64) {
     let tests = counts(state.test_counts(), 0);

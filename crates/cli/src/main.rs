@@ -4,6 +4,7 @@ mod merge;
 mod report;
 
 use std::{
+    collections::HashSet,
     ffi::OsString,
     io::{IsTerminal, stdin, stdout},
     path::PathBuf,
@@ -696,6 +697,7 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     let mut round = 1;
     // What a run printed. With `--until-fail`, only the one that fails is worth reading.
     let mut held = Vec::new();
+    let mut warned_of = HashSet::new();
     let mut cancelling = false;
     let mut terminated = pin!(terminated());
     // One for both loops. A new one in each turn would miss a Ctrl-C that comes between two.
@@ -703,13 +705,22 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     let outcome = loop {
         let event = tokio::select! {
             event = engine.next_event() => {
-                event.ok_or("the test engine stopped before the run finished")?
+                let Some(event) = event else {
+                    report::all(&held, &state);
+                    return Err("the test engine stopped before the run finished".into());
+                };
+                event
             }
-            () = &mut terminated => return Ok(EXIT_INTERRUPTED),
+            () = &mut terminated => {
+                // A CI ends a run that hangs like this, and then these lines are all there is.
+                report::all(&held, &state);
+                return Ok(EXIT_INTERRUPTED);
+            }
             _ = &mut interrupted => {
                 interrupted.set(tokio::signal::ctrl_c());
                 // The second Ctrl-C does not wait. Dropping the engine kills it.
                 if cancelling || state.phase == Phase::Idle {
+                    report::all(&held, &state);
                     return Ok(EXIT_INTERRUPTED);
                 }
                 cancelling = true;
@@ -732,7 +743,7 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
             report::json(&event);
         } else if args.until_fail.is_some()
             // A reason to change engines is worth reading in any run, but once.
-            && !(round == 1 && matches!(event, Event::Warning { .. }))
+            && !matches!(&event, Event::Warning { message } if warned_of.insert(message.clone()))
         {
             held.push(event.clone());
         } else {
@@ -759,7 +770,10 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
                 send(&mut engine, &command).await?;
                 again = Some(command);
             }
-            Event::Fatal { message } => return Err(message),
+            Event::Fatal { message } => {
+                report::all(&held, &state);
+                return Err(message);
+            }
             _ => {}
         }
         if let Phase::Finished {
@@ -789,9 +803,7 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
                     }
                 }
             }
-            for event in &held {
-                report::progress(event, &state);
-            }
+            report::all(&held, &state);
             if !args.json && !state.files.is_empty() {
                 if args.until_fail.is_none() || outcome != Outcome::Passed {
                     report::summary(&state, duration_ms);

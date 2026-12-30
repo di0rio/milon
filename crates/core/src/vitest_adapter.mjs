@@ -448,9 +448,10 @@ async function run(command) {
     config.includeTaskLocation = filters.some(filter => /:\d+$/.test(filter)) || locations.get(config)
   }
   // This also fills the cache that `getModuleSpecifications` reads.
-  const globbed = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
-  const found = withoutTypes ? globbed.filter(({ pool }) => pool !== 'typescript') : globbed
-  const chosen = changed && files.length === 0 ? await affected(changed, found, filters) : found
+  const wanted = specs => (withoutTypes ? specs.filter(({ pool }) => pool !== 'typescript') : specs)
+  const found = wanted(await vitest.globTestSpecifications(files.length > 0 ? [] : filters))
+  // `affected` asks Vitest again, which adds the type tests.
+  const chosen = changed && files.length === 0 ? wanted(await affected(changed, found, filters)) : found
   const all =
     files.length > 0
       ? files.flatMap(({ path, project = '' }) =>
