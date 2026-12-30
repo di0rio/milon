@@ -4172,6 +4172,47 @@ fn a_changed_env_file_of_a_project_is_read_again() {
     }
 }
 
+/// `bunx --bun` puts Bun in the place of Node.js, and one cannot read the config that the other wrote.
+#[cfg(unix)]
+#[test]
+fn another_program_called_node_reads_the_config_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let it = project(
+        "another-node",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { env: { READ_BY: process.env.NAME_OF_NODE } } }\n",
+            ),
+            (
+                "a.test.ts",
+                "import { expect, it } from 'vitest'\nit('x', () => expect(process.env.READ_BY).toBe(process.env.NAME_OF_NODE))\n",
+            ),
+        ],
+    );
+    let path = std::env::var("PATH").unwrap();
+    for name in ["one", "two", "one"] {
+        let folder = std::path::PathBuf::from(it.path(name));
+        std::fs::create_dir_all(&folder).unwrap();
+        let node = folder.join("node");
+        if !node.exists() {
+            let script = format!("#!/bin/sh\nPATH='{path}' NAME_OF_NODE={name} exec node \"$@\"\n");
+            std::fs::write(&node, script).unwrap();
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = command(&it.0)
+            .args(["--engine=native"])
+            // The config is kept only outside a CI.
+            .env_remove("CI")
+            .env("XDG_CACHE_HOME", it.path("cache"))
+            .env("PATH", format!("{}:{path}", folder.display()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}\n{}", stdout(&output));
+    }
+}
+
 /// Only the type tests need Vitest. Both engines count them for the parts in the same way.
 #[test]
 fn type_tests_run_next_to_the_native_engine() {
