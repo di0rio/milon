@@ -103,8 +103,8 @@ pub mod space {
     pub const MAX_LIVE_HEIGHT: u16 = 12;
     /// From this size on, the list fills the terminal and shows the selected result next to it.
     pub const WIDE: (u16, u16) = (100, 30);
-    /// The list in that view, at least and at most.
-    pub const LIST_WIDTH: (u16, u16) = (44, 80);
+    /// The list in that view, at most. It only names what the result next to it explains.
+    pub const LIST_WIDTH: u16 = 56;
 }
 
 #[cfg(test)]

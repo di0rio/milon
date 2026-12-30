@@ -52,6 +52,7 @@ Font: whatever the terminal uses.
 - 2026-12-24 — Ctrl-C in the interface exits with 130, `/quit` with 0 — like the watch mode of Vitest and `milon run`.
 - 2026-12-29 — From 100 x 30 on, milon fills the terminal, with the result next to the list — for people who use a terminal outside their editor. Only the size decides, so there is no option. This replaces "goes full screen only to read a failure".
 - 2026-12-29 — Each system has a package of its own, and `milon-cli` asks for all of them as optional — a download of 5 MB and not 23. This replaces "One npm package holds the binary of every system".
+- 2026-12-30 — The large view shows only the essential: names on the left, what broke on the right, the rest behind Enter — it has to be easy at first sight. The keys are the same in both sizes.
 
 ## Open questions
 - Lime and red also colour the diff of a failure: expected in lime, received in red. "Lime `#C6F432` means a passing test and nothing else" does not allow that. Change the rule or the diff.

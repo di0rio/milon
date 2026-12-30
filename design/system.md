@@ -32,7 +32,8 @@ milon never paints a background, so it fits any editor theme. `muted`, `passed` 
 - 2 columns between columns, 1 empty line between groups.
 - Content is at most 100 columns wide. Under 60 columns, rows drop the duration.
 - The live area is at most 12 rows and shrinks with the panel, so earlier output stays in sight.
-- From 100 x 30 on, the view fills the terminal: 1 empty cell around it, the list on the left (44 to 80 columns) and the selected result on the right (up to 100).
+- From 100 x 30 on, the view fills the terminal: 1 empty cell around it, the list on the left (two fifths, up to 56 columns) and the selected result on the right (up to 100).
+- There, each thing shows once. The list has only marks and names. The result has only what broke, or every test when nothing did. Enter shows the rest: durations, the tests that passed and unused snapshots.
 - No boxes. One line above the input is the only border, and in the large view one more between the list and the result.
 
 ## Interaction

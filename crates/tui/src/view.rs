@@ -56,7 +56,7 @@ pub fn list(frame: &mut Frame, app: &App, context: &Context) {
     let room = usize::from(area.height).saturating_sub(CHROME).max(1);
 
     let mut lines = vec![header(app, context), Line::default()];
-    let (results, position) = results(app, context, width, room);
+    let (results, position) = results(app, context, width, room, false);
     lines.extend(results);
 
     lines.push(Line::styled("─".repeat(width), t.line));
@@ -80,14 +80,9 @@ pub fn wide(frame: &mut Frame, app: &App, context: &Context) {
     const DIVIDER: u16 = 3;
     let t = context.theme;
     let mut area = frame.area().inner(Margin::new(1, 1));
-    let (least, most) = space::LIST_WIDTH;
+    let most = space::LIST_WIDTH;
     area.width = area.width.min(most + DIVIDER + space::MAX_WIDTH);
-    // The result gets its lines first, then the list its durations, then both grow.
-    let left = area.width.saturating_sub(DIVIDER + space::COMPACT_WIDTH);
-    let left = left
-        .clamp(least, space::COMPACT_WIDTH)
-        .max(area.width.saturating_sub(DIVIDER + space::MAX_WIDTH))
-        .min(most);
+    let left = (area.width * 2 / 5).min(most);
     let right = area.width.saturating_sub(left + DIVIDER);
     let width = usize::from(area.width);
 
@@ -111,7 +106,7 @@ pub fn wide(frame: &mut Frame, app: &App, context: &Context) {
     let start = area.y + top.len() as u16;
     let end = area.bottom().saturating_sub(3).max(start);
     let room = usize::from(end - start);
-    let (results, position) = results(app, context, usize::from(left), room.max(1));
+    let (results, position) = results(app, context, usize::from(left), room.max(1), true);
     let preview = preview(app, context, usize::from(right), room);
     let bottom = [
         Line::styled("─".repeat(width), t.line),
@@ -143,7 +138,7 @@ pub fn wide(frame: &mut Frame, app: &App, context: &Context) {
     place_cursor(frame, app, area.x, end + 1, width);
 }
 
-/// What Enter would show for the selected row, as far as it fits.
+/// The part that matters of what Enter shows for the selected row, as far as it fits.
 fn preview<'a>(app: &App, context: &Context, width: usize, room: usize) -> Vec<Line<'a>> {
     let t = context.theme;
     let content = match app.commands() {
@@ -154,7 +149,7 @@ fn preview<'a>(app: &App, context: &Context, width: usize, room: usize) -> Vec<L
         },
         None => app
             .selected_key()
-            .map_or(vec![], |key| detail(app, context, &key)),
+            .map_or(vec![], |key| detail(app, context, &key, true)),
     };
     let mut lines: Vec<_> = content.iter().flat_map(|line| wrap(line, width)).collect();
     if lines.len() > room {
@@ -195,7 +190,14 @@ fn progress<'a>(app: &App, t: &Theme, width: usize) -> Line<'a> {
 }
 
 /// The rows of the list, or the commands, and which one of how many is selected.
-fn results<'a>(app: &App, context: &Context, width: usize, room: usize) -> (Vec<Line<'a>>, String) {
+/// With `brief`, the rows only say what ended how, because a result next to them says the rest.
+fn results<'a>(
+    app: &App,
+    context: &Context,
+    width: usize,
+    room: usize,
+    brief: bool,
+) -> (Vec<Line<'a>>, String) {
     let t = context.theme;
     let mut lines = vec![];
     let mut position = String::new();
@@ -215,7 +217,7 @@ fn results<'a>(app: &App, context: &Context, width: usize, room: usize) -> (Vec<
         let rows = app.rows();
         let selected = app.selected_index(&rows);
         for (i, key) in window(&rows, selected, room) {
-            lines.push(row(app, context, key, i == selected, width));
+            lines.push(row(app, context, key, i == selected, width, brief));
         }
         if rows.is_empty() {
             if let Some(text) = empty_text(app) {
@@ -303,7 +305,14 @@ fn header<'a>(app: &App, context: &Context) -> Line<'a> {
     }
 }
 
-fn row<'a>(app: &App, context: &Context, key: &Key, selected: bool, width: usize) -> Line<'a> {
+fn row<'a>(
+    app: &App,
+    context: &Context,
+    key: &Key,
+    selected: bool,
+    width: usize,
+    brief: bool,
+) -> Line<'a> {
     let t = context.theme;
     let file = &app.run.files[&key.file];
     if let Some(test) = app.test(key) {
@@ -321,7 +330,7 @@ fn row<'a>(app: &App, context: &Context, key: &Key, selected: bool, width: usize
             Span::styled(shown, t.text),
             Span::raw("  "),
             Span::styled(
-                if left > 8 {
+                if left > 8 && !brief {
                     fit(why, left)
                 } else {
                     String::new()
@@ -351,7 +360,7 @@ fn row<'a>(app: &App, context: &Context, key: &Key, selected: bool, width: usize
         0 => String::new(),
         count => plural(count, "test"),
     };
-    let facts = if width < usize::from(space::COMPACT_WIDTH) {
+    let facts = if brief || width < usize::from(space::COMPACT_WIDTH) {
         String::new()
     } else {
         format!("  {tests:>9}  {time:>7}")
@@ -366,7 +375,7 @@ fn row<'a>(app: &App, context: &Context, key: &Key, selected: bool, width: usize
         .first()
         .or_else(|| app.unhandled(&key.file).next())
     {
-        Some(error) if left > 8 => format!("  {}", fit(first_line(error), left)),
+        Some(error) if left > 8 && !brief => format!("  {}", fit(first_line(error), left)),
         _ => String::new(),
     };
     spread(
@@ -439,7 +448,7 @@ pub fn reading(frame: &mut Frame, app: &App, context: &Context) -> usize {
 
     let content = match &app.screen {
         Screen::List => vec![],
-        Screen::Detail(key) => detail(app, context, key),
+        Screen::Detail(key) => detail(app, context, key, false),
         Screen::Slowest => slowest(app, t, width),
         Screen::Output => output(app, t),
     };
@@ -474,7 +483,8 @@ pub fn reading(frame: &mut Frame, app: &App, context: &Context) -> usize {
     last
 }
 
-fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
+/// With `brief`, what passed is left out while something is broken.
+fn detail<'a>(app: &App, context: &Context, key: &Key, brief: bool) -> Vec<Line<'a>> {
     let t = context.theme;
     let Some(file) = app.run.files.get(&key.file) else {
         return vec![Line::raw("This file is gone.")];
@@ -483,6 +493,7 @@ fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
     match file.phase {
         FilePhase::Queued => lines.push(Line::styled("Waiting to run.", t.muted)),
         FilePhase::Running => lines.push(Line::styled("Running.", t.muted)),
+        FilePhase::Finished(_) if brief => {}
         FilePhase::Finished(_) => lines.push(Line::styled(time_split(file), t.muted)),
     }
 
@@ -522,7 +533,8 @@ fn detail<'a>(app: &App, context: &Context, key: &Key) -> Vec<Line<'a>> {
         }
     }
 
-    if one.is_none() {
+    let broken = app.phase(&key.file, file) == FilePhase::Finished(Status::Failed);
+    if one.is_none() && !(brief && broken) {
         let others: Vec<_> = file
             .tests
             .iter()
@@ -912,10 +924,10 @@ mod tests {
         assert!(header.starts_with("✗ 1 error  "), "{header}");
         assert!(!header.contains("failed"), "{header}");
 
-        let row = row(&app, &context, &key, false, 80).to_string();
+        let row = row(&app, &context, &key, false, 80, false).to_string();
         assert!(row.contains("✗ a.test.ts  thrown too late"), "{row}");
 
-        let detail = text(&detail(&app, &context, &key));
+        let detail = text(&detail(&app, &context, &key, false));
         assert!(detail.contains("It may not come from it."), "{detail}");
         assert!(detail.contains("Error: thrown too late"), "{detail}");
 
@@ -1037,6 +1049,25 @@ mod tests {
     }
 
     #[test]
+    fn only_what_broke_shows_next_to_the_list() {
+        let mut app = half_done();
+        let mut test = app.run.files.values().next().unwrap().tests[0].clone();
+        test.id = "fine".into();
+        test.path = vec!["is fine".into()];
+        let file = app.failures().remove(0).file;
+        app.on_event(Event::TestFinished {
+            file: file.clone(),
+            test,
+        });
+        assert!(!drawn_in((126, 30), &app, Duration::ZERO, wide).contains("is fine"));
+        app.screen = Screen::Detail(Key { file, test: None });
+        let all = drawn_in((126, 30), &app, Duration::ZERO, |frame, app, context| {
+            reading(frame, app, context);
+        });
+        assert!(all.contains("is fine"), "{all}");
+    }
+
+    #[test]
     fn a_long_result_says_that_there_is_more() {
         let app = half_done();
         let shown = drawn_in((100, 12), &app, Duration::ZERO, wide);
@@ -1048,15 +1079,15 @@ mod tests {
  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━──────────────────────────────────────────────────────────────
  The type tests run with Vitest's own engine.
 
- ▌ ✗ src/b.test.ts                            1 test     12ms │ src/b.test.ts
-     ✗ cart > adds up  expected 1 to be 2                     │ tests 12ms
-   ◐ src/c.test.ts                                            │
-   · src/d.test.ts                                            │ ✗ cart > adds
-   ✓ src/a.test.ts                            1 test     12ms │ up  12ms
-                                                              │ AssertionError: expected 1  to be 2
-                                                              │ second line
-                                                              │
-                                                              │ There is more. Press Enter to read it all.
+ ▌ ✗ src/b.test.ts                                 │ src/b.test.ts
+     ✗ cart > adds up                              │
+   ◐ src/c.test.ts                                 │ ✗ cart > adds
+   · src/d.test.ts                                 │ up  12ms
+   ✓ src/a.test.ts                                 │ AssertionError: expected 1  to be 2
+                                                   │ second line
+                                                   │
+                                                   │
+                                                   │ There is more. Press Enter to read it all.
  ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
    › type to filter, / for commands
    enter open   tab rerun   ↑↓ move   ctrl-c quit
