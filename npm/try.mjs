@@ -1,14 +1,18 @@
-// Tries the finished package the way a user does: `node npm/try.mjs milon.tgz`, from any folder.
+// Tries the finished packages the way a user does: `node npm/try.mjs <folder with the .tgz files>`.
 // It makes its own project, so that no change of a fixture can stop a release.
 import assert from 'node:assert/strict'
 import { spawn, spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
-const tarball = resolve(process.argv[2])
+const tarballs = resolve(process.argv[2])
 const folder = mkdtempSync(join(tmpdir(), 'milon-try-'))
 const windows = process.platform === 'win32'
+const system = `milon-cli-${process.platform}-${windows ? 'x64' : process.arch}`
+// The registry does not have them yet, so npm gets the one for this system too.
+const packages = readdirSync(tarballs).filter(name => /^milon-cli-\d/.test(name) || name.startsWith(system)).map(name => join(tarballs, name).replaceAll('\\', '/'))
+assert.equal(packages.length, 2, `milon-cli and ${system} in ${tarballs}`)
 // These failures are on purpose, and do not belong on the page of the job.
 const { GITHUB_STEP_SUMMARY: _, ...env } = process.env
 const write = (name, text) => writeFileSync(join(folder, name), text)
@@ -29,7 +33,7 @@ write('adds.test.ts', "import { expect, it } from 'vitest'\nit('adds', () => { c
 write('double.ts', 'export const double = (value: number) => value * 2\n')
 write('package.test.ts', "import color from 'picocolors'\nimport { expect, it } from 'vitest'\nimport { double } from './double'\nit('uses a package', () => expect(color.createColors(false).red(String(double(2)))).toBe('4'))\n")
 write('dom.test.ts', "// @vitest-environment jsdom\nimport { expect, it } from 'vitest'\nit('has a page', () => { document.body.innerHTML = '<p>hi</p>'; expect(document.querySelector('p')?.textContent).toBe('hi') })\n")
-check('install', run('npm', 'install', '--no-fund', '--no-audit', 'vitest', '@vitest/coverage-v8', 'jsdom', 'picocolors', tarball.replaceAll('\\', '/')), 0)
+check('install', run('npm', 'install', '--no-fund', '--no-audit', 'vitest', '@vitest/coverage-v8', 'jsdom', 'picocolors', ...packages), 0)
 
 const milon = (...args) => run('npx', 'milon', ...args)
 check('version', milon('--version'), 0, 'milon ')
@@ -50,6 +54,9 @@ if (!windows) {
   // Docker and other programs send it only to the process that they started.
   await interrupt('SIGINT for one process', process.execPath, ['node_modules/milon-cli/bin/milon.js'], child => child.pid)
 }
+// npm can leave the package of this system out, and then milon has to say what to do.
+rmSync(join(folder, 'node_modules', system), { recursive: true, force: true, maxRetries: 5 })
+check('without the binary', milon('--version'), 2, `the package ${system} is not installed`)
 rmSync(folder, { recursive: true, force: true, maxRetries: 5 })
 
 async function interrupt(what, command, args, target) {

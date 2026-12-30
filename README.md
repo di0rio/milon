@@ -92,7 +92,7 @@ Or install it for every project:
 | pnpm | `pnpm add -g milon-cli` |
 | Bun | `bun add -g milon-cli` |
 
-It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64, which also runs on ARM). The right binary is already in the package, so you do not need Rust. Node.js must be installed, also when you use Bun, because the tests run in it.
+It works on Linux (x64, ARM), macOS (Apple silicon, Intel) and Windows (x64, which also runs on ARM). It comes with the binary of your system only, about 5 MB to download, and you do not need Rust. The binary is an optional package, so do not install with `--omit=optional`. Node.js must be installed, also when you use Bun, because the tests run in it.
 
 ## Use it
 
@@ -139,7 +139,9 @@ For the test page of your CI, `milon run --junit report.xml` writes a JUnit repo
 
 `milon run --changed` runs only the tests that load a file you did not commit yet, and `--changed=origin/main` also counts the commits of your branch. Everything runs when the config, a lockfile, a `package.json`, a `tsconfig`, an `.env` file or a file in `forceRerunTriggers` changed. With `--coverage`, the report has only the changed files, as in Vitest. In CI, the checkout needs the history: `fetch-depth: 0` in `actions/checkout`.
 
-To split a run between machines, give each one a part: `milon run --shard 1/3`, `2/3` and `3/3`. Together they run every file once. The files are divided like in Vitest, by name and not by how long they take.
+`milon run --since-last-run` needs no git. It leaves out the files that passed and whose code did not change since then, so the second run of a project that is all green does nothing. It compares the code itself, with the config, the packages and the snapshots, and not dates. A test that reads other files by itself, or variables that the config does not name, has to be run without the flag. In a CI, and with a config that milon cannot follow, every test runs and milon says so. It measures no coverage.
+
+To split a run between machines, give each one a part: `milon run --shard 1/3`, `2/3` and `3/3`. Together they run every file once. The files are divided like in Vitest, by name and not by how long they take. `--shard-times` below changes that.
 
 To get one result at the end, keep each part with `--save` and put them together:
 
@@ -149,6 +151,15 @@ milon merge parts --junit report.xml            # at the end, with the files of 
 ```
 
 `milon merge` prints one summary, writes one coverage report and checks the coverage thresholds. It fails when a test failed or when a part is missing. Saving a part again starts a new run, and removes the old parts from that folder.
+
+When some files are much slower than others, one machine ends long after the rest. Split by time instead:
+
+```sh
+milon merge parts --times test-times.json                        # writes how long each file took
+milon run --shard 1/3 --shard-times test-times.json --save parts # from the next run on
+```
+
+Every machine needs the same file, so commit it. With different ones, some tests would run nowhere: `milon merge` then fails and says so. Write it again now and then. A new file counts like a usual one until you do.
 
 The first run in a project compiles the packages. Keep the folder between CI runs, and the next ones skip that:
 

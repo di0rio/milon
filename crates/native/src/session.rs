@@ -26,11 +26,12 @@ use crate::{
     pack,
     probe::{self, Failure},
     resolve::{PackageResolver, Target},
+    seen::{self, Mocks, Seen, Uses},
     setup::{HOST, Host, Setup},
     transform::{self, Request},
     vite::Vite,
     watch::Watcher,
-    worker::{self, Job, Order, Reply, Worker},
+    worker::{self, Job, Order, Reply, Used, Worker},
 };
 
 pub enum Output {
@@ -189,11 +190,16 @@ pub struct Session {
     /// Every test file seen, to know what a change affects.
     known: BTreeMap<FileId, Planned>,
     failed: BTreeSet<FileId>,
-    /// What each file imported by a name that only exists at run time.
-    dynamic: BTreeMap<FileId, BTreeSet<String>>,
+    /// What each file used that its code does not show.
+    uses: BTreeMap<FileId, Uses>,
     /// Files that changed but that no test loads.
     unused: FxHashSet<String>,
     durations: BTreeMap<String, f64>,
+    shard_times: Times,
+    /// Present with `--since-last-run`, when milon can tell what changed.
+    seen: Option<Seen>,
+    /// The files of this run that passed, with what `outside` said when each one ended.
+    passed: BTreeMap<FileId, Option<String>>,
     watcher: Option<Watcher>,
     /// Present when it is measured.
     coverage: Option<Coverage>,
@@ -285,14 +291,60 @@ fn tags_of(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// As the reports show it.
+fn name_of(file: &FileId) -> String {
+    match &file.project {
+        Some(project) => format!("[{project}] {}", file.path),
+        None => file.path.clone(),
+    }
+}
+
+/// How many milliseconds each file takes, by its name in the reports.
+type Times = BTreeMap<String, u64>;
+
 /// Splits like Vitest, by the hash of the path: every machine gets the same answer without
-/// knowing how long the files take. `vitest_adapter.mjs` has the same code, because one part
-/// can need Vitest's own engine while the others do not.
-fn take_shard(plan: &mut Vec<Planned>, Shard { index, count }: Shard) {
+/// knowing how long the files take. With `times`, which must be the same for all of them, the
+/// longest files are given away first, each to the part with the least to do.
+/// `vitest_adapter.mjs` has the same code, because one part can need Vitest's own engine while
+/// the others do not.
+fn take_shard(plan: &mut Vec<Planned>, Shard { index, count }: Shard, times: &Times) {
     plan.sort_by_cached_key(|it| {
         let hash = Sha1::digest(format!("/{}", it.file.path));
         (hash, it.file.project.clone())
     });
+    if !times.is_empty() {
+        let mut known: Vec<_> = times.values().copied().collect();
+        known.sort_unstable();
+        // For a new file. No file is free, or one part would get all the quick ones.
+        let usual = known[known.len() / 2];
+        let mut order: Vec<_> = plan
+            .iter()
+            .enumerate()
+            .map(|(at, it)| {
+                (
+                    times
+                        .get(&name_of(&it.file))
+                        .copied()
+                        .unwrap_or(usual)
+                        .max(1),
+                    at,
+                )
+            })
+            .collect();
+        order.sort_by_key(|(time, _)| std::cmp::Reverse(*time));
+        let mut parts = vec![0; count];
+        let mut mine = BTreeSet::new();
+        for (time, at) in order {
+            let least = (0..count).min_by_key(|part| parts[*part]).unwrap_or(0);
+            parts[least] += time;
+            if least == index - 1 {
+                mine.insert(at);
+            }
+        }
+        let mut at = 0..;
+        plan.retain(|_| at.next().is_some_and(|at| mine.contains(&at)));
+        return;
+    }
     let (size, larger) = (plan.len() / count, plan.len() % count);
     let start = |index: usize| index * size + index.min(larger);
     plan.truncate(start(index));
@@ -358,6 +410,13 @@ impl Session {
         }
         let matchers = matchers(&config)?;
         let types = type_matchers(&config)?;
+        let shard_times = match &settings.shard_times {
+            Some(path) => fs::read(path)
+                .ok()
+                .and_then(|text| serde_json::from_slice(&text).ok())
+                .ok_or_else(|| format!("times in {} that cannot be read", path.display()))?,
+            None => Times::new(),
+        };
         let durations = fs::read(cache.join("durations.json"))
             .ok()
             .and_then(|text| serde_json::from_slice(&text).ok())
@@ -392,9 +451,12 @@ impl Session {
             },
             known: BTreeMap::new(),
             failed: BTreeSet::new(),
-            dynamic: BTreeMap::new(),
+            uses: BTreeMap::new(),
             unused: FxHashSet::default(),
             durations,
+            shard_times,
+            seen: None,
+            passed: BTreeMap::new(),
             unaffected: false,
             broken: false,
             compiled: false,
@@ -618,6 +680,10 @@ impl Session {
             self.unaffected = true;
             self.keep_affected(&mut plan, &changed)?;
         }
+        if files.is_empty() && !plan.is_empty() && self.settings.since_last_run {
+            self.unaffected = true;
+            self.leave_seen(&mut plan)?;
+        }
         if files.is_empty() {
             self.leave_types(&mut plan)?;
         }
@@ -657,7 +723,7 @@ impl Session {
         let is_type: BTreeSet<_> = types.iter().map(|it| it.file.clone()).collect();
         if let Some(shard) = self.settings.shard {
             plan.append(&mut types);
-            take_shard(plan, shard);
+            take_shard(plan, shard, &self.shard_times);
             types = plan
                 .extract_if(.., |it| is_type.contains(&it.file))
                 .collect();
@@ -703,6 +769,116 @@ impl Session {
         let triggers = Matcher::new(Path::new(""), &self.config.rerun_triggers, &[], &[])
             .map_err(|glob| format!("the file pattern {glob}"))?;
         Ok(files.find(|file| triggers.is_test(file.trim_start_matches('/'))))
+    }
+
+    /// Leaves out the tests that would only do the same as when they last passed.
+    fn leave_seen(&mut self, plan: &mut Vec<Planned>) -> Result<(), String> {
+        let Some(config) = self.everything_else() else {
+            self.emit(Event::Warning {
+                message: "--since-last-run runs every test here: in a CI, and with a config that \
+                          reads files or variables in its own way, milon keeps nothing between runs."
+                    .into(),
+            });
+            return Ok(());
+        };
+        let mut seen = Seen::read(&self.cache, config);
+        if self.selection.filters.is_empty() {
+            seen.only(&plan.iter().map(|it| name_of(&it.file)).collect());
+        }
+        for it in plan.iter() {
+            if let Some(uses) = seen.uses(&name_of(&it.file)) {
+                self.uses.insert(it.file.clone(), uses.clone());
+            }
+        }
+        self.load_graphs(plan)?;
+        let mut mocks = Mocks::default();
+        let same = plan.iter().map(|it| {
+            let print = self.print(it, &self.outside(it), &mut mocks);
+            print.is_some_and(|print| seen.is_same(&name_of(&it.file), &print))
+        });
+        let mut same: VecDeque<bool> = same.collect();
+        plan.retain(|_| same.pop_front() != Some(true));
+        self.seen = Some(seen);
+        Ok(())
+    }
+
+    /// What decides about every test: the config, the packages, and the code of `globalSetup`.
+    fn everything_else(&mut self) -> Option<String> {
+        let config = self.config.fingerprint.clone()?;
+        let setup = &self.config.global_setup;
+        let project = Arc::new(self.config.projects.first()?.clone());
+        // Of its own, because this code is not for the workers.
+        let mut graph = Graph::new(project, false, None).ok()?;
+        let entries: Vec<_> = setup.iter().map(|path| slashes(path)).collect();
+        graph.load(entries.clone(), &mut self.vite).ok()?;
+        let mut mocks = Mocks::default();
+        // The ones of packages are in the root.
+        let more = format!("{config} {} {:?}", seen::node()?, mocks.near(&self.root));
+        Some(seen::print(&graph, entries, &more, &mut mocks))
+    }
+
+    /// Changes with the files that this one uses and milon does not compile.
+    fn outside(&self, planned: &Planned) -> String {
+        let snapshots = seen::snapshots(Path::new(&planned.path));
+        let uses = self.uses.get(&planned.file);
+        let files = uses.map(|it| seen::contents(&it.files));
+        format!("{snapshots} {files:?}")
+    }
+
+    /// Changes when the tests of this file could end in another way.
+    fn print(&self, planned: &Planned, outside: &str, mocks: &mut Mocks) -> Option<String> {
+        let kind = (planned.kind.0, has_dom(&planned.kind.1));
+        let Planned {
+            kind: (_, environment),
+            options,
+            tags,
+            ..
+        } = planned;
+        let more = format!("{environment} {options:?} {tags:?} {outside}");
+        let entries = self.entries(planned);
+        let graph = self.graphs.get(&kind)?;
+        Some(seen::print(graph, entries, &more, mocks))
+    }
+
+    fn keep_seen(&mut self, errors: &[UnhandledError]) {
+        let Some(mut seen) = self.seen.take() else {
+            if !self.failed.is_empty() {
+                Seen::forget(&self.cache, self.failed.iter().map(name_of));
+            }
+            return;
+        };
+        for file in &self.failed {
+            seen.failed(&name_of(file));
+        }
+        // Some of their tests did not run.
+        let partly = self.selection.pattern.is_some()
+            || self
+                .selection
+                .filters
+                .iter()
+                .any(|it| with_line(it).is_some());
+        // Nobody knows which file it came from.
+        let unclear = errors.iter().any(|it| it.path.is_none());
+        let mut mocks = Mocks::default();
+        for (file, outside) in std::mem::take(&mut self.passed) {
+            let name = name_of(&file);
+            let uses = self.uses.get(&file).cloned().unwrap_or_default();
+            if unclear
+                || uses.unclear
+                || errors.iter().any(|it| it.path.as_ref() == Some(&file.path))
+            {
+                seen.failed(&name);
+            } else if !partly
+                && let Some(outside) = outside
+                && let Some(planned) = self.known.get(&file)
+                // Again, because now it is known what it imported at run time.
+                && let Some(print) = self.print(planned, &outside, &mut mocks)
+            {
+                seen.passed(name, print, uses);
+            }
+        }
+        seen.write();
+        self.seen = Some(seen);
     }
 
     /// Leaves out the tests that load none of the changed files.
@@ -776,11 +952,10 @@ impl Session {
         self.setup_files(planned.kind.0)
             .chain([planned.path.clone()])
             .chain(
-                self.dynamic
+                self.uses
                     .get(&planned.file)
                     .into_iter()
-                    .flatten()
-                    .cloned(),
+                    .flat_map(|it| it.modules.iter().cloned()),
             )
     }
 
@@ -1035,6 +1210,7 @@ impl Session {
                 env: &setup.env,
                 provided,
                 bail,
+                tells_uses: self.watcher.is_some() || self.settings.since_last_run,
                 silent: self.config.silent,
                 coverage: self.coverage.as_ref().map(|it| it.folder.as_path()),
             });
@@ -1247,6 +1423,7 @@ impl Session {
     }
 
     fn finish(&mut self, run: Run) {
+        self.keep_seen(&run.errors);
         // Nothing waits for a report any more, and it would show up during the teardown.
         if let Some(coverage) = &mut self.coverage {
             coverage.reporter = None;
@@ -1535,8 +1712,17 @@ impl Session {
                     self.emit(Event::FileInterrupted { file });
                 }
             }
-            Reply::Done { memory, dirty } => {
-                worker.job = None;
+            Reply::Done {
+                memory,
+                dirty,
+                uses,
+            } => {
+                let kind = (worker.kind.0, has_dom(&worker.kind.1));
+                if let Some(job) = worker.job.take()
+                    && let Some(uses) = uses
+                {
+                    self.note_uses(&job.file, kind, uses);
+                }
                 if dirty || memory > MAX_WORKER_BYTES {
                     self.workers.swap_remove(index);
                 }
@@ -1627,6 +1813,25 @@ impl Session {
         }
     }
 
+    /// Keeps what the code of the file does not show.
+    fn note_uses(&mut self, file: &FileId, kind: (usize, bool), used: Used) {
+        let (Some(planned), Some(graph)) = (self.known.get(file), self.graphs.get(&kind)) else {
+            return;
+        };
+        let known = graph.reachable(self.entries(planned));
+        let mut new = used.modules;
+        new.retain(|id| !known.contains(id.as_str()));
+        let uses = self.uses.entry(file.clone()).or_default();
+        uses.modules.extend(new);
+        uses.files = used.files;
+        uses.unclear = used.unclear;
+        // Now, because someone can save one of them while other tests still run.
+        if self.seen.is_some() && self.passed.contains_key(file) {
+            let outside = self.outside(planned);
+            self.passed.insert(file.clone(), Some(outside));
+        }
+    }
+
     fn note(&mut self, event: &Event) {
         if let Event::FileFinished { file, status, .. } = event {
             if *status == Status::Failed {
@@ -1636,6 +1841,7 @@ impl Session {
                 }
             } else {
                 self.failed.remove(file);
+                self.passed.insert(file.clone(), None);
             }
         }
     }
@@ -1659,10 +1865,8 @@ impl Session {
         let target = match graph.resolve(importer, id, &mut self.vite) {
             Some(Target::Source(id)) => {
                 if let Some(job) = &worker.job {
-                    self.dynamic
-                        .entry(job.file.clone())
-                        .or_default()
-                        .insert(id.clone());
+                    let uses = self.uses.entry(job.file.clone()).or_default();
+                    uses.modules.insert(id.clone());
                 }
                 // Too late to change engines, so the test shows what is missing.
                 if let Err(what) = graph.load([id.clone()], &mut self.vite) {
@@ -1853,7 +2057,7 @@ impl Session {
                     if self.known.remove(&file).is_some() {
                         run.remove(&file);
                         self.failed.remove(&file);
-                        self.dynamic.remove(&file);
+                        self.uses.remove(&file);
                         self.emit(Event::FileRemoved {
                             path: shown.clone(),
                         });
@@ -1908,8 +2112,12 @@ mod tests {
     }
 
     fn shard(plan: &[Planned], index: usize, count: usize) -> Vec<FileId> {
+        shard_by(&Times::new(), plan, index, count)
+    }
+
+    fn shard_by(times: &Times, plan: &[Planned], index: usize, count: usize) -> Vec<FileId> {
         let mut part = plan.to_vec();
-        take_shard(&mut part, Shard { index, count });
+        take_shard(&mut part, Shard { index, count }, times);
         part.into_iter().map(|it| it.file).collect()
     }
 
@@ -1958,6 +2166,7 @@ mod tests {
         let script = format!(
             "const {{ createHash }} = require('node:crypto')
 const toPath = path => path
+const times = new Map(JSON.parse(process.argv[2]))
 let shard
 function takeShard{code}
 }}
@@ -1970,19 +2179,52 @@ for (let count = 1; count < 8; count++) for (let index = 1; index <= count; inde
 console.log(JSON.stringify(all))"
         );
         let files: Vec<_> = plan.iter().map(|it| &it.file).collect();
-        let output = std::process::Command::new("node")
-            .args(["-e", &script, &serde_json::to_string(&files).unwrap()])
-            .output()
-            .unwrap();
-        let theirs: Vec<Vec<FileId>> = serde_json::from_slice(&output.stdout).unwrap();
-        let ours: Vec<_> = (1..8)
-            .flat_map(|count| (1..=count).map(move |index| (index, count)))
-            .map(|(index, count)| shard(&plan, index, count))
+        // Some are new, some take the same time, and one takes none.
+        let some: Times = (0..)
+            .zip(&files)
+            .filter(|(at, _)| at % 3 != 0)
+            .map(|(at, file)| (name_of(file), at * at % 11 * 40))
             .collect();
-        assert_eq!(ours, theirs);
+        for times in [Times::new(), some] {
+            let listed: Vec<_> = times.iter().collect();
+            let output = std::process::Command::new("node")
+                .args(["-e", &script])
+                .arg(serde_json::to_string(&files).unwrap())
+                .arg(serde_json::to_string(&listed).unwrap())
+                .output()
+                .unwrap();
+            let theirs: Vec<Vec<FileId>> = serde_json::from_slice(&output.stdout).unwrap();
+            let ours: Vec<_> = (1..8)
+                .flat_map(|count| (1..=count).map(move |index| (index, count)))
+                .map(|(index, count)| shard_by(&times, &plan, index, count))
+                .collect();
+            assert_eq!(ours, theirs);
+        }
     }
 
     proptest::proptest! {
+        /// The longest part is never more than one file longer than the shortest.
+        #[test]
+        fn parts_by_time_hold_every_file_once(
+            known in proptest::collection::vec(proptest::option::of(0..5000u64), 1..60),
+            count in 1..12usize,
+        ) {
+            let name = |at: usize| format!("{at}.ts");
+            let plan: Vec<_> = (0..known.len()).map(|at| planned(&name(at), None)).collect();
+            let times: Times = known.iter().enumerate().filter_map(|(at, time)| Some((name(at), (*time)?))).collect();
+            let parts: Vec<_> = (1..=count).map(|index| shard_by(&times, &plan, index, count)).collect();
+            let mut all: Vec<_> = parts.iter().flatten().cloned().collect();
+            proptest::prop_assert_eq!(all.len(), plan.len());
+            all.sort();
+            all.dedup();
+            proptest::prop_assert_eq!(all.len(), plan.len());
+            if times.len() == plan.len() {
+                let long = |part: &Vec<FileId>| part.iter().map(|it| times[&it.path].max(1)).sum::<u64>();
+                let (least, most) = (parts.iter().map(long).min().unwrap(), parts.iter().map(long).max().unwrap());
+                proptest::prop_assert!(most - least <= *times.values().max().unwrap().max(&1));
+            }
+        }
+
         #[test]
         fn a_mixed_order_holds_every_file_once(files in 0..200usize, seed in 0u32..u32::MAX) {
             let mut plan: Vec<_> = (0..files).map(|it| planned(&format!("{it:03}"), None)).collect();

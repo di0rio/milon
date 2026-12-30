@@ -100,6 +100,10 @@ pub struct Settings {
     pub bail: Option<usize>,
     /// Run only one part of the files, after everything else chose them.
     pub shard: Option<Shard>,
+    /// How long each file takes, to make the parts equally long. From `milon merge --times`.
+    pub shard_times: Option<std::path::PathBuf>,
+    /// Leave out the files that passed and load the same code as then.
+    pub since_last_run: bool,
     /// Keep the coverage in this file for `milon merge`, instead of making the report.
     pub coverage_file: Option<std::path::PathBuf>,
     /// Run nothing but the type tests, because another engine runs the rest.

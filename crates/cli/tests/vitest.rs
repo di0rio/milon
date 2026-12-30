@@ -2953,6 +2953,317 @@ fn merge(fixture: &str, folder: &std::path::Path, report: &str) -> Output {
 }
 
 #[test]
+fn since_last_run_leaves_out_what_would_pass_again() {
+    let test = |code: &str| format!("import {{ expect, it }} from 'vitest'\n{code}\n");
+    let it = project(
+        "since",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { globalSetup: './setup.mjs' } }",
+            ),
+            (
+                "setup.mjs",
+                "import './more.mjs'\nexport default () => {}\n",
+            ),
+            ("more.mjs", "export const a = 1\n"),
+            ("lib.ts", "export const one = 1\n"),
+            ("late.ts", "export const two = 2\n"),
+            (
+                "loads.test.ts",
+                &test("import { one } from './lib'\nit('x', () => expect(one).toBeGreaterThan(0))"),
+            ),
+            (
+                "late.test.ts",
+                &test(
+                    "const name = './late'\nit('x', async () => expect((await import(name)).two).toBeGreaterThan(0))",
+                ),
+            ),
+            (
+                "snapshot.test.ts",
+                &test("it('x', () => expect(1).toMatchSnapshot())"),
+            ),
+            ("fails.test.ts", &test("it('x', () => expect(1).toBe(2))")),
+            (
+                "thrown.test.ts",
+                &test("it('x', () => { setTimeout(() => { throw new Error('late') }) })"),
+            ),
+        ],
+    );
+    let cache = std::env::temp_dir().join(format!("milon-since-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let run = |args: &[&str], ci: bool| {
+        let mut command = command(&it.0);
+        command.args(["run", "--json"]).args(args);
+        command.env("XDG_CACHE_HOME", &cache).env_remove("CI");
+        if ci {
+            command.env("CI", "true");
+        }
+        let output = command.output().unwrap();
+        let events = stdout(&output);
+        let files: BTreeSet<_> = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["type"] == "file_finished")
+            .map(|event| {
+                let path = event["file"]["path"].as_str().unwrap();
+                path.trim_end_matches(".test.ts").to_owned()
+            })
+            .collect();
+        let files: Vec<_> = files.into_iter().collect();
+        (files.join(" "), output.status.code(), events)
+    };
+    let since = || run(&["--since-last-run"], false);
+    let all = "fails late loads snapshot thrown";
+
+    assert_eq!(since().0, all);
+    // A test that failed runs again, and so does one with an error outside of it.
+    assert_eq!(since().0, "fails thrown");
+    it.write("fails.test.ts", &test("it('x', () => {})"));
+    it.write("thrown.test.ts", &test("it('x', () => {})"));
+    assert_eq!(since().0, "fails thrown");
+    let (files, code, _) = since();
+    assert_eq!((&*files, code), ("", Some(0)));
+
+    it.write("lib.ts", "export const one = 1\n");
+    assert_eq!(since().0, "", "saved without a change");
+    // The date is older than the last run.
+    it.write("lib.ts", "export const one = 3\n");
+    let old = std::time::SystemTime::now() - Duration::from_secs(86_400);
+    let file = std::fs::File::options().write(true).open(it.path("lib.ts"));
+    file.unwrap().set_modified(old).unwrap();
+    assert_eq!(since().0, "loads");
+    it.write("late.ts", "export const two = 4\n");
+    assert_eq!(since().0, "late", "imported by a name made at run time");
+    let snapshot = "__snapshots__/snapshot.test.ts.snap";
+    let text = std::fs::read_to_string(it.path(snapshot)).unwrap();
+    it.write(snapshot, &text.replace("`1`", "`2`"));
+    let (files, code, _) = since();
+    assert_eq!((&*files, code), ("snapshot", Some(1)));
+    it.write(snapshot, &text);
+    assert_eq!(since().0, "snapshot");
+
+    // Some tests of the file did not run, so nobody knows whether they pass.
+    it.write("lib.ts", "export const one = 5\n");
+    run(&["--since-last-run", "-t", "nothing"], false);
+    assert_eq!(since().0, "loads");
+
+    it.write("lib.ts", "export const one = 1\n");
+    assert_eq!(since().0, "loads");
+    std::fs::create_dir_all(it.path("__mocks__")).unwrap();
+    it.write("__mocks__/lib.ts", "export const one = 7\n");
+    // All of these are next to it, and each of them could mock it.
+    assert_eq!(since().0, all);
+
+    it.write("more.mjs", "export const a = 2\n");
+    assert_eq!(since().0, all, "globalSetup");
+    let config = "export default { test: { globalSetup: './setup.mjs', retry: 1 } }";
+    it.write("vitest.config.mjs", config);
+    assert_eq!(since().0, all, "the config");
+    assert_eq!(since().0, "");
+
+    let (files, _, events) = run(&["--since-last-run"], true);
+    assert_eq!(files, all);
+    assert!(events.contains("runs every test here"), "{events}");
+    let (files, _, events) = run(&["--since-last-run", "--engine=vitest"], false);
+    assert_eq!(files, all);
+    assert!(events.contains("so all of them run"), "{events}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// Both files run in one process, which has the code of the first when the second asks for it.
+#[test]
+fn since_last_run_knows_what_every_file_used() {
+    let test = |code: &str| format!("import {{ expect, it, vi }} from 'vitest'\n{code}\n");
+    let late = test(
+        "it('x', async () => expect((await import([process.cwd(), 'late.ts'].join('/'))).v).toBeGreaterThan(0))",
+    );
+    let mock = test(
+        "import { v } from './real'\nvi.mock('./real')\nit('x', () => expect(v).toBeGreaterThan(0))",
+    );
+    let it = project(
+        "since-used",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { maxWorkers: 1 } }",
+            ),
+            ("late.ts", "export const v = 1\n"),
+            ("real.ts", "export const v = 1\n"),
+            ("needed.cjs", "module.exports = 1\n"),
+            ("late-a.test.ts", &late),
+            ("late-b.test.ts", &late),
+            ("mock-a.test.ts", &mock),
+            ("mock-b.test.ts", &mock),
+            (
+                "file.test.ts",
+                &test("it('x', () => expect('text').toMatchFileSnapshot('./out.txt'))"),
+            ),
+            (
+                "require.test.ts",
+                &test(
+                    "import { createRequire } from 'node:module'\nit('x', () => expect(createRequire(import.meta.url)('./needed.cjs')).toBeGreaterThan(0))",
+                ),
+            ),
+            (
+                "missing.test.ts",
+                &test(
+                    "const name = './comes-later'\nit('x', () => expect(import(name)).rejects.toThrow())",
+                ),
+            ),
+        ],
+    );
+    std::fs::create_dir_all(it.path("__mocks__")).unwrap();
+    it.write("__mocks__/real.ts", "export const v = 2\n");
+    let cache = std::env::temp_dir().join(format!("milon-since-used-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let run = |args: &[&str]| {
+        let mut command = command(&it.0);
+        command.args(["run", "--json"]).args(args);
+        command.env("XDG_CACHE_HOME", &cache).env_remove("CI");
+        let events = stdout(&command.output().unwrap());
+        let files: BTreeSet<_> = events
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|event| event["type"] == "file_finished")
+            .map(|event| {
+                let path = event["file"]["path"].as_str().unwrap();
+                path.trim_end_matches(".test.ts").to_owned()
+            })
+            .collect();
+        files.into_iter().collect::<Vec<_>>().join(" ")
+    };
+    let since = || run(&["--since-last-run"]);
+    since();
+    assert_eq!(since(), "missing", "the file can come at any time");
+    it.write("late.ts", "export const v = 3\n");
+    assert_eq!(since(), "late-a late-b missing");
+    it.write("__mocks__/real.ts", "export const v = 4\n");
+    assert_eq!(since(), "missing mock-a mock-b");
+    it.write("needed.cjs", "module.exports = 2\n");
+    assert_eq!(since(), "missing require");
+    it.write("out.txt", "other");
+    assert_eq!(since(), "file missing");
+    it.write("out.txt", "text");
+    assert_eq!(since(), "file missing");
+    assert_eq!(since(), "missing");
+    // It fails without the flag, and comes back as it was.
+    it.write("late.ts", "export const v = -1\n");
+    run(&["late-a"]);
+    it.write("late.ts", "export const v = 3\n");
+    assert_eq!(since(), "late-a missing");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// The last file changes what the others used, like someone who saves during a long run.
+#[test]
+fn since_last_run_notices_what_changes_during_the_run() {
+    let test = |code: &str| format!("import {{ expect, it }} from 'vitest'\n{code}\n");
+    let it = project(
+        "since-during",
+        &[
+            (
+                "vitest.config.mjs",
+                "const part = (name, groupOrder) => ({ test: { name, include: [`${name}*.test.ts`], sequence: { groupOrder } } })\nexport default { test: { projects: [part('uses', 1), part('changes', 2)] } }",
+            ),
+            ("needed.cjs", "module.exports = 1\n"),
+            (
+                "uses-require.test.ts",
+                &test(
+                    "import { createRequire } from 'node:module'\nit('x', () => expect(createRequire(import.meta.url)('./needed.cjs')).toBe(1))",
+                ),
+            ),
+            (
+                "uses-snapshot.test.ts",
+                &test("it('x', () => expect(1).toMatchSnapshot())"),
+            ),
+            (
+                "changes.test.ts",
+                &test(
+                    "import { readFileSync, writeFileSync } from 'node:fs'\nit('x', () => {\n  const snapshot = '__snapshots__/uses-snapshot.test.ts.snap'\n  writeFileSync('needed.cjs', 'module.exports = 2')\n  writeFileSync(snapshot, readFileSync(snapshot, 'utf8').replace('`1`', '`2`'))\n})",
+                ),
+            ),
+        ],
+    );
+    let cache = std::env::temp_dir().join(format!("milon-since-during-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let since = || {
+        let mut command = command(&it.0);
+        command.args(["run", "--since-last-run"]);
+        command.env("XDG_CACHE_HOME", &cache).env_remove("CI");
+        stdout(&command.output().unwrap())
+    };
+    let first = since();
+    assert!(first.contains("Files  3 passed"), "{first}");
+    let second = since();
+    assert!(second.contains("Files  2 failed"), "{second}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+/// The two slow files go to different parts, also when Vitest runs one of them.
+#[test]
+fn parts_can_take_equally_long() {
+    let test = "import { it } from 'vitest'\nit('x', () => {})\n";
+    let names = ["a", "b", "c", "d", "e", "f"].map(|it| format!("{it}.test.ts"));
+    let files: Vec<_> = names.iter().map(|it| (&**it, test)).collect();
+    let it = project("times", &files);
+    let times = it.path("times.json");
+    let write = |slow: [&str; 2]| {
+        let all = names.iter().map(|name| {
+            let time = if slow.contains(&&**name) { 900 } else { 10 };
+            format!("\"{name}\": {time}")
+        });
+        let all: Vec<_> = all.collect();
+        std::fs::write(&times, format!("{{{}}}", all.join(","))).unwrap();
+    };
+    let run = |part: &str, engine: &str, save: &str| {
+        let output = milon(
+            &it.0,
+            &[engine, part, "--shard-times", &times, "--save", save],
+        );
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let text = stdout(&output);
+        let ran = names.iter().filter(|name| text.contains(&***name));
+        ran.cloned().collect::<BTreeSet<_>>()
+    };
+    for slow in [["a.test.ts", "b.test.ts"], ["c.test.ts", "f.test.ts"]] {
+        write(slow);
+        let parts = it.path("parts");
+        let _ = std::fs::remove_dir_all(&parts);
+        let [first, second] = [
+            run("--shard=1/2", ENGINES[0], &parts),
+            run("--shard=2/2", ENGINES[1], &parts),
+        ];
+        assert_eq!((first.len(), second.len()), (3, 3));
+        assert!(first.is_disjoint(&second), "{first:?} {second:?}");
+        assert!(first.contains(slow[0]) != first.contains(slow[1]));
+        // Merged, they say how long each file took now.
+        let new = it.path("new.json");
+        let output = Command::new(env!("CARGO_BIN_EXE_milon"))
+            .args(["merge", &parts, "--root", &format!("{FIXTURES}{}", it.0)])
+            .args(["--times", &new])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        let new: Value = serde_json::from_str(&std::fs::read_to_string(new).unwrap()).unwrap();
+        assert_eq!(new.as_object().unwrap().len(), names.len());
+    }
+
+    // One machine has other times, so a file can be in no part.
+    let parts = it.path("mixed");
+    run("--shard=1/2", ENGINES[1], &parts);
+    write(["a.test.ts", "d.test.ts"]);
+    run("--shard=2/2", ENGINES[1], &parts);
+    let output = merge(&it.0, std::path::Path::new(&parts), "");
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("different times"));
+
+    let output = milon(&it.0, &["--shard=1/2", "--shard-times=none.json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("milon merge --times"));
+}
+
+#[test]
 fn parts_of_an_older_run_do_not_count() {
     let test = "import { it } from 'vitest'\nit('x', () => {})\n";
     let it = project("old-parts", &[("a.test.js", test), ("b.test.js", test)]);

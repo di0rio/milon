@@ -2,7 +2,7 @@
 
 ## `--json`
 
-`milon run --json` prints one JSON object per line. `--save` keeps the same lines in a file, after a first line about the part (`protocol`, `index`, `count`, `coverage`).
+`milon run --json` prints one JSON object per line. `--save` keeps the same lines in a file, after a first line about the part (`protocol`, `index`, `count`, `coverage`, and `times`, which changes with the file of `--shard-times`).
 
 A run starts with `ready`. Before it there can only be a `warning`, when Vitest runs the project, or a `fatal`, which ends everything. The `protocol` of `ready` is the version of this format, now `1`. It goes up when a tool that reads the old format would misread the new one. New fields and new types of events can come without that, so ignore what you do not know.
 

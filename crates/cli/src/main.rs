@@ -78,9 +78,19 @@ struct Options {
     #[arg(long, value_name = "REF", num_args = 0..=1)]
     changed: Option<Option<String>>,
 
+    /// Run once, only the tests that failed or load something else than when they last passed with
+    /// this flag. It needs no git, and does not notice files that a test reads by itself
+    #[arg(long, alias = "sinceLastRun", conflicts_with_all = ["changed", "shard", "coverage"])]
+    since_last_run: bool,
+
     /// Run once, only one part of the files, to split them between machines
     #[arg(long, value_name = "INDEX/COUNT")]
     shard: Option<Shard>,
+
+    /// Split by how long the files take, with a file from `milon merge --times`. Every part needs
+    /// the same one
+    #[arg(long, value_name = "FILE", requires = "shard")]
+    shard_times: Option<PathBuf>,
 
     /// Run once, and keep the result in this folder for `milon merge`
     #[arg(long, value_name = "DIR")]
@@ -180,6 +190,7 @@ impl Options {
             || self.junit.is_some()
             || self.shard.is_some()
             || self.changed.is_some()
+            || self.since_last_run
             || self.inspect_brk.is_some()
             || self.save.is_some()
     }
@@ -218,6 +229,10 @@ impl Options {
             // The report has only the changed files too.
             let since = since.clone().map_or(Value::Bool(true), Value::String);
             coverage.entry("changed").or_insert(since);
+        }
+        if self.since_last_run {
+            // Of a part of the tests it says nothing, and would miss every threshold.
+            coverage.insert("enabled".into(), false.into());
         }
         if !coverage.is_empty() {
             set("coverage", coverage.into());
@@ -576,9 +591,11 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         EngineName::Native => Kind::Native,
         EngineName::Vitest => Kind::Vitest,
     };
+    let shard_times = options.shard_times.as_deref().map(merge::Times::open);
+    let shard_times = shard_times.transpose()?;
     let coverage_file = match &options.save {
         Some(folder) => Some(
-            merge::prepare(folder, options.shard)
+            merge::prepare(folder, options.shard, shard_times.as_ref())
                 .map_err(|error| format!("cannot write to {}: {error}", folder.display()))?,
         ),
         None => None,
@@ -589,8 +606,10 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         coverage: options.coverage,
         bail: options.bail,
         shard: options.shard,
+        shard_times: shard_times.map(|it| it.path),
         options: options.for_vitest(),
         only_types: false,
+        since_last_run: options.since_last_run,
     };
     Engine::start(kind, root, settings).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => "Node.js was not found in PATH".to_owned(),
@@ -612,6 +631,9 @@ async fn open(options: Options) -> Result<u8, String> {
 /// With `related`, the filters are files, and the tests that load one of them run.
 async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     let chosen = if related {
+        if args.since_last_run {
+            return Err("use --since-last-run with `milon run`".into());
+        }
         let files = std::mem::take(&mut args.filters);
         if files.is_empty() {
             return Err("name the files: milon related src/cart.ts".into());
@@ -753,7 +775,8 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     if let Some(folder) = &args.save
         && (outcome != Outcome::Passed || engine.exited_cleanly())
     {
-        merge::save(folder, args.shard, &events)
+        let times = args.shard_times.as_deref().map(merge::Times::open);
+        merge::save(folder, args.shard, times.transpose()?.as_ref(), &events)
             .map_err(|error| format!("cannot write to {}: {error}", folder.display()))?;
     }
     if state.files.is_empty() && outcome == Outcome::Failed {
@@ -767,6 +790,9 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     if state.files.is_empty() && (related || args.changed.is_some()) {
         // An empty run must not look like tests that passed.
         report::note("Nothing ran: no test file here is affected by the changes.");
+    }
+    if state.files.is_empty() && args.since_last_run && outcome == Outcome::Passed {
+        report::note("Nothing ran: nothing changed since these tests passed.");
     }
     Ok(match outcome {
         Outcome::Passed if !engine.exited_cleanly() => {

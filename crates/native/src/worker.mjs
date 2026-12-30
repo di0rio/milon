@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rm, writeFileSync } from 'node:fs'
 import { createRequire, isBuiltin, Module, syncBuiltinESMExports } from 'node:module'
 import { Socket } from 'node:net'
-import { dirname, relative, resolve, sep } from 'node:path'
+import { isAbsolute, dirname, relative, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { inspect, promisify, stripVTControlCharacters } from 'node:util'
@@ -366,9 +366,19 @@ function forget(ids) {
   for (const id of ids) sources.delete(id)
 }
 
+/** What the test file used. Another file can have loaded it before, so Rust was not asked. */
+const used = { modules: new Set(), files: new Set(), unclear: false }
+
+/** Also has the files that Node.js loaded with `require`, so it comes before their cache is put back. */
+function listUsed() {
+  for (const id of Object.keys(Module._cache)) if (!keptCache?.has(id) && !/[\\/]node_modules[\\/]/.test(id)) used.files.add(id)
+  return { modules: [...used.modules], files: [...used.files], unclear: used.unclear }
+}
+
 function fetched(id) {
   const module = sources.get(id)
   if (module) {
+    used.modules.add(id)
     if (module.error) {
       const [line, column] = module.error_at ?? [1, 1]
       throw at(Object.assign(new Error(module.error), { name: module.error_name ?? 'SyntaxError' }), id, line, column)
@@ -419,6 +429,8 @@ async function fetchModule(id, importer) {
   const now = to && fetched(to)
   if (now) return now
   if (to) return { externalize: to }
+  // A test can expect this, and the file can come later.
+  used.unclear = true
   throw notFound(id, importer)
 }
 
@@ -438,6 +450,8 @@ async function loadExternal(id) {
   if (packages[id] && packages[id][0] !== 'native') namespace = namespaceOf(load(id))
   else {
     fromNode(id)
+    // Nobody sees what this one imports.
+    if (isAbsolute(id) && !/[\\/]node_modules[\\/]/.test(id)) used.unclear = true
     const url = isBuiltin(id) ? (id.startsWith('node:') ? id : `node:${id}`) : /^(data|https?):/.test(id) ? id : pathToFileURL(id).href
     namespace = await import(url)
   }
@@ -903,6 +917,7 @@ async function init(message) {
   Object.assign(chai.config, baseConfig.chaiConfig)
   hooks.currentTest = runner.getCurrentTest
   hooks.unfit = unfit
+  hooks.reads = path => used.files.add(path)
   if (isPage(message.environment)) {
     // `require` of a stylesheet or an image, which only a bundler understands.
     for (const type of ['css', 'scss', 'sass', 'less']) Module._extensions[`.${type}`] = module => (module.exports = '')
@@ -1050,6 +1065,9 @@ async function run(message) {
   reported = new Set()
   obsolete = []
   quiet.clear()
+  used.modules.clear()
+  used.files.clear()
+  used.unclear = false
   loaded = new Map()
   if (baseConfig.debugger) await openDebugger(baseConfig.debugger)
   const environmentVariables = { ...process.env }
@@ -1079,6 +1097,7 @@ async function run(message) {
   // Timers that are due can still fail the file.
   await new Promise(done => setTimeout(done, 1))
   reportFile(failure)
+  const uses = setup.tells_uses ? listUsed() : undefined
   try {
     restoreGlobals()
     await teardown?.()
@@ -1092,7 +1111,8 @@ async function run(message) {
   if (grew(resources)) dirty = true
   // Another process takes its place, and needs the port.
   if (dirty) await closeDebugger()
-  send({ type: 'done', memory: process.memoryUsage.rss(), dirty })
+  // Not before `grew`, which would count a message on its way as something that the tests left open.
+  send({ type: 'done', memory: process.memoryUsage.rss(), dirty, uses })
 }
 
 function answer({ question, ...answer }) {

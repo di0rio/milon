@@ -18,10 +18,7 @@
     "milon-cli": "bin/milon.js"
   },
   "files": [
-    "bin",
-    "binaries",
-    "RUST-LICENSES.html",
-    "THIRD-PARTY-LICENSES.txt"
+    "bin"
   ],
   "engines": {
     "node": "^22.15.0 || >=23.11.0"

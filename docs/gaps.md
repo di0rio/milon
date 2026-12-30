@@ -36,6 +36,7 @@ milon says the reason and starts Vitest, which must then be installed. Ordered b
 
 ## Different, and seldom noticed
 
+- `--since-last-run` compares code and not dates, so it runs less than Vitest after a save without a change, and more after an old file came back. The tests that Vitest runs, such as type tests, do not look at it, and milon says so. Vitest measures the coverage of the changed files, and milon none.
 - With `--inspect-brk`, milon keeps the debugger for all files, and Vitest closes it after each one. When a file needs another process, such as one with another environment, the connection is lost, and the debugger has to attach again.
 - A test with a limit of a few milliseconds can fail more often than in Vitest when all files run, because the processors are busy. `--max-workers` with a lower number helps.
 - Type tests run at the same time as the others, and Vitest runs them last. So `--bail` does not leave them out, and a coverage report is also written when only a type test failed. The exit code is the same.

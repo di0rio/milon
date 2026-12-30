@@ -1,15 +1,21 @@
 #!/usr/bin/env node
-// The package holds one binary per system. This file finds and runs the right one.
+// npm installs one more package, with the binary of this system. This file finds and runs it.
 const { spawn } = require('node:child_process')
-const { accessSync, constants, existsSync } = require('node:fs')
-const { join } = require('node:path')
+const { accessSync, constants } = require('node:fs')
 
 // Windows on ARM also runs programs for x64.
 const windows = process.platform === 'win32'
 const system = `${process.platform}-${process.arch}`
 const target = system === 'win32-arm64' ? 'win32-x64' : system
-const path = join(__dirname, '..', 'binaries', target, windows ? 'milon.exe' : 'milon')
-if (!existsSync(path)) stop(`milon does not support ${target} yet`)
+const name = `milon-cli-${target}`
+if (!(name in require('../package.json').optionalDependencies)) stop(`milon does not support ${target} yet`)
+let path
+try {
+  path = require.resolve(`${name}/${windows ? 'milon.exe' : 'milon'}`)
+} catch {
+  // https://github.com/npm/cli/issues/4828
+  stop(`the package ${name} is not installed. A lockfile from another system can cause this, or an install without optional packages. Remove node_modules and the lockfile, and install again`)
+}
 
 function stop(message) {
   console.error(`error: ${message}`)
