@@ -94,10 +94,12 @@ impl Terminal {
         let mut output = pair.master.try_clone_reader().unwrap();
         let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let [rows, columns] = [size.rows, size.cols].map(|it| it.try_into().unwrap());
-        let mut screen = vt100::Parser::new(rows, columns, 0);
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, columns, 0)));
         #[cfg(unix)]
-        screen.process(format!("{EARLIER}\r\n").as_bytes());
-        let screen = Arc::new(Mutex::new(screen));
+        screen
+            .lock()
+            .unwrap()
+            .process(format!("{EARLIER}\r\n").as_bytes());
         let raw = Arc::new(Mutex::new(vec![]));
         let (answers, shown, heard) = (Arc::clone(&input), Arc::clone(&screen), Arc::clone(&raw));
         std::thread::spawn(move || {
