@@ -32,7 +32,9 @@ milon never paints a background, so it fits any editor theme. `muted`, `passed` 
 - 2 columns between columns, 1 empty line between groups.
 - Content is at most 100 columns wide. Under 60 columns, rows drop the duration.
 - The live area is at most 12 rows and shrinks with the panel, so earlier output stays in sight.
-- No boxes. One line above the input is the only border.
+- From 100 x 30 on, the view fills the terminal: 1 empty cell around it, the list on the left (two fifths, up to 56 columns) and the selected result on the right (up to 100).
+- There, each thing shows once. The list has only marks and names. The result has only what broke, or every test when nothing did. Enter shows the rest: where the time went, the tests that passed and unused snapshots.
+- No boxes. One line above the input is the only border, and in the large view one more between the list and the result.
 
 ## Interaction
 
@@ -42,7 +44,8 @@ milon never paints a background, so it fits any editor theme. `muted`, `passed` 
 | Focus | The input always has it. Arrows move the selection at the same time |
 | Running | The mark changes. The row keeps its width |
 | Disabled | `muted`, with the reason next to it |
-| Full screen | Only to read a failure. Esc goes back to the same row |
+| Reading | Enter opens the whole result. Esc goes back to the same row |
+| Large view | The result follows the selection. A line under the header shows how many files failed and passed |
 
 There is no hover or pressed state: the mouse is not needed.
 
@@ -64,4 +67,4 @@ The running mark changes every 120 ms. The screen is drawn at most 30 times per 
 - What broke comes first, then what runs, what waits, and what is fine.
 - The selection stays on its row when the order changes.
 - The header counts everything that is broken now, including files from earlier runs. It never says "All passed" while one of them still fails.
-- The last outcome moves to the terminal history when a new run replaces it.
+- The last outcome moves to the terminal history when a new run replaces it. The large view leaves only the last one, when milon ends.

@@ -20,6 +20,10 @@ pub struct App {
     command: usize,
     /// What a replaced engine must run, so that it knows which files to watch.
     after_restart: Option<Vec<FileId>>,
+    /// The last warning, for the view that covers the terminal history.
+    pub note: Option<String>,
+    /// A run ended after the note, so the next run is about something else.
+    note_is_old: bool,
     /// First visible line of a full screen view. The view clamps it to its content.
     pub scroll: usize,
 }
@@ -96,6 +100,11 @@ impl App {
 
     pub fn on_event(&mut self, event: Event) -> Option<Effect> {
         self.run.apply(&event);
+        match &event {
+            Event::RunFinished { .. } => self.note_is_old = true,
+            Event::RunStarted { .. } if self.note_is_old => self.note = None,
+            _ => {}
+        }
         match event {
             Event::Ready { .. } => match self.after_restart.take() {
                 Some(files) => self.run_files(files),
@@ -105,6 +114,11 @@ impl App {
             Event::Fatal { message } => Some(Effect::Fail(message)),
             _ => None,
         }
+    }
+
+    pub fn set_note(&mut self, note: String) {
+        self.note = Some(note);
+        self.note_is_old = false;
     }
 
     /// The engine was replaced because the run did not end. Names the files to blame.
@@ -346,7 +360,7 @@ impl App {
             .unwrap_or(0)
     }
 
-    fn selected_key(&self) -> Option<Key> {
+    pub fn selected_key(&self) -> Option<Key> {
         let mut rows = self.rows();
         let index = self.selected_index(&rows);
         (index < rows.len()).then(|| rows.swap_remove(index))
@@ -540,6 +554,22 @@ mod tests {
             timings: Timings::default(),
             obsolete: vec![],
         });
+    }
+
+    #[test]
+    fn a_warning_lasts_until_the_run_after_its_own() {
+        let mut app = App::default();
+        app.set_note("why".into());
+        start(&mut app, &["a.test.ts"]);
+        assert!(app.note.is_some());
+        end(&mut app, Outcome::Passed);
+        assert!(app.note.is_some());
+        app.set_note("the config changed".into());
+        start(&mut app, &["a.test.ts"]);
+        assert!(app.note.is_some());
+        end(&mut app, Outcome::Passed);
+        start(&mut app, &["a.test.ts"]);
+        assert_eq!(app.note, None);
     }
 
     fn start(app: &mut App, paths: &[&str]) {

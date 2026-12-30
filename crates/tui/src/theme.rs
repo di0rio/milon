@@ -101,6 +101,10 @@ pub mod space {
     pub const COMPACT_WIDTH: u16 = 60;
     /// The live area never takes more, so earlier output stays in sight in an editor panel.
     pub const MAX_LIVE_HEIGHT: u16 = 12;
+    /// From this size on, the list fills the terminal and shows the selected result next to it.
+    pub const WIDE: (u16, u16) = (100, 30);
+    /// The list in that view, at most. It only names what the result next to it explains.
+    pub const LIST_WIDTH: u16 = 56;
 }
 
 #[cfg(test)]
