@@ -41,6 +41,8 @@ In a project that uses Vitest, with nothing to install:
 
 The package is `milon-cli` and the command is `milon`.
 
+Tried it? [Tell me how it went](https://github.com/di0rio/milon/discussions/71), even if it did not work.
+
 ## A quick tour
 
 <table>
