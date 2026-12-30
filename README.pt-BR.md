@@ -27,7 +27,7 @@ Num terminal de 100 x 30 ou mais, ele ocupa a janela e mostra o resultado seleci
 
 <img src=".github/assets/milon-full-screen.webp" alt="O milon num terminal grande: a lista na esquerda, e a falha do arquivo selecionado na direita, com a linha do código e o diff" width="100%">
 
-O motor é escrito em Rust e tem os próprios `vi`, `expect`, mocks, snapshots e relatório de coverage, feitos pra dar o mesmo resultado que o Vitest 4.1 e o 5. Seus testes e sua config ficam como estão. Precisa do Node.js 22.12 ou mais novo e do Vite do seu projeto.
+O motor é escrito em Rust e tem os próprios `vi`, `expect`, mocks, snapshots e relatório de coverage, feitos pra dar o mesmo resultado que o Vitest 4.1 e o 5. Seus testes e sua config ficam como estão. Precisa do Node.js 22.15 ou mais novo e do Vite do seu projeto.
 
 Projeto pessoal e open source (MIT, veja [LICENSE](LICENSE)). O milon não tem ligação com o time do Vitest.
 
@@ -96,7 +96,7 @@ Ou instale pra todos os projetos:
 | pnpm | `pnpm add -g milon-cli` |
 | Bun | `bun add -g milon-cli` |
 
-Funciona no Linux (x64, ARM), no macOS (Apple silicon, Intel) e no Windows (x64, que também roda em ARM). O binário certo já vem no pacote, então você não precisa do Rust. O Node.js tem que estar instalado, mesmo com o Bun, porque os testes rodam nele.
+Funciona no Linux (x64, ARM), no macOS (Apple silicon, Intel) e no Windows (x64, que também roda em ARM). Ele baixa só o binário do seu sistema, uns 5 MB, e você não precisa do Rust. O binário é um pacote opcional, então não instale com `--omit=optional`. O Node.js tem que estar instalado, mesmo com o Bun, porque os testes rodam nele.
 
 ## Como usar
 
@@ -143,7 +143,9 @@ Para a página de testes do seu CI, o `milon run --junit report.xml` grava um re
 
 O `milon run --changed` roda só os testes que carregam um arquivo sem commit, e o `--changed=origin/main` conta também os commits da sua branch. Roda tudo quando muda a config, um lockfile, um `package.json`, um `tsconfig`, um `.env` ou um arquivo do `forceRerunTriggers`. Com `--coverage`, o relatório tem só os arquivos que mudaram, como no Vitest. No CI, o checkout precisa do histórico: `fetch-depth: 0` no `actions/checkout`.
 
-Para dividir uma execução entre máquinas, dê uma parte a cada uma: `milon run --shard 1/3`, `2/3` e `3/3`. Juntas, elas rodam cada arquivo uma vez. A divisão é igual à do Vitest, pelo nome dos arquivos e não pelo tempo que levam.
+O `milon run --since-last-run` não precisa de git. Ele deixa de fora os arquivos que passaram e cujo código não mudou desde então, então a segunda rodada de um projeto todo verde não faz nada. Ele compara o próprio código, com a config, os pacotes e os snapshots, e não datas. Um teste que lê outros arquivos por conta própria, ou variáveis que a config não cita, tem que rodar sem a opção. Num CI, e com uma config que o milon não consegue acompanhar, todos os testes rodam e o milon avisa. Ele não mede coverage.
+
+Para dividir uma execução entre máquinas, dê uma parte a cada uma: `milon run --shard 1/3`, `2/3` e `3/3`. Juntas, elas rodam cada arquivo uma vez. A divisão é igual à do Vitest, pelo nome dos arquivos e não pelo tempo que levam. O `--shard-times`, abaixo, muda isso.
 
 Para ter um resultado só no final, guarde cada parte com `--save` e junte todas:
 
@@ -153,6 +155,15 @@ milon merge parts --junit report.xml            # no final, com os arquivos de t
 ```
 
 O `milon merge` mostra um resumo só, gera um relatório de coverage só e confere os limites de coverage. Ele falha quando algum teste falhou ou quando falta uma parte. Salvar uma parte de novo começa outra execução, e apaga as partes antigas daquela pasta.
+
+Quando alguns arquivos são bem mais lentos que os outros, uma máquina termina muito depois do resto. Divida pelo tempo:
+
+```sh
+milon merge parts --times test-times.json                        # grava quanto cada arquivo levou
+milon run --shard 1/3 --shard-times test-times.json --save parts # da próxima execução em diante
+```
+
+Todas as máquinas precisam do mesmo arquivo, então faça commit dele. Com arquivos diferentes, algum teste não rodaria em lugar nenhum: o `milon merge` então falha e avisa. Grave de novo de vez em quando. Até lá, um arquivo novo conta como um comum.
 
 A primeira rodada num projeto compila os pacotes. Guarde a pasta entre as execuções do CI, e as próximas pulam essa parte:
 
@@ -211,7 +222,7 @@ O milon passa pro motor do próprio Vitest, e diz o motivo, quando o projeto usa
 
 Testes de tipo (`typecheck.enabled`) também precisam do Vitest e do TypeScript, mas só eles rodam lá. Os outros testes ficam no motor do milon, e os dois resultados saem como um só.
 
-Só essa parte precisa do pacote `vitest`. Sem ele, o milon ainda roda os outros projetos, pelas regras do Vitest 5. Uma config que importa `vitest/config` precisa então do Node.js 22.15 ou mais novo. A [lista de diferenças](docs/gaps.md) diz o que mais falta.
+Só essa parte precisa do pacote `vitest`. Sem ele, o milon ainda roda os outros projetos, pelas regras do Vitest 5. A [lista de diferenças](docs/gaps.md) diz o que mais falta.
 
 Quando a config tem vários projetos e só alguns precisam disso, os outros continuam no motor do milon. Todos vão pro Vitest quando um precisa esperar o outro ou quando dividem algo: `groupOrder`, um limite em `maxWorkers`, ordem aleatória, um `globalSetup`, `--coverage`, `--shard`, `--bail` ou `--inspect-brk`.
 

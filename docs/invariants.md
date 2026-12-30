@@ -11,7 +11,8 @@ How sure a check is:
 | Rule | How sure | Where |
 |---|---|---|
 | Parts of `--shard` hold every file once, and differ by one file at most | Proved, see below. The code is exhausted up to 40 files in 44 parts | `session.rs` |
-| Rust and `vitest_adapter.mjs` split in the same way | Exhausted for 7 counts, with names that JavaScript and Rust sort differently | `session.rs` |
+| Rust and `vitest_adapter.mjs` split in the same way | Exhausted for 7 counts, with names that JavaScript and Rust sort differently, with and without times | `session.rs` |
+| With `--shard-times`, parts hold every file once, and differ by the longest file at most | Searched | `session.rs` |
 | Two engines look like one run, whichever ends first | Exhausted for one run: every pair of results in every order | `engine.rs` |
 | While watching, a run always ends, also when the compiler of the type tests starts one by itself | Exhausted for 9 ways in which an order can meet such runs, in every order with up to 2 runs of the native engine | `engine.rs` |
 | A date in the JUnit report is right | Exhausted for each day until 2400 | `junit.rs` |
@@ -26,6 +27,7 @@ How sure a check is:
 | Parts put together by `milon merge` say the same as one run | Searched | `properties.rs` |
 | Any filter, `-t` and `--shard` runs the same tests in both engines | Searched | `properties.rs` |
 | A used cache says the same as a new one, whatever changed in between | Searched | `properties.rs` |
+| `--since-last-run` leaves out no test that would fail | Searched | `properties.rs`, and `since_last_run` in `cli/tests/vitest.rs` |
 | Ctrl-C at any moment ends milon and all its processes | Searched, 100 moments | `properties.rs` |
 | `OWN`, `PRINTERS` and `CLOUDS` are the same in each place | Compared | `cli/tests/vitest.rs` |
 

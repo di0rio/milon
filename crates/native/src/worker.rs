@@ -1,7 +1,7 @@
 //! One Node process that runs test files.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     hash::{BuildHasher, Hasher},
     io,
     path::{Path, PathBuf},
@@ -39,6 +39,8 @@ pub enum Order<'a> {
         /// What `inject` returns.
         provided: &'a str,
         bail: usize,
+        /// Whether `Done` lists what the file used. The list is long in a large project.
+        tells_uses: bool,
         silent: Silent,
         /// Where the coverage of each file goes, when it is measured.
         coverage: Option<&'a Path>,
@@ -69,6 +71,8 @@ pub enum Order<'a> {
         ids: &'a [String],
     },
     Cancel,
+    /// Leave the debugger and end.
+    Close,
     SavePackages,
     /// For the processes that read the config again, `coverage.mjs` and `logs.mjs`.
     Prepare {
@@ -90,6 +94,17 @@ pub enum Order<'a> {
         /// Keeps the result here, for `Prepare::merge`.
         file: Option<&'a Path>,
     },
+}
+
+/// What a test file loaded.
+#[derive(Debug, Deserialize)]
+pub struct Used {
+    /// Modules that milon compiled, by id.
+    pub modules: Vec<String>,
+    /// Others whose content counts, such as the snapshots of `toMatchFileSnapshot`.
+    pub files: BTreeSet<String>,
+    /// It also used something that nobody can follow.
+    pub unclear: bool,
 }
 
 #[derive(Deserialize)]
@@ -137,6 +152,7 @@ pub enum Reply {
         memory: u64,
         /// Something the file changed could not be put back.
         dirty: bool,
+        uses: Option<Used>,
     },
     Saved,
     /// A test uses something that only Vitest has.

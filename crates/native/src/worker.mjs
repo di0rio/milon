@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync, renameSync, rm, writeFileSync } from 'node:fs'
 import { createRequire, isBuiltin, Module, syncBuiltinESMExports } from 'node:module'
 import { Socket } from 'node:net'
-import { dirname, relative, resolve, sep } from 'node:path'
+import { isAbsolute, dirname, relative, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { inspect, promisify, stripVTControlCharacters } from 'node:util'
@@ -366,9 +366,19 @@ function forget(ids) {
   for (const id of ids) sources.delete(id)
 }
 
+/** What the test file used. Another file can have loaded it before, so Rust was not asked. */
+const used = { modules: new Set(), files: new Set(), unclear: false }
+
+/** Also has the files that Node.js loaded with `require`, so it comes before their cache is put back. */
+function listUsed() {
+  for (const id of Object.keys(Module._cache)) if (!keptCache?.has(id) && !/[\\/]node_modules[\\/]/.test(id)) used.files.add(id)
+  return { modules: [...used.modules], files: [...used.files], unclear: used.unclear }
+}
+
 function fetched(id) {
   const module = sources.get(id)
   if (module) {
+    used.modules.add(id)
     if (module.error) {
       const [line, column] = module.error_at ?? [1, 1]
       throw at(Object.assign(new Error(module.error), { name: module.error_name ?? 'SyntaxError' }), id, line, column)
@@ -419,6 +429,8 @@ async function fetchModule(id, importer) {
   const now = to && fetched(to)
   if (now) return now
   if (to) return { externalize: to }
+  // A test can expect this, and the file can come later.
+  used.unclear = true
   throw notFound(id, importer)
 }
 
@@ -438,6 +450,8 @@ async function loadExternal(id) {
   if (packages[id] && packages[id][0] !== 'native') namespace = namespaceOf(load(id))
   else {
     fromNode(id)
+    // Nobody sees what this one imports.
+    if (isAbsolute(id) && !/[\\/]node_modules[\\/]/.test(id)) used.unclear = true
     const url = isBuiltin(id) ? (id.startsWith('node:') ? id : `node:${id}`) : /^(data|https?):/.test(id) ? id : pathToFileURL(id).href
     namespace = await import(url)
   }
@@ -577,8 +591,8 @@ const shared = new Set()
 {
   const builtin = process.getBuiltinModule
   const roots = [
-    // Reading creates them. Storage prints a warning.
-    ...Reflect.ownKeys(globalThis).filter(key => !/Storage$/.test(String(key))).map(key => globalThis[key]),
+    // Reading creates them. `localStorage` prints a warning.
+    ...Reflect.ownKeys(globalThis).filter(key => key !== 'localStorage' && key !== 'sessionStorage').map(key => globalThis[key]),
     process, process.stdin, process.stdout, process.stderr,
     ...['fs', 'fs/promises', 'path', 'os', 'child_process', 'http', 'https', 'net', 'dns', 'dns/promises', 'crypto', 'timers', 'timers/promises', 'util', 'url', 'events', 'stream', 'stream/promises', 'module', 'zlib', 'worker_threads', 'tls', 'buffer', 'perf_hooks', 'readline', 'readline/promises', 'assert', 'async_hooks', 'cluster', 'dgram', 'diagnostics_channel', 'http2', 'path/win32', 'querystring', 'stream/consumers', 'stream/web', 'string_decoder', 'tty', 'v8', 'vm'].map(builtin),
     // Behind getters, which the walk below does not call.
@@ -757,7 +771,13 @@ function restoreGlobals() {
   timers.clear()
 }
 
+// Node.js has them since version 25. The storage of a page is another one, and goes with it.
+const sessionStorageOfNode = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage')?.get
+const clearStorage = globalThis.Storage?.prototype.clear
+
 function restoreProcess(environment) {
+  // `localStorage` is a file that the project asks for, so Vitest keeps it too.
+  if (sessionStorageOfNode) clearStorage.call(sessionStorageOfNode.call(globalThis))
   for (const key of Object.keys(process.env)) if (!(key in environment)) delete process.env[key]
   for (const key in environment) if (process.env[key] !== environment[key]) process.env[key] = environment[key]
   if (process.cwd() !== startFolder) process.chdir(startFolder)
@@ -865,6 +885,13 @@ async function openDebugger({ host, port, waits, stops }) {
   breakpoints.post('Debugger.setBreakpointByUrl', { lineNumber: 0, url: pathToFileURL(job.path).href })
 }
 
+/** Tells the debugger that this process ends. Otherwise it only sees a lost connection. */
+async function closeDebugger() {
+  if (!baseConfig?.debugger) return
+  breakpoints?.disconnect()
+  ;(await import('node:inspector')).close()
+}
+
 // ---- Orders of Rust ------------------------------------------------------------------------
 
 async function init(message) {
@@ -890,6 +917,7 @@ async function init(message) {
   Object.assign(chai.config, baseConfig.chaiConfig)
   hooks.currentTest = runner.getCurrentTest
   hooks.unfit = unfit
+  hooks.reads = path => used.files.add(path)
   if (isPage(message.environment)) {
     // `require` of a stylesheet or an image, which only a bundler understands.
     for (const type of ['css', 'scss', 'sass', 'less']) Module._extensions[`.${type}`] = module => (module.exports = '')
@@ -1037,6 +1065,9 @@ async function run(message) {
   reported = new Set()
   obsolete = []
   quiet.clear()
+  used.modules.clear()
+  used.files.clear()
+  used.unclear = false
   loaded = new Map()
   if (baseConfig.debugger) await openDebugger(baseConfig.debugger)
   const environmentVariables = { ...process.env }
@@ -1066,6 +1097,7 @@ async function run(message) {
   // Timers that are due can still fail the file.
   await new Promise(done => setTimeout(done, 1))
   reportFile(failure)
+  const uses = setup.tells_uses ? listUsed() : undefined
   try {
     restoreGlobals()
     await teardown?.()
@@ -1077,7 +1109,10 @@ async function run(message) {
   // What is still open can act on the next file. Closing takes a few turns.
   for (let turn = 0; turn < 3 && grew(resources); turn++) await new Promise(done => setImmediate(done))
   if (grew(resources)) dirty = true
-  send({ type: 'done', memory: process.memoryUsage.rss(), dirty })
+  // Another process takes its place, and needs the port.
+  if (dirty) await closeDebugger()
+  // Not before `grew`, which would count a message on its way as something that the tests left open.
+  send({ type: 'done', memory: process.memoryUsage.rss(), dirty, uses })
 }
 
 function answer({ question, ...answer }) {
@@ -1099,6 +1134,12 @@ const actions = {
     savePackages(setup.packages)
     send({ type: 'saved' })
   },
+  close,
+}
+
+async function close() {
+  await closeDebugger()
+  exitProcess(0)
 }
 
 function obey(line) {

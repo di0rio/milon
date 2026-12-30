@@ -1,5 +1,5 @@
-// Builds the publishable package in npm/dist/milon, with the binary of every system inside.
-// One package of about 23 MB is easier to publish and to understand than one per system.
+// Builds the publishable packages in npm/dist: `milon-cli`, and one for each system with its
+// binary. npm installs the one that fits, so nobody downloads the others.
 //
 //   node npm/pack.mjs <folder>            every target, from <folder>/<target>/milon[.exe]
 //   node npm/pack.mjs <folder> linux-x64  only this one, for a local try
@@ -19,16 +19,18 @@ const main = JSON.parse(readFileSync(join(here, 'milon/package.json'), 'utf8'))
 // Cargo.toml is the one place that holds the version.
 main.version = /\[workspace\.package\]\s+version = "([^"]+)"/.exec(readFileSync(join(root, 'Cargo.toml'), 'utf8'))[1]
 
+// Exactly this version, because both sides belong together.
+main.optionalDependencies = Object.fromEntries(targets.map(target => [`milon-cli-${target}`, main.version]))
+
 rmSync(dist, { recursive: true, force: true })
 cpSync(join(here, 'milon'), folder, { recursive: true })
 writeFileSync(join(folder, 'package.json'), `${JSON.stringify(main, null, 2)}\n`)
 copyFileSync(join(root, 'LICENSE'), join(folder, 'LICENSE'))
 // Code that a package took from somewhere else, with a licence of its own.
 const INNER = { 'regex-syntax': ['src/unicode_tables/LICENSE-UNICODE'], 'tracing-core': ['src/spin/LICENSE'] }
-writeFileSync(join(folder, 'THIRD-PARTY-LICENSES.txt'), licenses())
+const notices = licenses()
 // Rust comes with this file, for programs that contain its standard library.
 const rust = execFileSync('rustc', ['--print', 'sysroot'], { cwd: root, encoding: 'utf8' }).trim()
-copyFileSync(join(rust, 'share/doc/rust/COPYRIGHT-library.html'), join(folder, 'RUST-LICENSES.html'))
 
 // npm does not serve files from the repository, so images and pages need full links.
 const repo = 'di0rio/milon'
@@ -39,13 +41,32 @@ writeFileSync(join(folder, 'README.md'), readme)
 
 for (const target of only ? [only] : targets) {
   const binary = target.startsWith('win32') ? 'milon.exe' : 'milon'
-  const to = join(folder, 'binaries', target)
-  mkdirSync(to, { recursive: true })
+  const [os, cpu] = target.split('-')
+  const { license, engines, repository } = main
+  const to = join(dist, `milon-cli-${target}`)
+  mkdirSync(to)
+  writeFileSync(join(to, 'package.json'), `${JSON.stringify({
+    name: `milon-cli-${target}`,
+    version: main.version,
+    description: `The binary of milon-cli for ${target}`,
+    license,
+    repository,
+    engines,
+    os: [os],
+    // Windows on ARM also runs programs for x64.
+    cpu: os === 'win32' ? [cpu, 'arm64'] : [cpu],
+    // Yarn would keep it in an archive, where nothing can start it.
+    preferUnplugged: true,
+  }, null, 2)}\n`)
+  writeFileSync(join(to, 'README.md'), `# milon-cli-${target}\n\nThe binary of [milon-cli](https://www.npmjs.com/package/milon-cli) for ${target}. Install \`milon-cli\`, which brings this package when it fits.\n`)
+  copyFileSync(join(root, 'LICENSE'), join(to, 'LICENSE'))
+  writeFileSync(join(to, 'THIRD-PARTY-LICENSES.txt'), notices)
+  copyFileSync(join(rust, 'share/doc/rust/COPYRIGHT-library.html'), join(to, 'RUST-LICENSES.html'))
   copyFileSync(join(binaries, target, binary), join(to, binary))
   // CI artifacts lose the executable bit.
   chmodSync(join(to, binary), 0o755)
 }
-console.log(`npm/dist/milon is ready with version ${main.version}`)
+console.log(`npm/dist is ready with version ${main.version}`)
 
 /** The licences of the Rust packages in the binaries, which ask to go along with every copy. */
 function licenses() {

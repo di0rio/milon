@@ -7,7 +7,7 @@ Map of this repository for coding agents. `README.md` explains milon to its user
 milon runs the tests of Vitest projects. One Rust binary finds, compiles and schedules the tests and shows the results. Node.js processes run them with milon's own `vi`, `expect` and snapshots.
 
 - npm package: `milon-cli`. Command: `milon`, with `milon-cli` as a second name for `npx` and `bunx`.
-- Needs Node.js 22.12 and the Vite of the project. The native engine follows the rules of Vitest 4.1 or 5, whichever the project has, and of 5 when it has none. Older ones, and what milon does not support, run in Vitest's own engine.
+- Needs Node.js 22.15 and the Vite of the project. The native engine follows the rules of Vitest 4.1 or 5, whichever the project has, and of 5 when it has none. Older ones, and what milon does not support, run in Vitest's own engine.
 - Two modes: the interface (`milon`), which watches, and one run with plain text (`milon run`, CI, pipes and flags such as `--json`).
 
 ## Commands
@@ -42,7 +42,7 @@ Dependencies go one way: `cli` > `tui` > `core` > `native` > `protocol`.
 | `crates/tui/src/theme.rs` | Every colour, mark and distance |
 | `crates/cli/src/main.rs` | Flags, exit codes, and the run without the interface |
 | `crates/cli/src/report.rs`, `junit.rs`, `git.rs`, `merge.rs` | Plain text, `--junit`, `--changed`, `milon merge` |
-| `npm/` | The package: `pack.mjs` builds it, with the licences of the Rust packages. `try.mjs` installs and tries it. `targets.json` lists the systems |
+| `npm/` | The package: `pack.mjs` builds `milon-cli` and one package for each system, with the binary and the licences of the Rust packages. `try.mjs` installs and tries them. `targets.json` lists the systems |
 | `fixtures/` | Small Vitest projects for the tests |
 | `compare/` | Runs real projects in both engines, and measures them with `--time` |
 | `docs/reports.md` | The format of `--json`, `--save` and `--junit`. Tools depend on it |
@@ -73,6 +73,7 @@ The native engine, `crates/native/src`:
 | `logs.mjs` | Asks the `onConsoleLog` of the config about each log |
 | `coverage.mjs`, `reports.mjs` | The coverage report, and the reporters of the config |
 | `watch.rs` | Notices saved files |
+| `seen.rs` | What each file loaded when it last passed, for `--since-last-run` |
 
 ## How a run goes
 
@@ -114,6 +115,7 @@ Read `DESIGN.md` and `design/system.md` before you change how it looks or reacts
 
 - `crates/cli/tests/vitest.rs` runs the real binary on `fixtures`. Most behaviour belongs here, with both `ENGINES`.
 - `crates/cli/tests/properties.rs` runs it on projects made at random: filters, parts, the cache and Ctrl-C.
+- `crates/cli/tests/terminal.rs` runs it in a pseudo terminal, on Windows too: the interface and Ctrl-C.
 - `node compare/compare.mjs` finds what no fixture has. Run it before a release that changes the native engine. It needs `cargo build --release` first.
 - `fixtures/parity` compares both engines in detail. Add a case there when you fix a difference.
 - A rule for all input is a test with random input (`proptest`), listed in `docs/invariants.md`. For `expect`, add values to `fixtures/parity/src/random.ts`.
@@ -140,5 +142,7 @@ Read `DESIGN.md` and `design/system.md` before you change how it looks or reacts
 3. When all of that passes, the job `publish` publishes to npm without a token, then creates the tag and the GitHub release. Nobody has to approve it, so merging a new version publishes it.
 
 npm accepts it because of a trusted publisher: repository `di0rio/milon`, workflow `release.yml`, environment `npm`, with direct publishing allowed. A `404` on the `PUT` means that npm did not accept that identity. Never add an npm token instead, and never publish by hand.
+
+Each system in `targets.json` is a package, `milon-cli-<system>`, and needs the same trusted publisher. npm only takes one for a package that exists, so somebody has to publish an empty `0.0.0` of a new system once, before the release that brings it. The binaries are published first: npm skips an optional package that it cannot find, and `milon-cli` alone does not run.
 
 Versions such as `1.0.0-rc.1` are not supported. Actions are pinned by commit, and updated by hand.

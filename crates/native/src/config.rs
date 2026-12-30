@@ -164,6 +164,7 @@ pub struct Project {
     pub group_order: i64,
     /// Tests run in a thread of the worker, where some of Node.js behaves differently.
     pub threads: bool,
+    pub debugger: bool,
     pub inline: Vec<Pattern>,
     pub inline_all: bool,
     /// Files that Node.js loads, although they would be compiled otherwise.

@@ -12,6 +12,7 @@ mod mocks;
 mod pack;
 mod probe;
 mod resolve;
+mod seen;
 mod session;
 mod setup;
 mod transform;
