@@ -23,6 +23,10 @@ const LARGE: PtySize = PtySize {
     ..SIZE
 };
 
+/// What was in the terminal before milon.
+#[cfg(unix)]
+const EARLIER: &str = "$ milon";
+
 /// A project whose `globalSetup` leaves a file when its teardown ran to the end.
 struct Project(PathBuf);
 
@@ -90,7 +94,10 @@ impl Terminal {
         let mut output = pair.master.try_clone_reader().unwrap();
         let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
         let [rows, columns] = [size.rows, size.cols].map(|it| it.try_into().unwrap());
-        let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, columns, 0)));
+        let mut screen = vt100::Parser::new(rows, columns, 0);
+        #[cfg(unix)]
+        screen.process(format!("{EARLIER}\r\n").as_bytes());
+        let screen = Arc::new(Mutex::new(screen));
         let raw = Arc::new(Mutex::new(vec![]));
         let (answers, shown, heard) = (Arc::clone(&input), Arc::clone(&screen), Arc::clone(&raw));
         std::thread::spawn(move || {
@@ -240,6 +247,25 @@ fn a_large_terminal_shows_the_failure_next_to_the_list() {
     terminal.wait_until("only the outcome", |shown| {
         shown.contains("passed") && !shown.contains("type to filter")
     });
+}
+
+/// Windows draws its own copy of the terminal, which does not know the earlier line.
+#[cfg(unix)]
+#[test]
+fn a_narrower_terminal_keeps_what_was_there_before() {
+    let project = Project::new("before", &[("a.test.ts", TESTS)]);
+    for (from, to) in [(LARGE, SIZE), (LARGE, LARGE), (SIZE, LARGE)] {
+        let mut terminal = Terminal::open(&project, &[], from);
+        terminal.wait_for("watching for changes");
+        terminal.resize(to);
+        std::thread::sleep(Duration::from_millis(300));
+        terminal.press("\x03");
+        assert_eq!(terminal.exit_code(), 130);
+        terminal.wait_until("the earlier line and the outcome", |shown| {
+            let lines: Vec<_> = shown.trim_end().lines().collect();
+            matches!(lines[..], [EARLIER, outcome] if outcome.contains("1 failed"))
+        });
+    }
 }
 
 #[test]

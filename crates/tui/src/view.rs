@@ -98,7 +98,9 @@ pub fn wide(frame: &mut Frame, app: &App, context: &Context) {
         progress(app, t, width),
     ];
     if let Some(note) = &app.note {
-        top.push(Line::styled(fit(note, width), t.muted));
+        // The reason comes last in a warning, and nothing else shows it here.
+        let note = Line::styled(note.clone(), t.muted);
+        top.extend(wrap(&note, width).into_iter().take(3));
     }
     top.push(Line::default());
 
@@ -149,9 +151,10 @@ fn preview<'a>(app: &App, context: &Context, width: usize, room: usize) -> Vec<L
         },
         None => app
             .selected_key()
-            .map_or(vec![], |key| detail(app, context, &key, true)),
+            .map_or(vec![], |key| detail(app, context, &key, Some(room))),
     };
-    let mut lines: Vec<_> = content.iter().flat_map(|line| wrap(line, width)).collect();
+    let wrapped = content.iter().flat_map(|line| wrap(line, width));
+    let mut lines: Vec<_> = wrapped.take(room + 1).collect();
     if lines.len() > room {
         lines.truncate(room.saturating_sub(2));
         let text = fit("There is more. Press Enter to read it all.", width);
@@ -211,7 +214,7 @@ fn results<'a>(
             ]));
         }
         if commands.is_empty() {
-            lines.push(message(t, "No such command. Press Esc to clear.", width));
+            lines.extend(message(t, "No such command. Press Esc to clear.", width));
         }
     } else {
         let rows = app.rows();
@@ -221,7 +224,7 @@ fn results<'a>(
         }
         if rows.is_empty() {
             if let Some(text) = empty_text(app) {
-                lines.push(message(t, text, width));
+                lines.extend(message(t, text, width));
             }
         } else if rows.len() > room {
             position = format!("{} of {}", selected + 1, rows.len());
@@ -448,7 +451,7 @@ pub fn reading(frame: &mut Frame, app: &App, context: &Context) -> usize {
 
     let content = match &app.screen {
         Screen::List => vec![],
-        Screen::Detail(key) => detail(app, context, key, false),
+        Screen::Detail(key) => detail(app, context, key, None),
         Screen::Slowest => slowest(app, t, width),
         Screen::Output => output(app, t),
     };
@@ -483,9 +486,12 @@ pub fn reading(frame: &mut Frame, app: &App, context: &Context) -> usize {
     last
 }
 
-/// With `brief`, what passed is left out while something is broken.
-fn detail<'a>(app: &App, context: &Context, key: &Key, brief: bool) -> Vec<Line<'a>> {
+/// With `room` it is brief: what passed is left out while something is broken. It also stops soon
+/// after that many lines, because it is made again for each frame and reads the source files.
+fn detail<'a>(app: &App, context: &Context, key: &Key, room: Option<usize>) -> Vec<Line<'a>> {
     let t = context.theme;
+    let brief = room.is_some();
+    let is_full = |lines: &Vec<_>| room.is_some_and(|room| lines.len() > room);
     let Some(file) = app.run.files.get(&key.file) else {
         return vec![Line::raw("This file is gone.")];
     };
@@ -517,6 +523,9 @@ fn detail<'a>(app: &App, context: &Context, key: &Key, brief: bool) -> Vec<Line<
         lines.extend(explain(context, error));
     }
     for test in failing {
+        if is_full(&lines) {
+            return lines;
+        }
         let (glyph, style) = test_mark(context, test);
         lines.extend([
             Line::default(),
@@ -544,6 +553,9 @@ fn detail<'a>(app: &App, context: &Context, key: &Key, brief: bool) -> Vec<Line<
             lines.push(Line::default());
         }
         for test in others {
+            if is_full(&lines) {
+                return lines;
+            }
             let (glyph, style) = test_mark(context, test);
             lines.push(Line::from(vec![
                 Span::styled(glyph, style),
@@ -558,7 +570,7 @@ fn detail<'a>(app: &App, context: &Context, key: &Key, brief: bool) -> Vec<Line<
             lines.extend(annotations(t, test));
         }
     }
-    if one.is_none() && !file.obsolete.is_empty() {
+    if one.is_none() && !brief && !file.obsolete.is_empty() {
         lines.extend([
             Line::default(),
             Line::styled("Snapshots that no test uses", t.heading),
@@ -574,6 +586,7 @@ fn detail<'a>(app: &App, context: &Context, key: &Key, brief: bool) -> Vec<Line<
         lines.extend(
             file.logs
                 .iter()
+                .take(room.map_or(usize::MAX, |room| room + 1))
                 .map(|(_, log)| Line::styled(log.clone(), t.muted)),
         );
     }
@@ -773,8 +786,8 @@ fn gutter<'a>(t: &Theme, selected: bool) -> Span<'a> {
     Span::styled(text, t.text)
 }
 
-fn message<'a>(t: &Theme, text: &str, width: usize) -> Line<'a> {
-    Line::styled(format!("  {}", fit(text, width.saturating_sub(2))), t.muted)
+fn message<'a>(t: &Theme, text: &str, width: usize) -> Vec<Line<'a>> {
+    wrap(&Line::styled(format!("  {text}"), t.muted), width)
 }
 
 fn first_line(error: &TestError) -> &str {
@@ -927,7 +940,7 @@ mod tests {
         let row = row(&app, &context, &key, false, 80, false).to_string();
         assert!(row.contains("✗ a.test.ts  thrown too late"), "{row}");
 
-        let detail = text(&detail(&app, &context, &key, false));
+        let detail = text(&detail(&app, &context, &key, None));
         assert!(detail.contains("It may not come from it."), "{detail}");
         assert!(detail.contains("Error: thrown too late"), "{detail}");
 
@@ -1065,6 +1078,30 @@ mod tests {
             reading(frame, app, context);
         });
         assert!(all.contains("is fine"), "{all}");
+    }
+
+    #[test]
+    fn a_file_with_many_failures_is_not_explained_whole_for_each_frame() {
+        let mut app = half_done();
+        let key = app.failures().remove(0);
+        let test = app.test(&key).unwrap().clone();
+        for i in 0..500 {
+            let mut test = test.clone();
+            test.id = format!("{i}");
+            let file = key.file.clone();
+            app.on_event(Event::TestFinished { file, test });
+        }
+        let theme = Theme::new(Background::Dark, Colors::None);
+        let running_for = HashMap::new();
+        let context = Context {
+            theme: &theme,
+            root: Path::new("."),
+            elapsed: Duration::ZERO,
+            running_for: &running_for,
+        };
+        let file = Key { test: None, ..key };
+        assert!(detail(&app, &context, &file, None).len() > 1000);
+        assert!(detail(&app, &context, &file, Some(20)).len() < 50);
     }
 
     #[test]

@@ -204,8 +204,11 @@ impl Session<'_> {
                 }
                 Some(Effect::Warn(message)) => {
                     let line = Line::styled(format!("- {message}"), self.theme.muted);
-                    self.history.push(line);
-                    self.app.note = Some(message);
+                    // The large view keeps them until the end, and each save can say the same.
+                    if self.history.last() != Some(&line) {
+                        self.history.push(line);
+                    }
+                    self.app.set_note(message);
                 }
                 Some(Effect::Fail(message)) => return Err(message),
                 Some(quit @ (Effect::Quit | Effect::Interrupt)) => {
@@ -267,6 +270,11 @@ impl Session<'_> {
                 insert_history(&mut self.terminal, &line)?;
             }
         } else if self.reader.is_none() {
+            // `close_reader` begins again here, whatever size the terminal has by then.
+            self.terminal.autoresize()?;
+            self.terminal.clear()?;
+            let top = self.terminal.get_frame().area().as_position();
+            self.terminal.set_cursor_position(top)?;
             execute!(stdout(), EnterAlternateScreen)?;
             let reader = Terminal::new(CrosstermBackend::new(stdout()))?;
             // Kept before anything else can fail, so that `close` knows where it is.
@@ -310,6 +318,11 @@ impl Session<'_> {
     fn close_reader(&mut self) -> io::Result<()> {
         if self.reader.take().is_some() {
             execute!(stdout(), LeaveAlternateScreen)?;
+            // The old one would notice a narrower terminal, and then Ratatui clears all of it,
+            // with what was there before milon.
+            self.height = live_height()?;
+            self.terminal =
+                Terminal::with_options(CrosstermBackend::new(stdout()), inline(self.height))?;
         }
         Ok(())
     }
