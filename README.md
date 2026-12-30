@@ -157,6 +157,8 @@ milon merge parts --junit report.xml            # at the end, with the files of 
 
 `milon merge` prints one summary, writes one coverage report and checks the coverage thresholds. It fails when a test failed or when a part is missing. Saving a part again starts a new run, and removes the old parts from that folder.
 
+Only merge parts that you trust. The paths in them decide which files the coverage report shows and where it writes, so in CI do not merge parts from the pull request of a stranger in a job that has secrets.
+
 When some files are much slower than others, one machine ends long after the rest. Split by time instead:
 
 ```sh
