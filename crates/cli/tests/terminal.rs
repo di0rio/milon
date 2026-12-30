@@ -17,6 +17,11 @@ const SIZE: PtySize = PtySize {
     pixel_width: 0,
     pixel_height: 0,
 };
+const LARGE: PtySize = PtySize {
+    rows: 32,
+    cols: 110,
+    ..SIZE
+};
 
 /// A project whose `globalSetup` leaves a file when its teardown ran to the end.
 struct Project(PathBuf);
@@ -55,12 +60,12 @@ struct Terminal {
     screen: Arc<Mutex<vt100::Parser>>,
     raw: Arc<Mutex<Vec<u8>>>,
     // Closing it would end the program.
-    _master: Box<dyn MasterPty + Send>,
+    master: Box<dyn MasterPty + Send>,
 }
 
 impl Terminal {
-    fn open(project: &Project, args: &[&str]) -> Self {
-        let pair = native_pty_system().openpty(SIZE).unwrap();
+    fn open(project: &Project, args: &[&str], size: PtySize) -> Self {
+        let pair = native_pty_system().openpty(size).unwrap();
         let mut command = CommandBuilder::new(env!("CARGO_BIN_EXE_milon"));
         command.args(args);
         command.arg("--root");
@@ -84,7 +89,7 @@ impl Terminal {
         drop(pair.slave);
         let mut output = pair.master.try_clone_reader().unwrap();
         let input = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
-        let [rows, columns] = [SIZE.rows, SIZE.cols].map(|it| it.try_into().unwrap());
+        let [rows, columns] = [size.rows, size.cols].map(|it| it.try_into().unwrap());
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows, columns, 0)));
         let raw = Arc::new(Mutex::new(vec![]));
         let (answers, shown, heard) = (Arc::clone(&input), Arc::clone(&screen), Arc::clone(&raw));
@@ -124,7 +129,7 @@ impl Terminal {
             input,
             screen,
             raw,
-            _master: pair.master,
+            master: pair.master,
         }
     }
 
@@ -132,6 +137,13 @@ impl Terminal {
         let mut input = self.input.lock().unwrap();
         input.write_all(keys.as_bytes()).unwrap();
         input.flush().unwrap();
+    }
+
+    fn resize(&self, size: PtySize) {
+        let mut screen = self.screen.lock().unwrap();
+        let [rows, columns] = [size.rows, size.cols].map(|it| it.try_into().unwrap());
+        screen.screen_mut().set_size(rows, columns);
+        self.master.resize(size).unwrap();
     }
 
     fn text(&self) -> String {
@@ -146,9 +158,13 @@ impl Terminal {
     }
 
     fn wait_for(&mut self, text: &str) {
+        self.wait_until(text, |shown| shown.contains(text));
+    }
+
+    fn wait_until(&mut self, what: &str, is_so: impl Fn(&str) -> bool) {
         let end = Instant::now() + Duration::from_secs(30);
-        while !self.text().contains(text) {
-            assert!(Instant::now() < end, "no \"{text}\" in\n{}", self.state());
+        while !is_so(&self.text()) {
+            assert!(Instant::now() < end, "no \"{what}\" in\n{}", self.state());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -179,7 +195,7 @@ it('breaks', () => expect(1).toBe(2))
 #[test]
 fn the_interface_opens_a_failure_and_leaves() {
     let project = Project::new("interface", &[("a.test.ts", TESTS), ("b.test.ts", TESTS)]);
-    let mut terminal = Terminal::open(&project, &[]);
+    let mut terminal = Terminal::open(&project, &[], SIZE);
     terminal.wait_for("2 failed");
     terminal.wait_for("watching for changes");
     terminal.press("b.test");
@@ -195,6 +211,38 @@ fn the_interface_opens_a_failure_and_leaves() {
 }
 
 #[test]
+fn a_large_terminal_shows_the_failure_next_to_the_list() {
+    let project = Project::new("large", &[("a.test.ts", TESTS)]);
+    let mut terminal = Terminal::open(&project, &[], LARGE);
+    // Nobody pressed Enter.
+    terminal.wait_for("expected 1 to be 2");
+    terminal.wait_for("watching for changes");
+    assert!(terminal.text().contains('│'), "{}", terminal.text());
+
+    terminal.resize(SIZE);
+    terminal.wait_until("the small view", |shown| {
+        shown.contains("type to filter") && !shown.contains('│')
+    });
+    terminal.resize(LARGE);
+    terminal.wait_until("the large view", |shown| {
+        shown.contains("type to filter") && shown.contains('│')
+    });
+
+    let fixed = TESTS.replace("expect(1).toBe(2)", "expect(2).toBe(2)");
+    std::fs::write(project.0.join("a.test.ts"), fixed).unwrap();
+    terminal.wait_until("the fixed test", |shown| {
+        shown.contains("passed") && !shown.contains("failed")
+    });
+
+    terminal.press("\x03");
+    assert_eq!(terminal.exit_code(), 130);
+    // The view is gone, and how it ended stays.
+    terminal.wait_until("only the outcome", |shown| {
+        shown.contains("passed") && !shown.contains("type to filter")
+    });
+}
+
+#[test]
 fn ctrl_c_ends_a_run_and_its_processes() {
     let test = "import { writeFileSync } from 'node:fs'
 import { it } from 'vitest'
@@ -204,7 +252,7 @@ it('never ends', () => {
 }, 0)
 ";
     let project = Project::new("ctrl-c", &[("a.test.ts", test)]);
-    let mut terminal = Terminal::open(&project, &["run"]);
+    let mut terminal = Terminal::open(&project, &["run"], SIZE);
     let end = Instant::now() + Duration::from_secs(30);
     let pid = loop {
         let pid = std::fs::read_to_string(project.0.join("pid")).unwrap_or_default();

@@ -260,6 +260,9 @@ impl Session<'_> {
                     Terminal::with_options(CrosstermBackend::new(stdout()), inline(height))?;
                 self.height = height;
             }
+            // The terminal can have another size since the last frame, and Ratatui would clear the
+            // new lines when it notices that later.
+            self.terminal.autoresize()?;
             for line in self.history.drain(..) {
                 insert_history(&mut self.terminal, &line)?;
             }
