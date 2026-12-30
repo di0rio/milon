@@ -198,8 +198,8 @@ pub struct Session {
     shard_times: Times,
     /// Present with `--since-last-run`, when milon can tell what changed.
     seen: Option<Seen>,
-    /// The files of this run that passed.
-    passed: BTreeSet<FileId>,
+    /// The files of this run that passed, with what `outside` said when each one ended.
+    passed: BTreeMap<FileId, Option<String>>,
     watcher: Option<Watcher>,
     /// Present when it is measured.
     coverage: Option<Coverage>,
@@ -456,7 +456,7 @@ impl Session {
             durations,
             shard_times,
             seen: None,
-            passed: BTreeSet::new(),
+            passed: BTreeMap::new(),
             unaffected: false,
             broken: false,
             compiled: false,
@@ -793,7 +793,7 @@ impl Session {
         self.load_graphs(plan)?;
         let mut mocks = Mocks::default();
         let same = plan.iter().map(|it| {
-            let print = self.print(it, &mut mocks);
+            let print = self.print(it, &self.outside(it), &mut mocks);
             print.is_some_and(|print| seen.is_same(&name_of(&it.file), &print))
         });
         let mut same: VecDeque<bool> = same.collect();
@@ -817,8 +817,16 @@ impl Session {
         Some(seen::print(&graph, entries, &more, &mut mocks))
     }
 
+    /// Changes with the files that this one uses and milon does not compile.
+    fn outside(&self, planned: &Planned) -> String {
+        let snapshots = seen::snapshots(Path::new(&planned.path));
+        let uses = self.uses.get(&planned.file);
+        let files = uses.map(|it| seen::contents(&it.files));
+        format!("{snapshots} {files:?}")
+    }
+
     /// Changes when the tests of this file could end in another way.
-    fn print(&self, planned: &Planned, mocks: &mut Mocks) -> Option<String> {
+    fn print(&self, planned: &Planned, outside: &str, mocks: &mut Mocks) -> Option<String> {
         let kind = (planned.kind.0, has_dom(&planned.kind.1));
         let Planned {
             kind: (_, environment),
@@ -826,12 +834,7 @@ impl Session {
             tags,
             ..
         } = planned;
-        let snapshots = seen::snapshots(Path::new(&planned.path));
-        let files = self
-            .uses
-            .get(&planned.file)
-            .map(|it| seen::contents(&it.files));
-        let more = format!("{environment} {options:?} {tags:?} {snapshots} {files:?}");
+        let more = format!("{environment} {options:?} {tags:?} {outside}");
         let entries = self.entries(planned);
         let graph = self.graphs.get(&kind)?;
         Some(seen::print(graph, entries, &more, mocks))
@@ -857,7 +860,7 @@ impl Session {
         // Nobody knows which file it came from.
         let unclear = errors.iter().any(|it| it.path.is_none());
         let mut mocks = Mocks::default();
-        for file in std::mem::take(&mut self.passed) {
+        for (file, outside) in std::mem::take(&mut self.passed) {
             let name = name_of(&file);
             let uses = self.uses.get(&file).cloned().unwrap_or_default();
             if unclear
@@ -866,8 +869,10 @@ impl Session {
             {
                 seen.failed(&name);
             } else if !partly
+                && let Some(outside) = outside
+                && let Some(planned) = self.known.get(&file)
                 // Again, because now it is known what it imported at run time.
-                && let Some(print) = self.known.get(&file).and_then(|it| self.print(it, &mut mocks))
+                && let Some(print) = self.print(planned, &outside, &mut mocks)
             {
                 seen.passed(name, print, uses);
             }
@@ -1205,6 +1210,7 @@ impl Session {
                 env: &setup.env,
                 provided,
                 bail,
+                tells_uses: self.watcher.is_some() || self.settings.since_last_run,
                 silent: self.config.silent,
                 coverage: self.coverage.as_ref().map(|it| it.folder.as_path()),
             });
@@ -1712,7 +1718,9 @@ impl Session {
                 uses,
             } => {
                 let kind = (worker.kind.0, has_dom(&worker.kind.1));
-                if let Some(job) = worker.job.take() {
+                if let Some(job) = worker.job.take()
+                    && let Some(uses) = uses
+                {
                     self.note_uses(&job.file, kind, uses);
                 }
                 if dirty || memory > MAX_WORKER_BYTES {
@@ -1817,6 +1825,11 @@ impl Session {
         uses.modules.extend(new);
         uses.files = used.files;
         uses.unclear = used.unclear;
+        // Now, because someone can save one of them while other tests still run.
+        if self.seen.is_some() && self.passed.contains_key(file) {
+            let outside = self.outside(planned);
+            self.passed.insert(file.clone(), Some(outside));
+        }
     }
 
     fn note(&mut self, event: &Event) {
@@ -1828,7 +1841,7 @@ impl Session {
                 }
             } else {
                 self.failed.remove(file);
-                self.passed.insert(file.clone());
+                self.passed.insert(file.clone(), None);
             }
         }
     }

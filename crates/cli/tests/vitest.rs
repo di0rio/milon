@@ -3155,6 +3155,51 @@ fn since_last_run_knows_what_every_file_used() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
+/// One test changes what the others already used, like someone who saves during a long run.
+#[test]
+fn since_last_run_notices_what_changes_during_the_run() {
+    let test = |code: &str| format!("import {{ expect, it }} from 'vitest'\n{code}\n");
+    let it = project(
+        "since-during",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { maxWorkers: 3 } }",
+            ),
+            ("needed.cjs", "module.exports = 1\n"),
+            (
+                "require.test.ts",
+                &test(
+                    "import { createRequire } from 'node:module'\nimport { writeFileSync } from 'node:fs'\nit('x', () => {\n  expect(createRequire(import.meta.url)('./needed.cjs')).toBe(1)\n  writeFileSync('done.txt', '')\n})",
+                ),
+            ),
+            (
+                "snapshot.test.ts",
+                &test("it('x', () => expect(1).toMatchSnapshot())"),
+            ),
+            (
+                "changes.test.ts",
+                &test(
+                    "import { existsSync, readFileSync, writeFileSync } from 'node:fs'\nit('x', async () => {\n  const snapshot = '__snapshots__/snapshot.test.ts.snap'\n  const wait = time => new Promise(done => setTimeout(done, time))\n  while (!existsSync('done.txt') || !existsSync(snapshot)) await wait(20)\n  await wait(1000)\n  writeFileSync('needed.cjs', 'module.exports = 2')\n  writeFileSync(snapshot, readFileSync(snapshot, 'utf8').replace('`1`', '`2`'))\n}, 30000)",
+                ),
+            ),
+        ],
+    );
+    let cache = std::env::temp_dir().join(format!("milon-since-during-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let since = || {
+        let mut command = command(&it.0);
+        command.args(["run", "--since-last-run"]);
+        command.env("XDG_CACHE_HOME", &cache).env_remove("CI");
+        stdout(&command.output().unwrap())
+    };
+    let first = since();
+    assert!(first.contains("Files  3 passed"), "{first}");
+    let second = since();
+    assert!(second.contains("Files  2 failed"), "{second}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
 /// The two slow files go to different parts, also when Vitest runs one of them.
 #[test]
 fn parts_can_take_equally_long() {

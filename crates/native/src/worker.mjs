@@ -1097,7 +1097,7 @@ async function run(message) {
   // Timers that are due can still fail the file.
   await new Promise(done => setTimeout(done, 1))
   reportFile(failure)
-  const uses = listUsed()
+  const uses = setup.tells_uses ? listUsed() : undefined
   try {
     restoreGlobals()
     await teardown?.()

@@ -39,6 +39,8 @@ pub enum Order<'a> {
         /// What `inject` returns.
         provided: &'a str,
         bail: usize,
+        /// Whether `Done` lists what the file used. The list is long in a large project.
+        tells_uses: bool,
         silent: Silent,
         /// Where the coverage of each file goes, when it is measured.
         coverage: Option<&'a Path>,
@@ -150,7 +152,7 @@ pub enum Reply {
         memory: u64,
         /// Something the file changed could not be put back.
         dirty: bool,
-        uses: Used,
+        uses: Option<Used>,
     },
     Saved,
     /// A test uses something that only Vitest has.
