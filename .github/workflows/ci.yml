@@ -4,8 +4,12 @@ on:
   push:
     branches: [main, 'feat/**']
   pull_request:
-  # Releases run the same checks.
+  # Releases run the same checks, except the beta.
   workflow_call:
+    inputs:
+      release:
+        type: boolean
+        default: false
 
 concurrency:
   # A release must not cancel the CI of the same branch.
@@ -36,12 +40,9 @@ jobs:
           # These run in their own engine, so only what milon adds to it is tested.
           - { os: ubuntu-latest, node: 24, vitest: 4.0.18, only: true }
           - { os: ubuntu-latest, node: 24, vitest: 3.2.7, only: true }
-          # Says early what the next Vitest changes, without stopping anyone.
-          - { os: ubuntu-latest, node: 24, vitest: beta, next: true }
-    continue-on-error: ${{ matrix.next == true }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
-    steps:
+    steps: &steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -65,6 +66,19 @@ jobs:
           filters_by no_matching junit_report coverage_can shards_run parts_can unhandled_error
           update_writes related_runs flags_of options_win projects_follow max_workers
           ctrl_c_ends dead_engine vitest_4_0
+
+  # Says early what the next Vitest changes, without stopping anyone. Not in a release: what npm
+  # has under `beta` can change at any time, and must not run next to the binaries.
+  next:
+    if: ${{ !inputs.release }}
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: 24, vitest: beta }
+    continue-on-error: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps: *steps
 
   # The one check that `main` asks for, so that the rows above can change.
   passed:

@@ -3,10 +3,11 @@
 const { spawn } = require('node:child_process')
 const { accessSync, constants } = require('node:fs')
 
-// Windows on ARM also runs programs for x64.
 const windows = process.platform === 'win32'
-const system = `${process.platform}-${process.arch}`
-const target = system === 'win32-arm64' ? 'win32-x64' : system
+// Not `win32`: npm refused `milon-cli-win32-x64` as spam.
+const system = `${windows ? 'windows' : process.platform}-${process.arch}`
+// Windows on ARM also runs programs for x64.
+const target = system === 'windows-arm64' ? 'windows-x64' : system
 const name = `milon-cli-${target}`
 if (!(name in require('../package.json').optionalDependencies)) stop(`milon does not support ${target} yet`)
 let path

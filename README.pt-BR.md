@@ -45,6 +45,8 @@ Num projeto que usa Vitest, sem instalar nada:
 
 O pacote é `milon-cli` e o comando é `milon`.
 
+Testou? [Conta como foi](https://github.com/di0rio/milon/discussions/71), mesmo se não funcionou.
+
 ## Um tour rápido
 
 <table>
@@ -111,9 +113,12 @@ milon a.test.ts:12    # só o teste daquela linha
 milon --project unit  # só esse projeto da config
 milon --inspect-brk   # um arquivo por vez, e espera o seu debugger
 milon related src/cart.ts   # roda uma vez, só os testes que carregam o arquivo
+milon --until-fail a.test.ts   # roda de novo e de novo até falhar
 ```
 
 O `milon --help` mostra o resto: `--config`, `--exclude`, `--tags-filter`, `--max-workers`, `--test-timeout`, `--retry`, `--silent`, `--environment` e `--pass-with-no-tests`. Elas valem mais que a config. O `--root` roda o projeto de outra pasta.
+
+Pra achar um teste que só falha às vezes, o `milon --until-fail a.test.ts` roda o arquivo até 100 vezes e para na primeira falha, com o erro e o que ele imprimiu. O `--until-fail=500` muda o limite. Um `retry` na config fica desligado enquanto isso, porque esconderia essa falha, mas um no próprio teste ainda vale. Os testes de tipos ficam de fora, e nenhum coverage é medido. Com `sequence.shuffle`, todas as rodadas têm a mesma ordem. Um teste que só falha com o computador ocupado pode nunca falhar sozinho: aí não passe o nome do arquivo, e todos rodam em cada vez.
 
 Um script que chama o `vitest` também funciona com o `milon`, porque ele aceita `--run`, `--watch=false`, `--testNamePattern`, `--reporter`, `--outputFile` e `--coverage.*`. Ele também aceita flags que só mudam a config: `--globals`, `--pool`, `--dir`, `--mode`, `--hookTimeout`, `--maxConcurrency`, `--allowOnly`, `--sequence.shuffle`, `--typecheck`, `--no-isolate`, `--no-file-parallelism`, `--no-coverage` e `--no-color`.
 
@@ -155,6 +160,8 @@ milon merge parts --junit report.xml            # no final, com os arquivos de t
 ```
 
 O `milon merge` mostra um resumo só, gera um relatório de coverage só e confere os limites de coverage. Ele falha quando algum teste falhou ou quando falta uma parte. Salvar uma parte de novo começa outra execução, e apaga as partes antigas daquela pasta.
+
+Só junte partes em que você confia. Os caminhos dentro delas decidem quais arquivos o relatório de coverage mostra e onde ele grava. No CI, não junte partes do pull request de um desconhecido num job que tem segredos.
 
 Quando alguns arquivos são bem mais lentos que os outros, uma máquina termina muito depois do resto. Divida pelo tempo:
 

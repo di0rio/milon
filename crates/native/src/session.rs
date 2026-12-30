@@ -409,7 +409,11 @@ impl Session {
             return Err("watchTriggerPatterns".into());
         }
         let matchers = matchers(&config)?;
-        let types = type_matchers(&config)?;
+        let types = if settings.without_types {
+            config.projects.iter().map(|_| None).collect()
+        } else {
+            type_matchers(&config)?
+        };
         let shard_times = match &settings.shard_times {
             Some(path) => fs::read(path)
                 .ok()

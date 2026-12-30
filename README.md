@@ -45,6 +45,8 @@ In a project that uses Vitest, with nothing to install:
 
 The package is `milon-cli` and the command is `milon`.
 
+Tried it? [Tell me how it went](https://github.com/di0rio/milon/discussions/71), even if it did not work.
+
 ## A quick tour
 
 <table>
@@ -111,9 +113,12 @@ milon a.test.ts:12    # only the test on that line
 milon --project unit  # only this project of the config
 milon --inspect-brk   # one file at a time, and waits for your debugger
 milon related src/cart.ts   # runs once, only the tests that load the file
+milon --until-fail a.test.ts   # runs it again and again until it fails
 ```
 
 `milon --help` lists the rest: `--config`, `--exclude`, `--tags-filter`, `--max-workers`, `--test-timeout`, `--retry`, `--silent`, `--environment` and `--pass-with-no-tests`. They win over the config. `--root` runs the project of another folder.
+
+To find a test that only fails sometimes, `milon --until-fail a.test.ts` runs the file up to 100 times and stops at the first failure, with its error and its output. `--until-fail=500` changes the limit. A `retry` in the config is off meanwhile, because it would hide such a failure, but one in the test itself still counts. Type tests are left out, and no coverage is measured. With `sequence.shuffle`, all of the runs have the same order. A test that only fails on a busy computer may never fail alone: then leave out the name of the file, and all of them run each time.
 
 A script that calls `vitest` also works with `milon`, because it takes `--run`, `--watch=false`, `--testNamePattern`, `--reporter`, `--outputFile` and `--coverage.*` too. It also takes flags that only change the config: `--globals`, `--pool`, `--dir`, `--mode`, `--hookTimeout`, `--maxConcurrency`, `--allowOnly`, `--sequence.shuffle`, `--typecheck`, `--no-isolate`, `--no-file-parallelism`, `--no-coverage` and `--no-color`.
 
@@ -155,6 +160,8 @@ milon merge parts --junit report.xml            # at the end, with the files of 
 ```
 
 `milon merge` prints one summary, writes one coverage report and checks the coverage thresholds. It fails when a test failed or when a part is missing. Saving a part again starts a new run, and removes the old parts from that folder.
+
+Only merge parts that you trust. The paths in them decide which files the coverage report shows and where it writes, so in CI do not merge parts from the pull request of a stranger in a job that has secrets.
 
 When some files are much slower than others, one machine ends long after the rest. Split by time instead:
 

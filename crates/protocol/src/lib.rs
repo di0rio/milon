@@ -108,6 +108,8 @@ pub struct Settings {
     pub coverage_file: Option<std::path::PathBuf>,
     /// Run nothing but the type tests, because another engine runs the rest.
     pub only_types: bool,
+    /// Leave out the type tests.
+    pub without_types: bool,
     /// Options of Vitest that win over the config, by the names that `createVitest` takes.
     pub options: serde_json::Map<String, serde_json::Value>,
 }

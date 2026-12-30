@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "milon"
-version = "0.4.2"
+version = "0.5.1"
 dependencies = [
  "anstream",
  "anstyle",
@@ -1276,7 +1276,7 @@ dependencies = [
 
 [[package]]
 name = "milon-core"
-version = "0.4.2"
+version = "0.5.1"
 dependencies = [
  "milon-native",
  "milon-protocol",
@@ -1287,7 +1287,7 @@ dependencies = [
 
 [[package]]
 name = "milon-native"
-version = "0.4.2"
+version = "0.5.1"
 dependencies = [
  "ignore",
  "milon-protocol",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "milon-protocol"
-version = "0.4.2"
+version = "0.5.1"
 dependencies = [
  "proptest",
  "serde",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "milon-tui"
-version = "0.4.2"
+version = "0.5.1"
 dependencies = [
  "milon-core",
  "milon-protocol",

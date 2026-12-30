@@ -32,6 +32,8 @@ Every event has a `type`:
 - The `errors` of `run_finished` happened outside any test. Each one has an `error` and a `path`, the test file that ran at that moment, or `null`.
 - `timings` has `environment`, `setup`, `import` and `tests`, in milliseconds.
 
+With `--until-fail`, the same process runs the tests again and again: each `run_finished` that passed is followed by the `run_started` of the next run, up to the last one. A JUnit report has only that last run.
+
 A run without a test file prints `run_started` without files, and ends with the exit code 2.
 
 ## `--junit`

@@ -41,6 +41,8 @@ jobs:
     needs: targets
     if: needs.targets.outputs.new == 'true' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/ci.yml
+    with:
+      release: true
 
   build:
     needs: targets

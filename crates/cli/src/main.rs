@@ -4,6 +4,7 @@ mod merge;
 mod report;
 
 use std::{
+    collections::HashSet,
     ffi::OsString,
     io::{IsTerminal, stdin, stdout},
     path::PathBuf,
@@ -80,8 +81,22 @@ struct Options {
 
     /// Run once, only the tests that failed or load something else than when they last passed with
     /// this flag. It needs no git, and does not notice files that a test reads by itself
-    #[arg(long, alias = "sinceLastRun", conflicts_with_all = ["changed", "shard", "coverage"])]
+    #[arg(long, alias = "sinceLastRun", conflicts_with_all = ["changed", "shard"])]
     since_last_run: bool,
+
+    /// Run again and again until something fails, to find a test that only fails sometimes.
+    /// It stops after 100 runs, or after as many as you say: `--until-fail=500`. It leaves out type
+    /// tests, which end in the same way each time
+    #[arg(
+        long,
+        value_name = "RUNS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "100",
+        value_parser = clap::value_parser!(u32).range(1..),
+        conflicts_with_all = ["since_last_run", "save", "update", "retry", "inspect_brk"]
+    )]
+    until_fail: Option<u32>,
 
     /// Run once, only one part of the files, to split them between machines
     #[arg(long, value_name = "INDEX/COUNT")]
@@ -191,6 +206,7 @@ impl Options {
             || self.shard.is_some()
             || self.changed.is_some()
             || self.since_last_run
+            || self.until_fail.is_some()
             || self.inspect_brk.is_some()
             || self.save.is_some()
     }
@@ -210,7 +226,8 @@ impl Options {
         set("tagsFilter", self.tags_filter.clone().into());
         set("maxWorkers", self.max_workers.clone().into());
         set("testTimeout", self.test_timeout.into());
-        set("retry", self.retry.into());
+        // A test that passes on its second try is what `--until-fail` looks for.
+        set("retry", self.retry.or(self.until_fail.map(|_| 0)).into());
         set(
             "silent",
             match self.silent {
@@ -230,8 +247,9 @@ impl Options {
             let since = since.clone().map_or(Value::Bool(true), Value::String);
             coverage.entry("changed").or_insert(since);
         }
-        if self.since_last_run {
-            // Of a part of the tests it says nothing, and would miss every threshold.
+        if self.since_last_run || self.until_fail.is_some() {
+            // Of a part of the tests it says nothing, and would miss every threshold. Of many
+            // runs it says the same each time.
             coverage.insert("enabled".into(), false.into());
         }
         if !coverage.is_empty() {
@@ -324,6 +342,18 @@ fn parse() -> Args {
         // The same as `--coverage`, which only the process of the report needs to know.
         coverage.remove("enabled");
         options.coverage = true;
+        // `clap` cannot compare them, because it never sees `--coverage`.
+        for (is_on, name) in [
+            (options.since_last_run, "--since-last-run"),
+            (options.until_fail.is_some(), "--until-fail"),
+        ] {
+            if is_on {
+                let text = format!("{name} measures no coverage. Leave out --coverage");
+                Args::command()
+                    .error(ErrorKind::ArgumentConflict, text)
+                    .exit()
+            }
+        }
     }
     if coverage.get("enabled") == Some(&false.into()) {
         options.coverage = false;
@@ -609,6 +639,8 @@ fn start(options: &Options, watch: bool) -> Result<Engine, String> {
         shard_times: shard_times.map(|it| it.path),
         options: options.for_vitest(),
         only_types: false,
+        // The compiler says the same each time, and Vitest only starts it for the first run.
+        without_types: options.until_fail.is_some(),
         since_last_run: options.since_last_run,
     };
     Engine::start(kind, root, settings).map_err(|error| match error.kind() {
@@ -661,6 +693,11 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     let mut github_summary = false;
     let mut state = RunState::default();
     let mut events = Vec::new();
+    let mut again = None;
+    let mut round = 1;
+    // What a run printed. With `--until-fail`, only the one that fails is worth reading.
+    let mut held = Vec::new();
+    let mut warned_of = HashSet::new();
     let mut cancelling = false;
     let mut terminated = pin!(terminated());
     // One for both loops. A new one in each turn would miss a Ctrl-C that comes between two.
@@ -668,13 +705,22 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
     let outcome = loop {
         let event = tokio::select! {
             event = engine.next_event() => {
-                event.ok_or("the test engine stopped before the run finished")?
+                let Some(event) = event else {
+                    report::all(&held, &state);
+                    return Err("the test engine stopped before the run finished".into());
+                };
+                event
             }
-            () = &mut terminated => return Ok(EXIT_INTERRUPTED),
+            () = &mut terminated => {
+                // A CI ends a run that hangs like this, and then these lines are all there is.
+                report::all(&held, &state);
+                return Ok(EXIT_INTERRUPTED);
+            }
             _ = &mut interrupted => {
                 interrupted.set(tokio::signal::ctrl_c());
                 // The second Ctrl-C does not wait. Dropping the engine kills it.
                 if cancelling || state.phase == Phase::Idle {
+                    report::all(&held, &state);
                     return Ok(EXIT_INTERRUPTED);
                 }
                 cancelling = true;
@@ -695,10 +741,16 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
         }
         if args.json {
             report::json(&event);
+        } else if args.until_fail.is_some()
+            // A reason to change engines is worth reading in any run, but once.
+            && !matches!(&event, Event::Warning { message } if warned_of.insert(message.clone()))
+        {
+            held.push(event.clone());
         } else {
             report::progress(&event, &state);
         }
 
+        let finished = matches!(event, Event::RunFinished { .. });
         match event {
             Event::Ready { reports, .. } => {
                 let reports = args.reports(reports);
@@ -716,17 +768,49 @@ async fn run(mut args: Options, related: bool) -> Result<u8, String> {
                     update: args.update,
                 };
                 send(&mut engine, &command).await?;
+                again = Some(command);
             }
-            Event::Fatal { message } => return Err(message),
+            Event::Fatal { message } => {
+                report::all(&held, &state);
+                return Err(message);
+            }
             _ => {}
         }
         if let Phase::Finished {
-            outcome,
+            mut outcome,
             duration_ms,
         } = state.phase
+            && finished
         {
+            if let Some(rounds) = args.until_fail
+                && !state.files.is_empty()
+            {
+                // The run can end just before the engine hears about the Ctrl-C.
+                if cancelling && outcome == Outcome::Passed {
+                    outcome = Outcome::Interrupted;
+                }
+                if outcome == Outcome::Passed {
+                    held.clear();
+                    if !args.json {
+                        report::round(&state, round, duration_ms);
+                    }
+                    if round < rounds
+                        && let Some(command) = &again
+                    {
+                        round += 1;
+                        send(&mut engine, command).await?;
+                        continue;
+                    }
+                }
+            }
+            report::all(&held, &state);
             if !args.json && !state.files.is_empty() {
-                report::summary(&state, duration_ms);
+                if args.until_fail.is_none() || outcome != Outcome::Passed {
+                    report::summary(&state, duration_ms);
+                }
+                if let Some(rounds) = args.until_fail {
+                    report::rounds(outcome, round, rounds);
+                }
                 if report::in_github() {
                     let root = engine::real_path(&args.root).unwrap_or(args.root.clone());
                     report::github(&state, &root);

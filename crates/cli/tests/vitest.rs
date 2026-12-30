@@ -3200,6 +3200,136 @@ fn since_last_run_notices_what_changes_during_the_run() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
+/// Counts its runs in a file, because nothing stays in memory between two of them.
+fn unstable(name: &str, body: &str) -> Repository {
+    let test = format!(
+        "import {{ existsSync, readFileSync, writeFileSync }} from 'node:fs'
+import {{ expect, it }} from 'vitest'
+it('x', async () => {{
+  const run = (existsSync('runs.txt') ? Number(readFileSync('runs.txt', 'utf8')) : 0) + 1
+  writeFileSync('runs.txt', String(run))
+  console.log(`printed in ${{run}}`)
+  {body}
+}}, 0)
+"
+    );
+    project(
+        name,
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { projects: [{ test: { name: 'one', retry: 5, globalSetup: './setup.mjs', typecheck: { enabled: true } } }] } }",
+            ),
+            (
+                "setup.mjs",
+                "import { appendFileSync } from 'node:fs'\nexport default () => {\n  appendFileSync('setup.txt', 'up ')\n  return () => appendFileSync('setup.txt', 'down ')\n}\n",
+            ),
+            (
+                "types.test-d.ts",
+                "import { expectTypeOf, it } from 'vitest'\nit('t', () => { expectTypeOf(1).toEqualTypeOf<number>() })\n",
+            ),
+            ("a.test.ts", &test),
+        ],
+    )
+}
+
+#[test]
+fn until_fail_finds_a_test_that_fails_sometimes() {
+    let it = unstable("until-fail", "expect(run).not.toBe(3)");
+    for engine in ENGINES {
+        for file in ["runs.txt", "setup.txt"] {
+            let _ = std::fs::remove_file(it.path(file));
+        }
+        let output = milon(&it.0, &["run", engine, "--until-fail"]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains("✓ run 2  1 passed"), "{text}");
+        assert!(text.contains("expected 3 not to be 3"), "{text}");
+        assert!(
+            text.contains("Run 3 of 100 failed. The 2 before it passed."),
+            "{text}"
+        );
+        // What passed says nothing about the failure.
+        assert!(text.contains("printed in 3"), "{text}");
+        assert!(!text.contains("printed in 2"), "{text}");
+        let setup = std::fs::read_to_string(it.path("setup.txt")).unwrap();
+        assert_eq!(setup, "up down ", "once for all runs");
+
+        std::fs::remove_file(it.path("runs.txt")).unwrap();
+        let output = milon(&it.0, &["run", engine, "--until-fail=2"]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert!(text.contains("All 2 runs passed."), "{text}");
+    }
+    // Vitest looks for the type tests by itself when it follows the imports.
+    it.write("lib.ts", "export const one = 1\n");
+    it.write(
+        "types.test-d.ts",
+        "import { expectTypeOf, it } from 'vitest'\nimport { one } from './lib'\nit('t', () => { expectTypeOf(one).toEqualTypeOf<string>() })\n",
+    );
+    it.write(
+        "a.test.ts",
+        "import { it } from 'vitest'\nimport './lib'\nit('x', () => {})\n",
+    );
+    for engine in ENGINES {
+        let output = command(&it.0)
+            .args(["related", engine, "--until-fail=2"])
+            .arg(it.path("lib.ts"))
+            .output()
+            .unwrap();
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert!(text.contains("✓ run 2  1 passed"), "{text}");
+    }
+    for flag in ["--until-fail", "--since-last-run"] {
+        let output = milon(&it.0, &["run", flag, "--coverage"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stderr(&output).contains("measures no coverage"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_signal_shows_what_the_last_run_did() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let it = unstable("until-ctrl-c", "if (run === 3) await new Promise(() => {})");
+    // With `globalSetup` and type tests, Vitest runs all of it, and its workers do not hear a
+    // Ctrl-C while they start.
+    it.write("vitest.config.mjs", "export default {}");
+    // A CI ends a run that hangs with the second one.
+    for (signal, expected) in [
+        ("-INT", "Stopped in run 3 of 100. The 2 before it passed."),
+        ("-TERM", "printed in 3"),
+    ] {
+        let _ = std::fs::remove_file(it.path("runs.txt"));
+        let mut child = command(&it.0)
+            .args(["run", "--until-fail"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("run 2") {
+            line.clear();
+            assert!(output.read_line(&mut line).unwrap() > 0, "it ended");
+        }
+        // The log is on its way when the test has written this.
+        while std::fs::read_to_string(it.path("runs.txt")).unwrap_or_default() != "3" {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let id = child.id().to_string();
+        let sent = Command::new("kill").args([signal, &id]).status().unwrap();
+        assert!(sent.success());
+        let mut rest = String::new();
+        output.read_to_string(&mut rest).unwrap();
+        assert!(rest.contains(expected), "{rest}");
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+    }
+}
+
 /// The two slow files go to different parts, also when Vitest runs one of them.
 #[test]
 fn parts_can_take_equally_long() {
@@ -4039,6 +4169,47 @@ fn a_changed_env_file_of_a_project_is_read_again() {
         assert!(run().contains("is 1"), "{engine}");
         it.write("packages/a/.env.test", "VITE_X=2\n");
         assert!(run().contains("is 2"), "{engine}");
+    }
+}
+
+/// `bunx --bun` puts Bun in the place of Node.js, and one cannot read the config that the other wrote.
+#[cfg(unix)]
+#[test]
+fn another_program_called_node_reads_the_config_again() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let it = project(
+        "another-node",
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { env: { READ_BY: process.env.NAME_OF_NODE } } }\n",
+            ),
+            (
+                "a.test.ts",
+                "import { expect, it } from 'vitest'\nit('x', () => expect(process.env.READ_BY).toBe(process.env.NAME_OF_NODE))\n",
+            ),
+        ],
+    );
+    let path = std::env::var("PATH").unwrap();
+    for name in ["one", "two", "one"] {
+        let folder = std::path::PathBuf::from(it.path(name));
+        std::fs::create_dir_all(&folder).unwrap();
+        let node = folder.join("node");
+        if !node.exists() {
+            let script = format!("#!/bin/sh\nPATH='{path}' NAME_OF_NODE={name} exec node \"$@\"\n");
+            std::fs::write(&node, script).unwrap();
+            std::fs::set_permissions(&node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = command(&it.0)
+            .args(["--engine=native"])
+            // The config is kept only outside a CI.
+            .env_remove("CI")
+            .env("XDG_CACHE_HOME", it.path("cache"))
+            .env("PATH", format!("{}:{path}", folder.display()))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(0), "{name}\n{}", stdout(&output));
     }
 }
 
