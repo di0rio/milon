@@ -3200,6 +3200,107 @@ fn since_last_run_notices_what_changes_during_the_run() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
+/// Counts its runs in a file, because nothing stays in memory between two of them.
+fn unstable(name: &str, body: &str) -> Repository {
+    let test = format!(
+        "import {{ existsSync, readFileSync, writeFileSync }} from 'node:fs'
+import {{ expect, it }} from 'vitest'
+it('x', async () => {{
+  const run = (existsSync('runs.txt') ? Number(readFileSync('runs.txt', 'utf8')) : 0) + 1
+  writeFileSync('runs.txt', String(run))
+  console.log(`printed in ${{run}}`)
+  {body}
+}}, 0)
+"
+    );
+    project(
+        name,
+        &[
+            (
+                "vitest.config.mjs",
+                "export default { test: { projects: [{ test: { name: 'one', retry: 5, globalSetup: './setup.mjs', typecheck: { enabled: true } } }] } }",
+            ),
+            (
+                "setup.mjs",
+                "import { appendFileSync } from 'node:fs'\nexport default () => {\n  appendFileSync('setup.txt', 'up ')\n  return () => appendFileSync('setup.txt', 'down ')\n}\n",
+            ),
+            (
+                "types.test-d.ts",
+                "import { expectTypeOf, it } from 'vitest'\nit('t', () => { expectTypeOf(1).toEqualTypeOf<number>() })\n",
+            ),
+            ("a.test.ts", &test),
+        ],
+    )
+}
+
+#[test]
+fn until_fail_finds_a_test_that_fails_sometimes() {
+    let it = unstable("until-fail", "expect(run).not.toBe(3)");
+    for engine in ENGINES {
+        for file in ["runs.txt", "setup.txt"] {
+            let _ = std::fs::remove_file(it.path(file));
+        }
+        let output = milon(&it.0, &["run", engine, "--until-fail"]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(text.contains("✓ run 2  1 passed"), "{text}");
+        assert!(text.contains("expected 3 not to be 3"), "{text}");
+        assert!(
+            text.contains("Run 3 of 100 failed. The 2 before it passed."),
+            "{text}"
+        );
+        // What passed says nothing about the failure.
+        assert!(text.contains("printed in 3"), "{text}");
+        assert!(!text.contains("printed in 2"), "{text}");
+        let setup = std::fs::read_to_string(it.path("setup.txt")).unwrap();
+        assert_eq!(setup, "up down ", "once for all runs");
+
+        std::fs::remove_file(it.path("runs.txt")).unwrap();
+        let output = milon(&it.0, &["run", engine, "--until-fail=2"]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{text}");
+        assert!(text.contains("All 2 runs passed."), "{text}");
+    }
+    for flag in ["--until-fail", "--since-last-run"] {
+        let output = milon(&it.0, &["run", flag, "--coverage"]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stderr(&output).contains("measures no coverage"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_says_how_many_runs_passed() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let it = unstable("until-ctrl-c", "if (run === 3) await new Promise(() => {})");
+    // With `globalSetup` and type tests, Vitest runs all of it, and its workers do not hear a
+    // Ctrl-C while they start.
+    it.write("vitest.config.mjs", "export default {}");
+    let mut child = command(&it.0)
+        .args(["run", "--until-fail"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    while !line.contains("run 2") {
+        line.clear();
+        assert!(output.read_line(&mut line).unwrap() > 0, "it ended");
+    }
+    let id = child.id().to_string();
+    let interrupted = Command::new("kill").args(["-INT", &id]).status().unwrap();
+    assert!(interrupted.success());
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).unwrap();
+    assert!(
+        rest.contains("Stopped in run 3 of 100. The 2 before it passed."),
+        "{rest}"
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+}
+
 /// The two slow files go to different parts, also when Vitest runs one of them.
 #[test]
 fn parts_can_take_equally_long() {

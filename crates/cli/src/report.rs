@@ -8,7 +8,7 @@ use milon_core::{
     state::{Counts, RunState},
     text::{duration, file_name, plural, slow_file},
 };
-use milon_protocol::{Event, Kind, Location, Status, Stream, TestError, UnhandledError};
+use milon_protocol::{Event, Kind, Location, Outcome, Status, Stream, TestError, UnhandledError};
 
 const PASS: Style = AnsiColor::Green.on_default();
 const FAIL: Style = AnsiColor::Red.on_default();
@@ -67,6 +67,28 @@ pub fn progress(event: &Event, state: &RunState) {
         },
         Event::Warning { message } => eprintln!("{WARN}warning:{WARN:#} {message}"),
         _ => {}
+    }
+}
+
+/// One run of `--until-fail` that passed.
+pub fn round(state: &RunState, round: u32, duration_ms: f64) {
+    let tests = counts(state.test_counts(), 0);
+    let time = duration(duration_ms);
+    println!("{PASS}✓{PASS:#} run {round}  {tests}  {DIM}{time}{DIM:#}");
+}
+
+/// How `--until-fail` ended, in the run number `round`.
+pub fn rounds(outcome: Outcome, round: u32, rounds: u32) {
+    let before = match round - 1 {
+        0 => String::new(),
+        1 => " The one before it passed.".into(),
+        count => format!(" The {count} before it passed."),
+    };
+    match outcome {
+        Outcome::Passed if rounds == 1 => println!("\nThe run passed."),
+        Outcome::Passed => println!("\nAll {rounds} runs passed."),
+        Outcome::Failed => println!("\n{BOLD}Run {round} of {rounds} failed.{BOLD:#}{before}"),
+        Outcome::Interrupted => println!("\nStopped in run {round} of {rounds}.{before}"),
     }
 }
 

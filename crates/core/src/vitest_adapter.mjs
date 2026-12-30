@@ -20,7 +20,7 @@ process.env.TEST = 'true'
 process.env.VITEST = 'true'
 process.env.NODE_ENV ??= 'test'
 
-const { watch, coverage, bail, shard, shard_times: shardTimes, since_last_run: sinceLastRun, options, coverage_file: coverageFile, only_types: onlyTypes } = JSON.parse(process.argv[1])
+const { watch, coverage, bail, shard, shard_times: shardTimes, since_last_run: sinceLastRun, options, coverage_file: coverageFile, only_types: onlyTypes, without_types: withoutTypes } = JSON.parse(process.argv[1])
 const COVERAGE_WHILE_WATCHING = 'Coverage is measured only by `milon run`.'
 
 const writeStdout = process.stdout.write.bind(process.stdout)
@@ -448,7 +448,8 @@ async function run(command) {
     config.includeTaskLocation = filters.some(filter => /:\d+$/.test(filter)) || locations.get(config)
   }
   // This also fills the cache that `getModuleSpecifications` reads.
-  const found = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
+  const globbed = await vitest.globTestSpecifications(files.length > 0 ? [] : filters)
+  const found = withoutTypes ? globbed.filter(({ pool }) => pool !== 'typescript') : globbed
   const chosen = changed && files.length === 0 ? await affected(changed, found, filters) : found
   const all =
     files.length > 0
