@@ -9,7 +9,7 @@ import { join, resolve } from 'node:path'
 const tarballs = resolve(process.argv[2])
 const folder = mkdtempSync(join(tmpdir(), 'milon-try-'))
 const windows = process.platform === 'win32'
-const system = `milon-cli-${process.platform}-${windows ? 'x64' : process.arch}`
+const system = `milon-cli-${windows ? 'windows-x64' : `${process.platform}-${process.arch}`}`
 // The registry does not have them yet, so npm gets the one for this system too.
 const packages = readdirSync(tarballs).filter(name => /^milon-cli-\d/.test(name) || name.startsWith(system)).map(name => join(tarballs, name).replaceAll('\\', '/'))
 assert.equal(packages.length, 2, `milon-cli and ${system} in ${tarballs}`)
