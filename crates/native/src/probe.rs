@@ -229,6 +229,14 @@ pub fn installed(root: &Path) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// The program behind `node`. With `bunx --bun` it is Bun, and Node.js cannot read the config that
+/// Bun wrote. The real path, because version managers make a new link for each terminal.
+fn node() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .find_map(|folder| fs::canonicalize(folder.join(name)).ok())
+}
+
 /// Everything that can change what the config says.
 fn fingerprint(
     root: &Path,
@@ -288,6 +296,7 @@ fn fingerprint(
     });
     parts.insert("vitest".into(), vitest.unwrap_or_default());
     parts.insert("installed".into(), installed(root));
+    parts.insert("node".into(), format!("{:?}", node()));
 
     let mut names = BTreeSet::from(COMMON.map(str::to_owned));
     names.extend(
