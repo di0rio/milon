@@ -3155,7 +3155,7 @@ fn since_last_run_knows_what_every_file_used() {
     let _ = std::fs::remove_dir_all(&cache);
 }
 
-/// One test changes what the others already used, like someone who saves during a long run.
+/// The last file changes what the others used, like someone who saves during a long run.
 #[test]
 fn since_last_run_notices_what_changes_during_the_run() {
     let test = |code: &str| format!("import {{ expect, it }} from 'vitest'\n{code}\n");
@@ -3164,23 +3164,23 @@ fn since_last_run_notices_what_changes_during_the_run() {
         &[
             (
                 "vitest.config.mjs",
-                "export default { test: { maxWorkers: 3 } }",
+                "const part = (name, groupOrder) => ({ test: { name, include: [`${name}*.test.ts`], sequence: { groupOrder } } })\nexport default { test: { projects: [part('uses', 1), part('changes', 2)] } }",
             ),
             ("needed.cjs", "module.exports = 1\n"),
             (
-                "require.test.ts",
+                "uses-require.test.ts",
                 &test(
-                    "import { createRequire } from 'node:module'\nimport { writeFileSync } from 'node:fs'\nit('x', () => {\n  expect(createRequire(import.meta.url)('./needed.cjs')).toBe(1)\n  writeFileSync('done.txt', '')\n})",
+                    "import { createRequire } from 'node:module'\nit('x', () => expect(createRequire(import.meta.url)('./needed.cjs')).toBe(1))",
                 ),
             ),
             (
-                "snapshot.test.ts",
+                "uses-snapshot.test.ts",
                 &test("it('x', () => expect(1).toMatchSnapshot())"),
             ),
             (
                 "changes.test.ts",
                 &test(
-                    "import { existsSync, readFileSync, writeFileSync } from 'node:fs'\nit('x', async () => {\n  const snapshot = '__snapshots__/snapshot.test.ts.snap'\n  const wait = time => new Promise(done => setTimeout(done, time))\n  while (!existsSync('done.txt') || !existsSync(snapshot)) await wait(20)\n  await wait(1000)\n  writeFileSync('needed.cjs', 'module.exports = 2')\n  writeFileSync(snapshot, readFileSync(snapshot, 'utf8').replace('`1`', '`2`'))\n}, 30000)",
+                    "import { readFileSync, writeFileSync } from 'node:fs'\nit('x', () => {\n  const snapshot = '__snapshots__/uses-snapshot.test.ts.snap'\n  writeFileSync('needed.cjs', 'module.exports = 2')\n  writeFileSync(snapshot, readFileSync(snapshot, 'utf8').replace('`1`', '`2`'))\n})",
                 ),
             ),
         ],
